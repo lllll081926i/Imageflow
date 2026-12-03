@@ -94,6 +94,17 @@ func knownFile(kind, relative string) bool {
 		if !stagingDirectory(parts[0]) {
 			return false
 		}
+		// 抠图的暂存目录只有一层，里面是「download-*.part」与「library-*.zip」。
+		// 这两种文件在下载完成后就不应存在，遗留即中断残留。
+		if strings.HasPrefix(parts[0], ".imageflow-cutout-") {
+			if len(parts) != 2 {
+				return false
+			}
+			if strings.HasSuffix(name, ".part") {
+				return temporaryName(strings.TrimSuffix(name, ".part"), "download-")
+			}
+			return strings.HasSuffix(name, ".zip") && temporaryName(strings.TrimSuffix(name, ".zip"), "library-")
+		}
 		if len(parts) == 2 || len(parts) == 3 && parts[1] == "model" {
 			return strings.HasSuffix(name, ".param") || strings.HasSuffix(name, ".bin")
 		}
@@ -110,7 +121,10 @@ func clipboardName(name string) bool {
 }
 
 func stagingDirectory(name string) bool {
-	return temporaryName(name, ".imageflow-upscayl-") || temporaryName(name, ".imageflow-custom-")
+	// 抠图的暂存目录与下载中断遗留的临时文件同样可清理：.cutout-library-*.zip 与
+	// .cutout-model-*.part 这类文件在下载完成后就应该不存在，遗留即中断残留。
+	return temporaryName(name, ".imageflow-upscayl-") || temporaryName(name, ".imageflow-custom-") ||
+		temporaryName(name, ".imageflow-cutout-")
 }
 
 func temporaryName(name, prefix string) bool {

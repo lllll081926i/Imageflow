@@ -1,0 +1,196 @@
+package cutout
+
+import (
+	"context"
+	"image"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lllll081926i/imageflow-go/internal/onnxrt"
+)
+
+// 共享引擎缓存。
+//
+// 为什么需要它：预览每改一次参数就要跑一次推理，而加载模型要几百毫秒。把加载
+// 结果缓存起来，拖动羽化滑块才可能做到即时反馈。
+//
+// 同一个引擎上的 Run 必须串行（ONNX Runtime 的输入张量会被就地读写），所以缓存
+// 里的引擎自带一把运行锁。预览与批处理同时访问时，批处理会等预览那一次结束，
+// 而不是互相踩。
+type sharedEntry struct {
+	engine *Engine
+	// runMu 序列化同一引擎上的推理。
+	runMu sync.Mutex
+	// users 记录正在使用该引擎的调用方数量，归零且空闲超过预算时才释放。
+	users int
+}
+
+var (
+	sharedMu    sync.Mutex
+	sharedEntryMap = map[string]*sharedEntry{}
+)
+
+// cacheKey 把库路径与模型路径拼成缓存键。
+func cacheKey(libraryPath, modelPath string) string {
+	return libraryPath + "\x00" + modelPath
+}
+
+// acquireShared 取一个可用的共享引擎，必要时加载。
+//
+// 缓存的 key 带上两个文件的修改时间与大小：用户重新下载或手动替换模型后，旧的
+// 会话必须失效。只按路径缓存会让新文件继续被旧会话使用，用户看到的是「下载了
+// 但效果没变」。
+func acquireShared(libraryPath, modelPath string, spec Spec) (*sharedEntry, error) {
+	stamp := fileStamp(libraryPath) + "/" + fileStamp(modelPath)
+	key := cacheKey(spec.Name, modelPath) + "\x00" + stamp
+	sharedMu.Lock()
+	entry, ok := sharedEntryMap[key]
+	if ok {
+		entry.users++
+		sharedMu.Unlock()
+		return entry, nil
+	}
+	sharedMu.Unlock()
+	// 加载放在锁外：它要几百毫秒，不能阻塞其它模型的获取。
+	engine, err := Open(libraryPath, modelPath, spec)
+	if err != nil {
+		return nil, err
+	}
+	sharedMu.Lock()
+	defer sharedMu.Unlock()
+	if existing, ok := sharedEntryMap[key]; ok {
+		// 两路并发加载了同一个模型：保留先到的，丢掉这次的。
+		engine.Close()
+		existing.users++
+		return existing, nil
+	}
+	// 同一个模型路径的旧版本不再可用：文件已变，留着只会占内存。
+	for oldKey, oldEntry := range sharedEntryMap {
+		if oldKey == key {
+			continue
+		}
+		if strings.HasPrefix(oldKey, cacheKey(spec.Name, modelPath)+"\x00") && oldEntry.users == 0 {
+			delete(sharedEntryMap, oldKey)
+			oldEntry.engine.Close()
+		}
+	}
+	// 只保留一个模型会话。
+	//
+	// 这是内存硬约束：BiRefNet-lite 的会话在 1024 输入下会常驻几百 MB，四个档位
+	// 都摸过之后同时留着就是 1 GB 量级。用户切换档位后旧档位再被选中时要重新
+	// 加载（几百毫秒），这个代价远比内存峰值重要。
+	for oldKey, oldEntry := range sharedEntryMap {
+		if oldKey == key || oldEntry.users > 0 {
+			continue
+		}
+		delete(sharedEntryMap, oldKey)
+		oldEntry.engine.Close()
+	}
+	entry = &sharedEntry{engine: engine, users: 1}
+	sharedEntryMap[key] = entry
+	return entry, nil
+}
+
+// fileStamp 返回一个文件的修改时间与大小，作为缓存失效的依据。读不到时返回空串，
+// 让 Open 自己去报错。
+func fileStamp(path string) string {
+	info, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	return strconv.FormatInt(info.ModTime().UnixNano(), 10) + ":" + strconv.FormatInt(info.Size(), 10)
+}
+
+// releaseShared 归还共享引擎。没有使用者时保留实例，供下一次预览命中缓存。
+func releaseShared(entry *sharedEntry) {
+	if entry == nil {
+		return
+	}
+	sharedMu.Lock()
+	if entry.users > 0 {
+		entry.users--
+	}
+	sharedMu.Unlock()
+}
+
+// CloseShared 释放全部共享引擎。应用退出时调用。
+//
+// 必须先停掉所有可能还在用的后台任务才能调它：onnxrt.Release 会把动态库卸掉，
+// 此时另一次 Run 会直接访问已卸载的代码段（实测为 0xc0000005）。所以：
+//  1. 等正在进行的使用者归零，最多等一段时间；
+//  2. 超时就不卸库，宁可从进程退出时由系统回收，也不能崩。
+func CloseShared() {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		sharedMu.Lock()
+		busy := false
+		for _, entry := range sharedEntryMap {
+			if entry.users > 0 {
+				busy = true
+				break
+			}
+		}
+		if !busy || time.Now().After(deadline) {
+			entries := make([]*sharedEntry, 0, len(sharedEntryMap))
+			for key, entry := range sharedEntryMap {
+				entries = append(entries, entry)
+				delete(sharedEntryMap, key)
+			}
+			sharedMu.Unlock()
+			for _, entry := range entries {
+				entry.runMu.Lock()
+				entry.engine.Close()
+				entry.runMu.Unlock()
+			}
+			if !busy {
+				onnxrt.Release()
+			}
+			return
+		}
+		sharedMu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// SharedModels 返回当前已加载到内存的模型名，供设置页的缓存统计使用。
+func SharedModels() []string {
+	sharedMu.Lock()
+	defer sharedMu.Unlock()
+	names := make([]string, 0, len(sharedEntryMap))
+	for key := range sharedEntryMap {
+		names = append(names, key)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// ProcessShared 用共享引擎处理一张已解码的图。
+func ProcessShared(ctx context.Context, libraryPath, modelPath string, spec Spec, source image.Image, options Options) (*Result, error) {
+	entry, err := acquireShared(libraryPath, modelPath, spec)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseShared(entry)
+	entry.runMu.Lock()
+	defer entry.runMu.Unlock()
+	return entry.engine.Process(ctx, source, options)
+}
+
+// ProcessFileShared 用共享引擎处理一个文件并写出透明 PNG。
+func ProcessFileShared(ctx context.Context, libraryPath, modelPath string, spec Spec, inputPath, outputPath string, options Options) (*Result, error) {
+	entry, err := acquireShared(libraryPath, modelPath, spec)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseShared(entry)
+	entry.runMu.Lock()
+	defer entry.runMu.Unlock()
+	return entry.engine.ProcessFile(ctx, inputPath, outputPath, options)
+}
+
+// 编译期确认 image 包被引用（Result.Image 的类型在 engine 包里使用）。
+var _ = image.Rect

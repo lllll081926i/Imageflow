@@ -81,8 +81,79 @@
 2. **权重分发边界**：当前安装包、便携包和更新包不含模型权重或 AI 引擎；未来若内置分发，必须另行完成具体权重授权审核，不能用哈希校验代替。
 3. **`Upscayl/upscayl-ncnn` 为 AGPL-3.0**：若接入，其独立进程运行**不自动**消除 AGPL 义务；必须另行审查，且不得作为默认引擎。
 
-## 6. 已知缺口
+## 6. 离线抠图组件（`internal/cutout`，不随包分发）
+
+抠图走 `internal/onnxrt` + ONNX Runtime，不引入 cgo（决策与实测约束见 [`ADR-010`](../ADRs/ADR-010-purego-onnx-runtime.md)）。与 §5 一样的口径：
+
+- 基础安装包**不包含** ONNX Runtime 动态库与任何抠图权重。
+- 用户点「一键下载」时，动态库与模型从固定 HTTPS 地址下载，**先校验固定 SHA256 再安装**；哈希不匹配即拒绝，不写入目标路径。
+- 模型目录下已有内容且与新文件不同时**拒绝覆盖**。
+
+**目录布局与 AI 高清放大完全同构**，两者共用一个 `models/` 根目录：
+
+```
+models/
+  onnxruntime-1.20.0/onnxruntime.dll     # 运行库，对应 upscale 的 upscayl-<commit>/
+  u2netp/u2netp.onnx                     # 模型，对应 upscale 的 <model>/<model>.param
+  cutout-manifest.json                   # 抠图自己的安装记录（与 imageflow-models.json 并列）
+  upscayl-4f39acfc6f88/…                 # 既有的 AI 放大引擎
+  upscayl-standard-4x/…                  # 既有的 AI 放大模型
+```
+
+两边只共用根目录与下载源/代理设置，**不共用清单**：抠图记 `cutout-manifest.json`，放大记 `imageflow-models.json`。下载暂存也放在根目录下的 `.imageflow-cutout-*`，能被「设置 → 缓存」识别并清理中断遗留。
+
+### 6.1 运行库
+
+| 组件 | 版本 | 打包来源 | 包 SHA256 | 许可证 | 分发状态 |
+|---|---|---|---|---|---|
+| ONNX Runtime | 1.20.0 | NuGet 官方包 `Microsoft.ML.OnnxRuntime` | `36dbafacb1bc532e92d02371bd70582a61105872561fc9982314854d1c7ebf72` | MIT | 不随包分发；用户按需下载 |
+
+包内实际取出的文件：Windows x64 为 `runtimes/win-x64/native/onnxruntime.dll`（`52f8ebe8f08f369a44fed6d1cb680c7c89169795e1c2949ee25b88b538ef0948`，11,567,648 字节），Windows arm64 为 `runtimes/win-arm64/native/onnxruntime.dll`。Linux 与 macOS 的包结构不同，尚未登记，代码里明确返回「暂不支持」而不是给一个下载不下来的地址。
+
+### 6.2 模型权重
+
+四个模型对应四个档位。哈希全部来自本机官方 HTTPS 下载实测（2026-12）。
+
+| 档位 | 模型 | 用途 | 输入 | 文件大小 | SHA256 | 权重许可证 |
+|---|---|---|---|---|---|---|
+| 轻量 | `u2netp` | 通用 / 商品图 / 批量 | 320×320 | 4,574,861 | `309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8` | Apache-2.0（U-2-Net） |
+| 均衡 | `silueta` | 通用 / 默认推荐 | 320×320 | 44,173,029 | `75da6c8d2f8096ec743d071951be73b4a8bc7b3e51d9a6625d63644f90ffeedb` | Apache-2.0（U-2-Net 系列） |
+| 高精度 | `birefnet-lite` | 通用 / 复杂背景 / 镂空物体 | 1024×1024 | 224,005,088 | `5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333` | MIT（BiRefNet） |
+| 人像 | `u2net-human-seg` | 人像 / 头发与皮肤边缘 | 320×320 | 175,997,641 | `01eb6a29a5c4d8edb30b56adad9bb3a2a0535338e480724a213e0acfd2d1c73c` | Apache-2.0（U-2-Net 系列） |
+
+ONNX 导出均来自 danielgatis/rembg（MoDelNet 除外，见下文）；BiRefNet-lite 来自 onnx-community 的 Hugging Face 仓库。项目许可证不替代对具体权重的授权核对，不在此声称已取得权重再分发许可。
+
+#### 实测的输入与输出规格
+
+这些数字决定了预处理与后处理，不能凭文档或直觉推测：
+
+| 模型 | 输入形状 | 输出形状 | 输出值域 | 后处理 | 归一化 |
+|---|---|---|---|---|---|
+| `u2netp` | `[1,3,320,320]` | `[1,1,320,320]` | `[0,1]` | 直读 | U²-Net（先除以最大值） |
+| `silueta` | `[1,3,320,320]` | `[1,1,320,320]` | `[0,1]` | 直读 | U²-Net |
+| `birefnet-lite` | `[1,3,1024,1024]` | `[1,1,1024,1024]` | `[-23.3, 19.0]` | sigmoid | ImageNet |
+| `u2net-human-seg` | `[1,3,320,320]` | `[1,1,320,320]` | `[0,1]` | 直读 | U²-Net |
+
+实测耗时（本机 CPU，480×360 输入，带默认羽化与去白边）：轻量 0.21 s、均衡 0.45 s、人像 0.59 s、高精度 9.7–10.4 s。高精度档慢一个数量级，因为 1024 输入的运算量是 320 的十倍以上。
+
+内存约束：抠图每像素需要同时持有原图 NRGBA、结果 NRGBA、Alpha 蒙版与羽化缓冲，峰值超过 17 B/px。因此单张输入上限为 2000 万像素（约 5500×3600，峰值约 340 MB），明显低于项目共用的 6400 万像素输出预算（那个预算在抠图上会是 1.1 GB）。超限时直接报出实际尺寸与上限，不静默降采样。
+
+会话缓存只保留当前模型：BiRefNet-lite 在 1024 输入下的会话会常驻几百 MB，四个档位都摸过之后同时留着是 1 GB 量级。切换档位后旧档位被重新选中时要重新加载（几百毫秒）。
+
+#### 评估过但未采用的模型
+
+| 模型 | 不采用原因 |
+|---|---|
+| `u2net`（完整版，176 MB） | 与 Silueta 同为 320 输入，质量接近但体积四倍，档位重复 |
+| `isnet-general-use`（179 MB） | 1024 输入质量好，但与 BiRefNet-lite 同档位且边缘不如它，只保留一个 |
+| `isnet-anime`（176 MB） | 动漫专用，实测在合成图上输出接近全黑；目标用户面窄，暂不占档位 |
+| `modnet`（25.9 MB） | 动态输入形状，人像档已由 `u2net-human-seg` 覆盖；两者质量相近，只留一个 |
+| **RMBG-1.4** | 默认许可为**非商用**，与本项目的 MIT 发布口径冲突 |
+| MobileSAM / EdgeSAM（点选抠图） | 需 encoder + decoder 两段，尚未登记可验证的 ONNX 导出哈希；未登记即不放行 |
+
+## 7. 已知缺口
 
 - 编解码后端（libjpegli / libwebp / libavif / AOM / Rust heic WASM）的完整版本与哈希尚未逐项登记到本表；系统动态加载的 libheif 不随包分发。
 - 字体使用系统已安装字体，不随包分发；字体许可由用户系统承担，界面不内嵌字体文件。
 - 六平台构建的产物哈希与签名清单由 CI 记录，不在本文件重复登记。
+- 抠图模型的 MODNet / BiRefNet-lite 尚未登记哈希，因此不可下载也不可运行；交互式点选抠图同样未接入。ONNX Runtime 目前只登记了 Windows amd64/arm64 的包摘要，Linux 与 macOS 需要各自的 nupkg 摘要。

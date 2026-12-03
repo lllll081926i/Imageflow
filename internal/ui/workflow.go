@@ -36,6 +36,7 @@ var pageWorkflows = map[string]pageWorkflow{
 	ToolPixel:      {"导出像素图", "添加图片，再选择像素尺寸和配色"},
 	ToolEmote:      {"导出表情", "添加静图或动图，再选择表情规格"},
 	ToolUpscale:    {"放大图片", "添加图片，也可在 AI 面板粘贴剪贴板图片"},
+	ToolCutout:     {"导出透明 PNG", "添加图片，再选择抠图模型；输出固定为透明 PNG"},
 }
 
 func workflowFor(tool Tool) pageWorkflow {

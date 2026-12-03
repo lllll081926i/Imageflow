@@ -60,7 +60,7 @@ var toolGroups = []toolGroup{
 		Icon: lucide.SlidersHorizontal},
 	{Key: GroupMedia, Label: "动态与素材", Hint: "动图、图标、取色、点阵与表情包",
 		Icon: lucide.Film},
-	{Key: GroupAI, Label: "智能增强", Hint: "可选的本地 AI 放大；未安装组件时不影响其它工具",
+	{Key: GroupAI, Label: "智能增强", Hint: "可选的本地 AI 组件：高清放大与智能抠图；未安装时不影响其它工具",
 		Icon: lucide.Sparkles},
 	{Key: GroupLegacy, Label: "历史功能", Hint: "保留的旧入口，冻结维护、不再扩展",
 		Icon: lucide.FileText},
@@ -122,6 +122,7 @@ var toolGroupOf = map[string]string{
 	ToolEmote:   GroupMedia,
 
 	ToolUpscale: GroupAI,
+	ToolCutout:  GroupAI,
 
 	ToolPDF: GroupLegacy,
 }
@@ -157,6 +158,7 @@ var toolSummary = map[string]string{
 	ToolEmote:   "上下字幕、居中大字与对话气泡，动图可按帧加字",
 
 	ToolUpscale: "一键下载 Upscayl 组件，本地放大与拖线对比",
+	ToolCutout:  "本地模型去背景，输出透明 PNG，不改动原像素颜色",
 
 	ToolPDF: "纸张、方向、边距与网格拼版（冻结维护）",
 }
@@ -193,6 +195,7 @@ var toolKeywords = map[string][]string{
 	ToolEmote:   {"表情包", "表情", "梗图", "贴纸", "动图加字"},
 
 	ToolUpscale: {"ai", "放大", "超分", "高清", "upscale", "增强"},
+	ToolCutout:  {"抠图", "去背景", "透明", "背景移除", "png", "ai", "cutout"},
 
 	ToolPDF: {"pdf", "文档", "导出pdf"},
 }

@@ -169,6 +169,7 @@ func featureTint(index int, st style) myui.Color {
 		myui.RGB(22, 163, 74),   // green-600    像素画 / 点阵
 		myui.RGB(219, 39, 119),  // pink-600     表情包制作
 		myui.RGB(79, 70, 229),   // indigo-600   AI 高清放大
+		myui.RGB(202, 138, 4),   // yellow-600   智能抠图
 	}
 	if index < 0 || index >= len(palette) {
 		return st.Brand

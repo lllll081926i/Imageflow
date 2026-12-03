@@ -11,6 +11,7 @@ import (
 
 	"github.com/lllll081926i/imageflow-go/internal/batch"
 	"github.com/lllll081926i/imageflow-go/internal/engine"
+	"github.com/lllll081926i/imageflow-go/internal/cutout"
 )
 
 type studioJob[Value any] struct {
@@ -227,9 +228,19 @@ func (a *App) CancelStudioWork() {
 			current.modelImport.stop()
 			current.probe.stop()
 			current.modelDownload.stop()
+		case *CutoutTool:
+			// 抠图的预览与下载都是后台任务；不 stop 会在退出时继续拿着会话。
+			current.probe.stop()
+			current.libraryDownload.stop()
+			current.modelDownload.stop()
 		}
 	}
 	if err := a.clipboardCache.Close(); err != nil {
 		log.Printf("临时图片清理失败，下次启动重试：%v", err)
 	}
+	// ONNX Runtime 的环境与动态库按进程单例持有；这里最后一步释放。
+	// CloseShared 内部会等使用中的推理结束，也会在等不到时选择不卸库，
+	// 避免把动态库从正在跑推理的线程脚下抽走。
+	cutout.CloseShared()
 }
+

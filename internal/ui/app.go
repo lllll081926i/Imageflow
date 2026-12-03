@@ -495,6 +495,7 @@ func NewApp(s settings.Settings) *App {
 		&PixelTool{},
 		&EmoteTool{},
 		&UpscaleTool{engine: s.AIEnginePath, models: s.AIModelsDir},
+		&CutoutTool{},
 	}
 	a.settingsBase = a.Session.SettingsSnapshot()
 	// The row order is validated against the tool list, so it is seeded only after
@@ -567,6 +568,7 @@ const (
 	ToolPixel      = "pixel"
 	ToolEmote      = "emote"
 	ToolUpscale    = "upscale"
+	ToolCutout     = "cutout"
 )
 
 // toolByNameInternal finds a registered tool by its label without a *testing.T.
