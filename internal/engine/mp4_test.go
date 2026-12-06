@@ -2,10 +2,10 @@ package engine
 
 import (
 	"context"
+	"image"
 	"os"
 	"path/filepath"
 	"strings"
-	"image"
 	"testing"
 )
 
@@ -227,6 +227,3 @@ func absDiff(a, b uint32) uint32 {
 	}
 	return b - a
 }
-
-
-

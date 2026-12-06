@@ -60,6 +60,12 @@ func mp4FrameCap(width, height int) int {
 	return cap
 }
 
+// VideoFrameCap 是 mp4FrameCap 的公开版本，供界面在滑杆旁预警。
+// 传入的应是输出尺寸（缩放后），与引擎算上限时用的尺寸一致。
+func VideoFrameCap(width, height int) int {
+	return mp4FrameCap(width, height)
+}
+
 // mp4OutputFrameCap 按「解码尺寸」与「输出尺寸」中较小的那个算帧数上限。
 //
 // 为什么不能只用解码尺寸：像素预算是按最终常驻的帧算的，而这些帧在缩放后
@@ -92,8 +98,8 @@ type MP4Info struct {
 // 源帧率再高也存不下，抽样是必要的而不是偷懒。
 //
 // 按时间戳抽样而不是「每 N 帧取一张」：H.264 的 P/B 帧依赖前面的帧，解码不能跳，
-// 但容器里有些视频的时间戳是乱序的（B 帧重排），等间隔取帧会得到不均匀的动画。
-// 实测样本的相邻间隔在 -140 ms 到 +340 ms 之间跳动，按序号取帧完全不可用。
+// 但收下哪一帧由时间戳决定。必须用 video.Next() 返回的显示时间：样本表
+// （track.SampleTime）是解码顺序，B 帧重排后会出现负间隔，不能用。
 //
 // outW/outH 是调用方将要缩放到的尺寸（0 表示不缩）。它只用于算帧数上限：
 // 帧在缩放后才是最终常驻的形态。按解码尺寸算会把「缩到 360px 的 1080p 视频」
@@ -159,6 +165,8 @@ func loadMP4(ctx context.Context, path string, fps, outW, outH int) (*Animation,
 	// 时间戳的抖动不会累积，也不会在乱序时间戳上卡住。
 	nextAt := time.Duration(0)
 	boundsChecked := false
+	// frameTimes 记录每一帧在抽样网格上的理想显示时间，用于按绝对时间点算延迟。
+	var frameTimes []time.Duration
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -177,10 +185,22 @@ func loadMP4(ctx context.Context, path string, fps, outW, outH int) (*Animation,
 		if picture == nil {
 			break
 		}
-		if at < nextAt {
+		// 容许「at 略早于网格」：解码时间戳按显示顺序给出，但间隔并不严格恒定
+		// （实测 60/70 ms 交替，平均 66.7）。目标帧率与源帧率相近时，at 会在网格
+		// 前后各摆几毫秒，若严格要求 at >= nextAt，会跳过略早的那一帧、再在下一帧
+		// 补上，延迟出现 6,14,6,14 的抖动。半个间隔以内的提前量视为「就是这一帧」。
+		if at+interval/2 < nextAt {
 			picture.Release()
 			continue
 		}
+		// 延迟按抽样网格算，而不是按源帧时间戳：源视频可能是 15 fps（66.7 ms），
+		// 而 12 fps 的网格是 83.3 ms，抽到的帧在网格前后各摆约 40 ms。按时间戳
+		// 算会得到 6–13 cs 的跳动序列，播放时节奏不均。网格本身是精确的：
+		// 第 i 帧应在 i × 83.3 ms 显示，把它四舍五入到 10 ms 得到 8,8,9,8,8,9…
+		// 的均匀节奏，总时长与视频一致。
+		//
+		// 不能用恒定的 100/fps：整数除法把 8.33 截成 8，整段快 4%；15 fps 时快 10%。
+		frameTimes = append(frameTimes, nextAt)
 		// 按固定网格推进，而不是「上一帧时间 + 间隔」：后者会让网格每次都向后锺
 		// 一点，误差累加后 8 fps 与 12 fps 会退化成同一个帧数（实测均为 55）。
 		nextAt += interval
@@ -211,7 +231,7 @@ func loadMP4(ctx context.Context, path string, fps, outW, outH int) (*Animation,
 		// 调色板与编码就不必再分支。
 		nrgba := image.NewNRGBA(image.Rect(0, 0, width, height))
 		copy(nrgba.Pix, rgba.Pix)
-		out.Frames = append(out.Frames, Frame{Image: nrgba, Delay: delay})
+		out.Frames = append(out.Frames, Frame{Image: nrgba})
 		if len(out.Frames) >= maxFrames {
 			break
 		}
@@ -223,7 +243,25 @@ func loadMP4(ctx context.Context, path string, fps, outW, outH int) (*Animation,
 	if len(out.Frames) < 2 {
 		return nil, fmt.Errorf("不是动图：MP4 只解出 %d 帧", len(out.Frames))
 	}
+	// 延迟按网格的绝对时间点取整后取差，而不是对间隔取整：间隔恒为 83.3 ms，
+	// 直接取整恒得 8 cs，整段快 4%。对绝对时间点取整时，i × 83.3 ms 落在
+	// 80、170、250 ms…，相邻点之差为 8,9,8,9…，总时长精确。
+	// 低于 2 cs 的帧很多播放器会当成 10 cs，所以下限为 2。
+	for i := range out.Frames {
+		gap := delay
+		if i+1 < len(frameTimes) {
+			gap = roundToCentisecond(frameTimes[i+1]) - roundToCentisecond(frameTimes[i])
+		} else if i > 0 {
+			gap = out.Frames[i-1].Delay
+		}
+		out.Frames[i].Delay = max(2, gap)
+	}
 	return out, nil
+}
+
+// roundToCentisecond 把时长四舍五入到 10 ms，返回以厘秒为单位的整数。
+func roundToCentisecond(d time.Duration) int {
+	return int((d + 5*time.Millisecond) / (10 * time.Millisecond))
 }
 
 // mp4Duration 读最后一个样本的时间戳。容器层的 duration 在碎片化 MP4 里
@@ -285,5 +323,3 @@ func ProbeMP4(path string) (MP4Info, error) {
 	}
 	return info, nil
 }
-
-

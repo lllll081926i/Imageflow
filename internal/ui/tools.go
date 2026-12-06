@@ -1,9 +1,9 @@
 package ui
 
 import (
-	"os"
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -1310,7 +1310,7 @@ type GIFTool struct {
 	initialised   bool
 }
 
-func (t *GIFTool) ID() string      { return ToolGIF }
+func (t *GIFTool) ID() string { return ToolGIF }
 
 // hasVideoInput 报告当前队列里是否有视频。
 //
@@ -1387,8 +1387,14 @@ func (t *GIFTool) videoOutputSize(a *App) string {
 	// （0.255）、312×332×73 → 1.98 MB（0.275）。取 0.26 居中，宁高勿低：
 	// 估算偏大时用户会主动调小，偏小则导出后才发现超体积。
 	estimate := float64(width) * float64(height) * float64(frames) * 0.26
-	return fmt.Sprintf("%d×%d · 约 %d 帧 · 约 %.1f MB",
+	size := fmt.Sprintf("%d×%d · 约 %d 帧 · 约 %.1f MB",
 		width, height, frames, estimate/(1<<20))
+	// 帧数超过像素预算时引擎会直接拒绝。必须在滑杆旁就提示，而不是等用户点了
+	// 「开始」才看到报错：预算由输出尺寸决定，用户不知道这层关系。
+	if cap := engine.VideoFrameCap(width, height); frames > cap {
+		size += fmt.Sprintf(" · 超出上限 %d 帧，请降低帧率", cap)
+	}
+	return size
 }
 
 // videoInfo 返回（并缓存）选中视频的元数据。
@@ -1997,4 +2003,3 @@ func qualityRelevant(a *App, format string) bool {
 	}
 	return false
 }
-

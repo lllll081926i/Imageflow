@@ -5,6 +5,7 @@ package ui
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -110,5 +111,41 @@ func TestNonVideoInputKeepsOtherActions(t *testing.T) {
 	tool.ensure()
 	if tool.hasVideoInput(app) {
 		t.Fatal("普通图片被判定成视频输入")
+	}
+}
+
+// TestVideoOutputSizeWarnsWhenOverBudget 固定：帧率超过像素预算时在滑杆旁提示。
+//
+// 预算由输出尺寸决定，用户不知道这层关系。若不提前提示，滑杆上只显示「约 144 帧」，
+// 点「开始」才被引擎拒绝，用户不知道该调哪个旋钮。
+func TestVideoOutputSizeWarnsWhenOverBudget(t *testing.T) {
+	path := os.Getenv("IMAGEFLOW_TEST_VIDEO")
+	if path == "" {
+		t.Skip("需要 IMAGEFLOW_TEST_VIDEO")
+	}
+	app := newTestApp(t)
+	defer app.CancelStudioWork()
+	if added := app.AddPaths([]string{path}); added != 1 {
+		t.Fatal("导入视频失败")
+	}
+	tool := useTool(t, app, "GIF 工具").(*GIFTool)
+	tool.ensure()
+
+	// 默认 12 fps 应当在预算内，不出现警告。
+	tool.sourceFPS = 12
+	if out := tool.videoOutputSize(app); strings.Contains(out, "超出") {
+		t.Fatalf("12 fps 不该报警：%s", out)
+	}
+	// 缩到 360 px 后预算是 262 帧，30 fps 的 216 帧仍在预算内。
+	tool.sourceFPS = 30
+	if out := tool.videoOutputSize(app); strings.Contains(out, "超出") {
+		t.Fatalf("缩放后 30 fps 不该报警：%s", out)
+	}
+	// 不缩放时 480×510 的预算只有 130 帧，30 fps 的 216 帧必须报警。
+	// 这正是用户把「最长边」滑杆拉到最大时会遇到的情形。
+	tool.videoMaxSide = 1280
+	out := tool.videoOutputSize(app)
+	if !strings.Contains(out, "超出上限") {
+		t.Fatalf("原尺寸 30 fps 应当提示超出上限，实得：%q", out)
 	}
 }
