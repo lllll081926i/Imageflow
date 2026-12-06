@@ -10,6 +10,10 @@ github.com/egoist/mygo v0.8.4-0.20261108082913-9233663736ca h1:qzxskAlbE5myNwExv
 github.com/egoist/mygo v0.8.4-0.20261108082913-9233663736ca/go.mod h1:M9l8H3dNtckOTlEpDp8JrLNL5mXOYMpYqv3tLuyPylI=
 github.com/gen2brain/avif v0.6.0 h1:/8WSgcU+IEF0jhKYsUZ/mzlziFuTeJFpIKBj2siTQps=
 github.com/gen2brain/avif v0.6.0/go.mod h1:QgrYqdVE9y40PCfArK9VakcMIpYeDYpZmCSLkW6C1n8=
+github.com/gen2brain/demux v0.1.2 h1:0Rz3z+Z4tjw6+3oN8MiAdZWvmoJ6W+zVsaIebLDlttU=
+github.com/gen2brain/demux v0.1.2/go.mod h1:vw1dmx8Vipgl17Ve86wNwQ3Gyxf4teGKsOhrzcZ55+4=
+github.com/gen2brain/h264 v0.1.3 h1:28hApifqD3iUBUyolFZnCOTB1wQ4ZjqgL+tsC2y5HtU=
+github.com/gen2brain/h264 v0.1.3/go.mod h1:KXHPdkhx7LcfN0qfuZQydq6iOETljsdRIDHPk/iUv6w=
 github.com/gen2brain/heic v0.7.2 h1:iRJhkj0DQ9MAiIInH8o6ygy6E+KNfdIWNAZfxRxbPGM=
 github.com/gen2brain/heic v0.7.2/go.mod h1:ja42wMJc4fpnKsfdUJxeZa2YqqRnes1wS0xqs5+8o5w=
 github.com/gen2brain/jpegli v0.4.2 h1:m8/fIKEgvt+l/rh9STDZcm3wdXoktaPmhki4F3OKpO8=

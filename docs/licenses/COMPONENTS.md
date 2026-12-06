@@ -16,6 +16,8 @@
 | `github.com/gen2brain/webp` | v0.6.4 | WebP 静态与动画读写 | MIT（绑定层）+ BSD（libwebp） | 是 | 需登记 libwebp 版本 |
 | `github.com/gen2brain/avif` | v0.6.0 | AVIF 读写 | MIT（绑定层）+ BSD（libavif/AOM） | 是 | 需登记 libavif/AOM 版本 |
 | `github.com/gen2brain/heic` | v0.7.2 | HEIF 解码 | MIT（绑定层）；后端分别核验 | 是 | 默认尝试系统 libheif 动态库，失败使用内嵌 Rust heic 0.1.6 WASM；不内嵌 libheif |
+| `github.com/gen2brain/h264` | v0.1.3 | H.264 解码（MP4 转 GIF） | MIT | 否 | 纯 Go，零传递依赖，无 cgo |
+| `github.com/gen2brain/demux` | v0.1.2 | MP4/MOV 容器解复用 | MIT | 否 | 纯 Go，零传递依赖，无 cgo |
 | `github.com/kettek/apng` | v0.0.0-20250827064933-2bb5f5fcf253 | APNG 读写 | 见上游仓库 LICENSE | 是 | 动画容器 |
 | `github.com/sergeymakinen/go-ico` | v1.0.0 | ICO 多尺寸读写 | MIT | 是 | 图标生成 |
 | `github.com/rwcarlsen/goexif` | v0.0.0-20190401172101-9e8deecbddbd | EXIF 方向与元数据 | BSD-2-Clause | 是 | 方向归一路径 |
@@ -157,3 +159,4 @@ ONNX 导出均来自 danielgatis/rembg（MoDelNet 除外，见下文）；BiRefN
 - 字体使用系统已安装字体，不随包分发；字体许可由用户系统承担，界面不内嵌字体文件。
 - 六平台构建的产物哈希与签名清单由 CI 记录，不在本文件重复登记。
 - 抠图模型的 MODNet / BiRefNet-lite 尚未登记哈希，因此不可下载也不可运行；交互式点选抠图同样未接入。ONNX Runtime 目前只登记了 Windows amd64/arm64 的包摘要，Linux 与 macOS 需要各自的 nupkg 摘要。
+

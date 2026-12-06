@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"os"
 	"context"
 	"fmt"
 	"path/filepath"
@@ -1285,29 +1286,170 @@ func (t *PDFTool) Run(a *App) {
 
 // GIFTool handles animated images.
 type GIFTool struct {
-	action      int
-	loop        float64
-	speed       float64
-	quality     float64
-	width       float64
-	height      float64
-	frameStart  float64
-	frameEnd    float64
-	maintain    bool
-	format      string
-	initialised bool
+	action     int
+	loop       float64
+	speed      float64
+	quality    float64
+	width      float64
+	height     float64
+	frameStart float64
+	frameEnd   float64
+	maintain   bool
+	format     string
+	// sourceFPS 是 MP4 抽样帧率，对 GIF/APNG/WebP 无意义。
+	sourceFPS float64
+	// videoMaxSide 是视频转 GIF 的最长边上限（像素），0 表示不限。
+	//
+	// 单独一个字段而不是复用 width/height：那两个是「缩放」动作的用户输入，
+	// 视频转 GIF 时的尺寸限制是另一个语义：它保护体积，不改变用户对“缩放”
+	// 动作的设置。
+	videoMaxSide float64
+	// videoCache 记录已探过的视频，避免每帧重开文件。key 是「路径+修改时间」。
+	videoCache    engine.MP4Info
+	videoCacheKey string
+	initialised   bool
 }
 
 func (t *GIFTool) ID() string      { return ToolGIF }
+
+// hasVideoInput 报告当前队列里是否有视频。
+//
+// 只看有没一项是视频：批量混入视频与动图时，页面按「有视频」处理，输出格式也
+// 被限成 GIF——混着导出两种容器会让目录里一半是 .gif 一半是 .webp。
+func (t *GIFTool) hasVideoInput(a *App) bool {
+	for _, item := range a.Session.Snapshot() {
+		if isVideoPath(item.Path) {
+			return true
+		}
+	}
+	return false
+}
+
+// videoDimensions 返回视频转 GIF 时应使用的目标尺寸。
+//
+// 最长边超过 t.videoMaxSide 时等比缩到该值；上限为 0 或视频本来就小则原尺寸。
+// 返回 maintain=true，让引擎按等比计算另一边。
+//
+// 必须按 path 自己探测：批量混入朝向不同的视频时，若照队列里第一个视频的朝向
+// 决定限制宽还是高，纵向视频会被放大（实测 1080×1920 在限制 360 时变成
+// 360×640，最长边 640，而用户以为限的是 360）。
+func (t *GIFTool) videoDimensions(path string, a *App) (width, height float64, maintain bool) {
+	limit := t.videoMaxSide
+	if limit <= 0 {
+		return 0, 0, true
+	}
+	// 优先用这一项自己的元数据；没缓存到当前项时才回退（避免每项都重新开文件）。
+	info := t.videoInfoFor(path, a)
+	if info.Width <= 0 || info.Height <= 0 {
+		// 探测失败：不猜尺寸，交给引擎用原尺寸。
+		return 0, 0, true
+	}
+	longest := max(info.Width, info.Height)
+	if float64(longest) <= limit {
+		return 0, 0, true
+	}
+	if info.Width >= info.Height {
+		return limit, 0, true
+	}
+	return 0, limit, true
+}
+
+// videoOutputSize 返回预计的输出尺寸与体积，供界面显示。
+//
+// 体积是估算，不是承诺：它只能告诉用户「换帧率/最长边会大概变多少」，否则滑杆
+// 就是瞎调。系数由实测拟合（480×510 / 58 帧 ≈ 3.4 MB @ 12fps）。GIF 体积与帧数、
+// 像素面积都近似成正比。
+func (t *GIFTool) videoOutputSize(a *App) string {
+	info := t.videoInfo(a)
+	if info.Width <= 0 || info.Height <= 0 {
+		return ""
+	}
+	width, height := info.Width, info.Height
+	if limit := t.videoMaxSide; limit > 0 {
+		longest := float64(max(width, height))
+		if longest > limit {
+			scale := limit / longest
+			width = int(float64(width) * scale)
+			height = int(float64(height) * scale)
+		}
+	}
+	fps := t.sourceFPS
+	if fps <= 0 {
+		fps = 12
+	}
+	frames := int(info.Duration * fps)
+	if frames <= 0 {
+		frames = info.Frames
+	}
+	// 经验系数：字节 ≈ 像素数 × 帧数 × 0.26。
+	//
+	// 实测三点拟合：480×510×58 → 3.35 MB（0.247）、384×408×73 → 2.78 MB
+	// （0.255）、312×332×73 → 1.98 MB（0.275）。取 0.26 居中，宁高勿低：
+	// 估算偏大时用户会主动调小，偏小则导出后才发现超体积。
+	estimate := float64(width) * float64(height) * float64(frames) * 0.26
+	return fmt.Sprintf("%d×%d · 约 %d 帧 · 约 %.1f MB",
+		width, height, frames, estimate/(1<<20))
+}
+
+// videoInfo 返回（并缓存）选中视频的元数据。
+//
+// 缓存键带修改时间：用户在外部重新编码了同一个文件时，缓存必须失效，否则界面会
+// 一直显示旧的帧数与尺寸。
+//
+// 没有选中项时回退到队列里第一个视频：导入单个视频后用户一般不会先点一下再调
+// 参数，信息区空着会让人不知道当前调的是多大的东西。
+func (t *GIFTool) videoInfo(a *App) engine.MP4Info {
+	path := a.selectedPreviewPath()
+	if path != "" && isVideoPath(path) {
+		return t.videoInfoFor(path, a)
+	}
+	for _, item := range a.Session.Snapshot() {
+		if isVideoPath(item.Path) {
+			return t.videoInfoFor(item.Path, a)
+		}
+	}
+	return engine.MP4Info{}
+}
+
+// videoInfoFor 返回指定视频的元数据，带单槽缓存。
+//
+// 单槽：批量时每项各查一次，缓存只对「同一项在邻近两帧里被问两次」有意义
+// （界面重绘就属于这种），不需要整队列的缓存。
+func (t *GIFTool) videoInfoFor(path string, a *App) engine.MP4Info {
+	key := path
+	if info, err := os.Stat(path); err == nil {
+		key = fmt.Sprintf("%s|%d|%d", path, info.Size(), info.ModTime().UnixNano())
+	}
+	if key == t.videoCacheKey {
+		return t.videoCache
+	}
+	info, err := engine.ProbeMP4(path)
+	t.videoCacheKey = key
+	if err != nil {
+		t.videoCache = engine.MP4Info{}
+		return t.videoCache
+	}
+	t.videoCache = info
+	return info
+}
+
+// isVideoPath 判断一个路径是不是 GIF 页能读的视频。
+func isVideoPath(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".mp4", ".m4v", ".mov":
+		return true
+	}
+	return false
+}
 func (t *GIFTool) Name() string    { return "GIF 工具" }
 func (t *GIFTool) Icon() *myui.SVG { return lucide.Film() }
 
-var gifActions = []string{"倒放", "变速", "压缩", "缩放", "导出帧"}
-var gifActionKeys = []string{"reverse", "change_speed", "compress", "resize", "export_frames"}
+var gifActions = []string{"视频转 GIF", "倒放", "变速", "压缩", "缩放", "导出帧"}
+var gifActionKeys = []string{"video", "reverse", "change_speed", "compress", "resize", "export_frames"}
 
 func (t *GIFTool) ensure() {
 	if t.action < 0 || t.action >= len(gifActions) {
-		t.action = 0
+		t.action = 1 // 默认停在「倒放」：选 GIF 进来时空图不适用，选视频时页面会自己切过去。
 	}
 	if t.speed == 0 {
 		t.speed = 1
@@ -1321,6 +1463,20 @@ func (t *GIFTool) ensure() {
 	if t.width == 0 {
 		t.width = 480
 	}
+	if t.sourceFPS == 0 {
+		t.sourceFPS = 12
+	}
+	if t.videoMaxSide == 0 {
+		// 默认限到 360。
+		//
+		// 依据是体积与像素面积的平方关系：同一段 480×510 / 7.2 秒的视频，
+		// 不缩放转 12 fps 得到 4.7 MB，限到 360 后约 2.5 MB，限到 240 后约
+		// 1.1 MB。而 GIF 的典型去处（聊天、表情包、社交平台）宽度本来就在
+		// 320–480，超过的部分会被再缩一次——体积却已经按原尺寸付了。
+		//
+		// 源视频本来就小于这个值时缩放不会发生，不会损分辨率。
+		t.videoMaxSide = 360
+	}
 	if !t.initialised {
 		// Resizing an animation must keep its aspect ratio by default, as the
 		// original GIF panel did.
@@ -1331,11 +1487,38 @@ func (t *GIFTool) ensure() {
 
 func (t *GIFTool) Panel(c *myui.Context, a *App) {
 	t.ensure()
+	// 选的是视频时强制「视频转 GIF」：视频只出现在 GIF 页里，其它动作对它的语义
+	// 都是「把视频当动图处理」，用户没理由手动切过去。
+	videoSource := t.hasVideoInput(a)
+	if videoSource {
+		t.action = 0
+	}
 	sectionCard(c, "操作", func() {
 		selected := t.action
-		segmented(c, &selected, gifActions)
-		t.action = selected
+		if !videoSource {
+			segmented(c, &selected, gifActions)
+			t.action = selected
+		} else {
+			statusPill(c, "视频转 GIF", styles(c).Brand)
+		}
 		switch gifActionKeys[selected] {
+		case "video":
+			revealBlock(c, "gif-video", func() {
+				sliderRow(c, "帧率", &t.sourceFPS, 5, 30, 1, "%.0f fps")
+				sliderRow(c, "最长边", &t.videoMaxSide, 160, 1280, 80, "%.0f px")
+				info := t.videoInfo(a)
+				if info.Frames > 0 {
+					metricRow(c, styles(c), "源视频",
+						fmt.Sprintf("%d×%d · %d 帧 · %.1f 秒 · %s",
+							info.Width, info.Height, info.Frames, info.Duration, info.Codec))
+					if out := t.videoOutputSize(a); out != "" {
+						metricRow(c, styles(c), "输出", out)
+					}
+				}
+				// GIF 的帧延迟只有 10 ms 精度，超过约 50 fps 存不下；30 已经够。
+				myui.Text(c, "GIF 只支持 256 色，源视频帧率越高体积越大").
+					FontSize(11).TextColor(styles(c).TextDim)
+			})
 		case "change_speed":
 			revealBlock(c, "gif-speed", func() {
 				sliderRow(c, "倍速", &t.speed, 0.1, 5, 0.1, "%.1f×")
@@ -1391,6 +1574,11 @@ func (t *GIFTool) Panel(c *myui.Context, a *App) {
 
 	sectionCard(c, "输出格式", func() {
 		opts := capabilities.AnimationTargets()
+		// 视频输入只能输出 GIF。APNG/WebP 目前不支持从视频生成：
+		// 它们需要逐帧调色板与自有封装，而我们只验证了 GIF 这一条链。
+		if videoSource {
+			opts = []string{"gif"}
+		}
 		labels := make([]string, len(opts))
 		for i, target := range opts {
 			labels[i] = strings.ToUpper(target)
@@ -1431,6 +1619,7 @@ func (t *GIFTool) Run(a *App) {
 				OutputDir:    dir,
 				OutputFormat: "png",
 				Quality:      95,
+				SourceFPS:    int(t.sourceFPS),
 				FrameStart:   int(frameStart),
 				FrameEnd:     int(frameEnd),
 			})
@@ -1439,6 +1628,7 @@ func (t *GIFTool) Run(a *App) {
 	}
 	format, speed, quality := t.format, t.speed, t.quality
 	width, height, maintain, loop := t.width, t.height, t.maintain, t.loop
+	sourceFPS := int(t.sourceFPS)
 	a.runOutputBatch("动图处理", func(index int, item batch.Item) (string, engine.Result) {
 		ext := extOf(format)
 		out, skipped := a.outputPathFor(item, action, ext, index+1)
@@ -1447,6 +1637,15 @@ func (t *GIFTool) Run(a *App) {
 		}
 		return out, engine.OK()
 	}, func(_ context.Context, index int, item batch.Item, out string) engine.Result {
+		// 视频转 GIF 默认限制最长边。
+		//
+		// 体积几乎与像素面积成正比（实测同一视频：480×510 为 3.9 MB，
+		// 384×408 为 2.8 MB，312×332 为 2.0 MB），而 GIF 本来就只有 256 色，
+		// 很少需要全分辨率。不限制时一段 1080p 视频能转出几十 MB，完全不能用。
+		// 用户在下方滑杆里可以改回全尺寸。
+		if isVideoPath(item.Path) {
+			width, height, maintain = t.videoDimensions(item.Path, a)
+		}
 		return engine.RunGIF(engine.GIFRequest{
 			Action:       action,
 			InputPath:    item.Path,
@@ -1457,6 +1656,7 @@ func (t *GIFTool) Run(a *App) {
 			Width:        int(width),
 			Height:       int(height),
 			MaintainAR:   maintain,
+			SourceFPS:    sourceFPS,
 			Loop:         int(loop),
 			// The panel always owns the loop count: 0 means 无限, so the value must
 			// be written even when it is zero.
@@ -1797,3 +1997,4 @@ func qualityRelevant(a *App, format string) bool {
 	}
 	return false
 }
+

@@ -1,0 +1,289 @@
+package engine
+
+// mp4.go 把 MP4 视频读成一组动画帧，供 GIF 工具直接使用。
+//
+// 为什么放在 GB 工具链里而不是另起一个页面：用户拿到一段短视频，想要的就是一张
+// 动图。GIF 页已经有倒放、变速、压缩、缩放、导出帧与三种容器互转，MP4 只需要
+// 成为它的第四个输入源，全部后续动作立刻可用。
+//
+// 解码用 gen2brain/demux 的 MP4 解复用与 gen2brain/h264 的纯 Go H.264 解码器：
+// 依赖树为空、不需要 cgo、不需要外部程序。决策与实测见 ADR-011。
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"image"
+	"io"
+	"os"
+	"time"
+
+	"github.com/gen2brain/demux/mp4"
+	"github.com/gen2brain/h264/avc"
+)
+
+// MP4 转 GIF 的默认与上限。这些数字不是拍出来的，而是按「用户要一张能发出去的
+// 动图」这个目标定的：
+//
+//   - 帧率默认 12：GIF 每帧 8 cs 已经看不出卡顿，再高只是变大。
+//   - 像素上限 1200 万：再大的视频转 GIF 出来是几百 MB，没有实用价值。
+//   - 帧数上限 600 只是「绝对封顶」，真正的可用上限由 mp4FrameCap 算：它与
+//     像素预算取小。480×510 时实际是 130 帧，缩到 360px 后约 430 帧。
+const (
+	mp4DefaultFPS = 12
+	mp4MaxPixels  = 12_000_000
+	mp4MaxFrames  = 600
+)
+
+// mp4FrameCap 返回给定尺寸下真实可用的帧数上限。
+//
+// 三个约束必须取交集，否则「通过检查」的视频会在写入前被 animationSize 再拒
+// 一次——那时内存已经付完代价，而且报错只提「最多 500 帧」，用户无从得知该调
+// 帧率还是改尺寸。
+//
+// 实测 480×510 时像素预算只允许 130 帧（32M/244800），而 mp4MaxFrames 声称
+// 允许 600 帧。两者相差四倍多，必须以前者为准。
+func mp4FrameCap(width, height int) int {
+	cap := mp4MaxFrames
+	if pixels := width * height; pixels > 0 {
+		if byBudget := MaxAnimationPixels / pixels; byBudget < cap {
+			cap = byBudget
+		}
+	}
+	if MaxAnimationFrames < cap {
+		cap = MaxAnimationFrames
+	}
+	if cap < 2 {
+		// 尺寸大到连两帧都放不下，不是「上限低」而是尺寸不可用。
+		return 2
+	}
+	return cap
+}
+
+// mp4OutputFrameCap 按「解码尺寸」与「输出尺寸」中较小的那个算帧数上限。
+//
+// 为什么不能只用解码尺寸：像素预算是按最终常驻的帧算的，而这些帧在缩放后
+// 已经变成了输出尺寸。若按原尺寸算，1920×1080 只能转 15 帧、3840×2160 只能转
+// 3 帧，对「缩到 360px 的 10 秒视频」这种完全正常的请求也拒绝，显然不对。
+//
+// 解码峰值按解码尺寸算（那才是真实的瞬时开销），常驻量按输出尺寸算。两者取小：
+// 只要解码端能撑住，输出端就一定没问题。
+func mp4OutputFrameCap(decodeW, decodeH, outW, outH int) int {
+	frameW, frameH := decodeW, decodeH
+	if outW > 0 && outH > 0 && outW*outH < frameW*frameH {
+		frameW, frameH = outW, outH
+	}
+	return mp4FrameCap(frameW, frameH)
+}
+
+// MP4Info 是一段视频的基本信息，供界面显示与校验。
+type MP4Info struct {
+	Width, Height int
+	Frames        int
+	// Codec 是容器声明的编码四字码，界面据此提示「只支持 H.264」。
+	Codec string
+	// Duration 是最后一个样本的时间戳（秒），容器元数据缺失时仍然可用。
+	Duration float64
+}
+
+// loadMP4 把 MP4 解成动画帧。
+//
+// fps 是目标帧率：从连续视频里按时间轴均匀抽帧。GIF 的延迟精度只有 10 ms，
+// 源帧率再高也存不下，抽样是必要的而不是偷懒。
+//
+// 按时间戳抽样而不是「每 N 帧取一张」：H.264 的 P/B 帧依赖前面的帧，解码不能跳，
+// 但容器里有些视频的时间戳是乱序的（B 帧重排），等间隔取帧会得到不均匀的动画。
+// 实测样本的相邻间隔在 -140 ms 到 +340 ms 之间跳动，按序号取帧完全不可用。
+//
+// outW/outH 是调用方将要缩放到的尺寸（0 表示不缩）。它只用于算帧数上限：
+// 帧在缩放后才是最终常驻的形态。按解码尺寸算会把「缩到 360px 的 1080p 视频」
+// 误判成超出预算（实测按原尺寸只能转 15 帧）。
+func loadMP4(ctx context.Context, path string, fps, outW, outH int) (*Animation, error) {
+	if fps <= 0 {
+		fps = mp4DefaultFPS
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	container, err := mp4.Open(file, info.Size())
+	if err != nil {
+		return nil, fmt.Errorf("不是可识别的 MP4: %w", err)
+	}
+	track := container.Video()
+	if track == nil {
+		return nil, errors.New("MP4 里没有视频轨")
+	}
+	video, err := avc.NewVideo(track)
+	if err != nil {
+		return nil, fmt.Errorf("视频编码不受支持（需要 H.264）: %w", err)
+	}
+
+	total := track.Len()
+	if total <= 0 {
+		return nil, errors.New("MP4 视频轨为空")
+	}
+
+	// 先按容器元数据估算抽帧数量。超过上限时直接拒绝并给出可执行的建议：
+	// 用户改一下滑杆就能过，不需要先去剪视频。
+	//
+	// 上限必须用 mp4FrameCap 而不是 mp4MaxFrames 常量：后者不考虑像素预算，
+	// 按它放行的视频会在写入前被 animationSize 再拒一次，而那时全部帧已经解进
+	// 内存了。
+	duration := mp4Duration(track)
+	// 像素上限不能等解出第一帧再查：那时已经分配了解码器的帧缓冲。
+	// 容器头里的宽高就够做判断。
+	if track.Width > 0 && track.Height > 0 {
+		if err := checkMP4Size(track.Width, track.Height); err != nil {
+			return nil, err
+		}
+	}
+	maxFrames := mp4OutputFrameCap(track.Width, track.Height, outW, outH)
+	if estimated := int(duration.Seconds() * float64(fps)); estimated > maxFrames {
+		suggestion := max(1, maxFrames/int(max(duration.Seconds(), 1)))
+		return nil, fmt.Errorf("视频 %.1f 秒，%d fps 需要约 %d 帧，当前尺寸（%d×%d）最多 %d 帧；请把帧率降到 %d fps 以下，或缩小输出尺寸",
+			duration.Seconds(), fps, estimated, track.Width, track.Height, maxFrames, suggestion)
+	}
+
+	out := &Animation{Loop: 0, Format: "MP4"}
+	// GIF 的延迟单位是 10 ms，低于 2 cs 的帧很多播放器会当成 10 cs。
+	delay := max(2, 100/fps)
+	interval := time.Second / time.Duration(fps)
+	// nextAt 是下一个想要的时间点。用「越过阈值就收下」而不是「序号取模」：
+	// 时间戳的抖动不会累积，也不会在乱序时间戳上卡住。
+	nextAt := time.Duration(0)
+	boundsChecked := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		picture, at, err := video.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			// 单帧解码失败不应该让整段视频报废：后面的帧可能仍然可解。
+			if out.Frames == nil {
+				return nil, fmt.Errorf("解码失败: %w", err)
+			}
+			continue
+		}
+		if picture == nil {
+			break
+		}
+		if at < nextAt {
+			picture.Release()
+			continue
+		}
+		// 按固定网格推进，而不是「上一帧时间 + 间隔」：后者会让网格每次都向后锺
+		// 一点，误差累加后 8 fps 与 12 fps 会退化成同一个帧数（实测均为 55）。
+		nextAt += interval
+		// 时间戳跳跃很大（丢帧或静止段）时重新对齐，否则会连抽一批补齐。
+		if nextAt <= at {
+			nextAt = at + interval
+		}
+
+		width, height := picture.CropW, picture.CropH
+		if width <= 0 || height <= 0 {
+			picture.Release()
+			continue
+		}
+		if !boundsChecked {
+			if err := checkMP4Size(width, height); err != nil {
+				picture.Release()
+				return nil, err
+			}
+			out.Width, out.Height = width, height
+			boundsChecked = true
+		}
+		rgba := image.NewRGBA(image.Rect(0, 0, width, height))
+		picture.ToRGBA(rgba)
+		// Picture 是带引用计数的池化对象，不释放会让整段视频的解码缓冲都留到
+		// 函数返回。
+		picture.Release()
+		// Animation 的其它来源都是 NRGBA；统一成同一种像素格式，后续的缩放、
+		// 调色板与编码就不必再分支。
+		nrgba := image.NewNRGBA(image.Rect(0, 0, width, height))
+		copy(nrgba.Pix, rgba.Pix)
+		out.Frames = append(out.Frames, Frame{Image: nrgba, Delay: delay})
+		if len(out.Frames) >= maxFrames {
+			break
+		}
+	}
+	if len(out.Frames) == 0 {
+		return nil, errors.New("MP4 没有解出任何帧")
+	}
+	// 只有一帧的视频不是动图，与 GIF/APNG/WebP 的口径保持一致。
+	if len(out.Frames) < 2 {
+		return nil, fmt.Errorf("不是动图：MP4 只解出 %d 帧", len(out.Frames))
+	}
+	return out, nil
+}
+
+// mp4Duration 读最后一个样本的时间戳。容器层的 duration 在碎片化 MP4 里
+// 经常缺失，样本时间表更可靠。
+func mp4Duration(track *mp4.Track) time.Duration {
+	if track.Len() > 0 {
+		// 第二个返回值是关键帧标志，不是错误。
+		if last, _ := track.SampleTime(track.Len() - 1); last > 0 {
+			return last
+		}
+	}
+	return 0
+}
+
+// checkMP4Size 在分配任何大缓冲之前拦住过大的视频。
+//
+// 与抠图的上限不同：这里的输出是 GIF，本来就会降到几十种颜色，但解码每帧仍要
+// 一张完整的 RGBA。1200 万像素（约 4000×3000）时单帧 48 MB，抽样后常驻的帧数
+// 由 mp4MaxFrames 与 step 共同约束。
+func checkMP4Size(width, height int) error {
+	if pixels := width * height; pixels > mp4MaxPixels {
+		return fmt.Errorf("视频为 %d×%d（%d 万像素），超过 %d 万像素上限",
+			width, height, pixels/10000, mp4MaxPixels/10000)
+	}
+	return nil
+}
+
+// ProbeMP4 返回视频的基本信息，不解码像素。界面用它显示「几帧、多大」。
+//
+// 只读容器的元数据：宽高与编码在 Track 上已经解出，不需要先建解码器，也不需要
+// 解一帧。视频文件动辄几十 MB，页面每帧重绘时去解像素是不可接受的。
+func ProbeMP4(path string) (MP4Info, error) {
+	var info MP4Info
+	stat, err := os.Stat(path)
+	if err != nil {
+		return info, err
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return info, err
+	}
+	defer file.Close()
+	container, err := mp4.Open(file, stat.Size())
+	if err != nil {
+		return info, fmt.Errorf("不是可识别的 MP4: %w", err)
+	}
+	track := container.Video()
+	if track == nil {
+		return info, errors.New("MP4 里没有视频轨")
+	}
+	info.Frames = track.Len()
+	info.Width, info.Height = track.Width, track.Height
+	info.Codec = track.Codec
+	// 时长按样本时间表算：容器层的 duration 在碎片化 MP4 里经常缺失。
+	if info.Frames > 0 {
+		if last, _ := track.SampleTime(info.Frames - 1); last > 0 {
+			info.Duration = last.Seconds()
+		}
+	}
+	return info, nil
+}
+
+

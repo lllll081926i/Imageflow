@@ -7,6 +7,7 @@ import (
 
 	"github.com/lllll081926i/imageflow-go/internal/batch"
 	"github.com/lllll081926i/imageflow-go/internal/codec"
+	"github.com/lllll081926i/imageflow-go/internal/engine"
 	"github.com/lllll081926i/imageflow-go/internal/paths"
 )
 
@@ -87,7 +88,7 @@ func (a *App) importPaths(raw []string, publish func(func())) {
 				if ctx.Err() != nil {
 					break
 				}
-				width, height, format, err := codec.Probe(file.Path)
+				width, height, format, err := probeInput(file.Path)
 				if err != nil {
 					failed++
 					continue
@@ -130,3 +131,19 @@ func (a *App) importPaths(raw []string, publish func(func())) {
 		}
 	}()
 }
+
+// probeInput 读取一个输入的尺寸与格式。
+//
+// 视频走 engine 的容器探测：codec 只认识图片。视频项不生成缩略图也不做初始预览，
+// 这是有意的——解码一帧要几十毫秒，导入一批视频时逐个解码会卡住列表。
+func probeInput(path string) (width, height int, format string, err error) {
+	if isVideoPath(path) {
+		info, probeErr := engine.ProbeMP4(path)
+		if probeErr != nil {
+			return 0, 0, "", probeErr
+		}
+		return info.Width, info.Height, "MP4", nil
+	}
+	return codec.Probe(path)
+}
+

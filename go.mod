@@ -7,6 +7,7 @@ tool github.com/egoist/mygo/cmd/mygo
 require (
 	github.com/boolean-maybe/go-resvg v0.0.2
 	github.com/disintegration/imaging v1.6.2
+	github.com/ebitengine/purego v0.11.1
 	github.com/egoist/mygo v0.8.4-0.20261108082913-9233663736ca
 	github.com/gen2brain/avif v0.6.0
 	github.com/gen2brain/heic v0.7.2
@@ -26,7 +27,8 @@ require (
 
 require (
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
-	github.com/ebitengine/purego v0.11.1 // indirect
+	github.com/gen2brain/demux v0.1.2 // indirect
+	github.com/gen2brain/h264 v0.1.3 // indirect
 	github.com/go-text/typesetting v0.3.5 // indirect
 	github.com/hhrutter/tiff v1.0.7 // indirect
 	github.com/mattn/go-runewidth v0.0.31 // indirect

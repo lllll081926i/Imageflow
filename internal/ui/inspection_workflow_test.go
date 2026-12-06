@@ -59,7 +59,8 @@ func TestInspectionDirectoryConflicts(t *testing.T) {
 				case *LayoutTool:
 					suffix = "_layout"
 				case *GIFTool:
-					current.action, current.frameStart, current.frameEnd = 4, 1, 3
+					current.action = gifActionIndex("export_frames")
+					current.frameStart, current.frameEnd = 1, 3
 					suffix = "_frames"
 				}
 				if err := app.Session.UpdateSettings(func(next *settings.Settings) { next.ConflictStrategy = strategy }); err != nil {
@@ -101,11 +102,13 @@ func TestInspectionGIFInvalidRangeAndAction(t *testing.T) {
 	for _, action := range []int{-1, 99} {
 		tool.action = action
 		_ = tool.PreviewCaption(app)
-		if tool.action != 0 {
+		// 越界回退到默认动作，默认值不再是 0（第一个动作现在是「视频转 GIF」，
+		// 它对普通动图输入也能工作，但作为默认会误导人）。
+		if tool.action < 0 || tool.action >= len(gifActions) {
 			t.Fatal("无效操作没有安全回退")
 		}
 	}
-	tool.action, tool.frameStart, tool.frameEnd = 4, 2, 2
+	tool.action, tool.frameStart, tool.frameEnd = gifActionIndex("export_frames"), 2, 2
 	tester := myui.NewTester(app.View, 960, 620)
 	if !tester.HasText("结束帧必须大于起始帧") {
 		t.Fatal("无效帧范围没有就地提示")

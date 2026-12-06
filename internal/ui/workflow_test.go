@@ -29,7 +29,9 @@ func TestPrimaryActionFollowsPageState(t *testing.T) {
 	compare.metrics.Computable = true
 	check("导出对比报告", false)
 	gifTool := useTool(t, app, "GIF 工具").(*GIFTool)
-	gifTool.action = 4
+	// 用动作键而不是数字下标：插入新动作时下标会变，而测试要断的是「导出帧」这个
+	// 语义。
+	gifTool.action = gifActionIndex("export_frames")
 	check("导出帧图片", true)
 	resize := useTool(t, app, "尺寸调整").(*ResizeTool)
 	resize.ensure()

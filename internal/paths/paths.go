@@ -15,15 +15,20 @@ import (
 // SupportedInputExtensions lists every extension the engine layer can read.
 // .apng is here because an animated PNG is a PNG with an animation chunk, and
 // the convention of naming it .apng is what lets the GIF tool find it.
+//
+// 视频（.mp4 / .m4v / .mov）只能被 GIF 页读：它们不是图片，其它工具拿到会报
+// 「不是支持的图片格式」。白名单不区分工具的，所以这里放行，由各页自己拒绝。
 var SupportedInputExtensions = map[string]bool{
 	".jpg": true, ".jpeg": true, ".png": true, ".apng": true, ".webp": true, ".gif": true,
 	".bmp": true, ".tif": true, ".tiff": true, ".ico": true, ".svg": true,
 	".avif": true, ".heic": true, ".heif": true,
+	".mp4": true, ".m4v": true, ".mov": true,
 }
 
 // ImageExtensions is the dialog filter set, without SVG.
 var ImageExtensions = []string{
 	"jpg", "jpeg", "png", "apng", "webp", "gif", "bmp", "tif", "tiff", "ico", "avif", "heic", "heif", "svg",
+	"mp4", "m4v", "mov",
 }
 
 // ErrEmptyPath reports an empty or whitespace-only user path.
