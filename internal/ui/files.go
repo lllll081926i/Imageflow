@@ -167,7 +167,7 @@ func (a *App) fileBrowserGrid(c *myui.Context, st style, items []batch.Item, gri
 	if a.fileLayout == 1 {
 		width, height = 132, 136
 	} else if a.fileLayout == 2 {
-		width, height = 210, 64
+		width, height = 196, 52
 	}
 	c.Key(fmt.Sprintf("file-browser-%d", a.fileLayout))
 	myui.GridView(c, grid, len(items), width, height, func(index int) {
@@ -199,9 +199,9 @@ func (a *App) fileBrowserGrid(c *myui.Context, st style, items []batch.Item, gri
 					}
 				})
 			}
-			myui.Row(c).FillWidth().MinWidth(0).Gap(4).AlignItems(myui.Center).Children(func() {
+			myui.Row(c).FillWidth().MinWidth(0).Gap(6).AlignItems(myui.Center).Children(func() {
 				if a.fileLayout == 2 {
-					a.thumbBox(c, st, item)
+					a.thumbBoxSize(c, st, item, 36)
 				}
 				myui.Column(c).Grow(1).MinWidth(0).Clip().Children(func() {
 					myui.Text(c, item.Name).FillWidth().FontSize(11).SingleLine().TextColor(st.Text)
@@ -225,14 +225,18 @@ func (a *App) fileBrowserGrid(c *myui.Context, st style, items []batch.Item, gri
 }
 
 func (a *App) thumbBox(c *myui.Context, st style, item *batch.Item) {
-	box := myui.Row(c).Size(48, 48).Radius(st.RadiusPill).AlignItems(myui.Center).
+	a.thumbBoxSize(c, st, item, 48)
+}
+
+func (a *App) thumbBoxSize(c *myui.Context, st style, item *batch.Item, size float32) {
+	box := myui.Row(c).Size(size, size).Radius(st.RadiusPill).AlignItems(myui.Center).
 		Justify(myui.Center).Background(st.Recessed).Clip()
 	box.Children(func() {
 		if bitmap := a.fileThumbs.bitmap(item); bitmap != nil {
-			myui.Image(c, bitmap).Size(48, 48).Fit(myui.Contain)
+			myui.Image(c, bitmap).Size(size, size).Fit(myui.Contain)
 			return
 		}
-		myui.Icon(c, lucide.FileImage()).Width(17).Height(17).TextColor(st.TextDim)
+		myui.Icon(c, lucide.FileImage()).Width(size*0.36).Height(size*0.36).TextColor(st.TextDim)
 	})
 }
 

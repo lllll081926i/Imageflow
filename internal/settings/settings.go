@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/lllll081926i/imageflow-go/internal/output"
 )
 
 // ConflictStrategy mirrors ImageFlow's output conflict policies.
@@ -212,6 +214,10 @@ func DefaultConcurrency() int {
 // Default returns the settings a fresh install uses.
 func Default() Settings {
 	executable, _ := os.Executable()
+	return defaultWith(executable)
+}
+
+func defaultWith(executable string) Settings {
 	return Settings{
 		MaxConcurrency:          DefaultConcurrency(),
 		OutputPrefix:            "IF",
@@ -246,7 +252,8 @@ func Path() (string, error) {
 // Load reads the settings file, falling back to defaults when it is missing
 // or unreadable. A malformed file is not fatal: the app starts with defaults.
 func Load() Settings {
-	out := Default()
+	executable, _ := os.Executable()
+	out := defaultWith(executable)
 	path, err := Path()
 	if err != nil {
 		return out
@@ -256,16 +263,20 @@ func Load() Settings {
 		return out
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return Default()
+		return defaultWith(executable)
 	}
-	out.normalize()
+	out.normalizeWith(executable, path)
 	return out
 }
 
 func (s *Settings) normalize() {
-	defaults := Default()
 	executable, _ := os.Executable()
 	configurationPath, _ := Path()
+	s.normalizeWith(executable, configurationPath)
+}
+
+func (s *Settings) normalizeWith(executable, configurationPath string) {
+	defaults := defaultWith(executable)
 	s.AIModelsDir = resolveModelDirectory(s.AIModelsDir, executable, configurationPath)
 	if s.AIModelSource != "github" && s.AIModelSource != "mirror" {
 		s.AIModelSource = defaults.AIModelSource
@@ -392,35 +403,19 @@ func Save(s Settings) error {
 }
 
 func SaveTo(path string, s Settings) error {
-	s.normalize()
-	if sameModelDirectory(s.AIModelsDir, Default().AIModelsDir) {
+	executable, _ := os.Executable()
+	s.normalizeWith(executable, path)
+	if sameModelDirectory(s.AIModelsDir, defaultWith(executable).AIModelsDir) {
 		s.AIModelsDir = "models"
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
 	}
 	raw, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".settings-*.json")
-	if err != nil {
+	return output.Atomic(path, func(f *os.File) error {
+		_, err := f.Write(raw)
 		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(raw); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
+	})
 }
 
 func resolveModelDirectory(saved, executable, configurationPath string) string {
@@ -472,7 +467,7 @@ func PushRecent(current []string, value string) []string {
 }
 
 func normalizeRecent(v string) string {
-	v = trimSpaces(v)
+	v = strings.TrimSpace(v)
 	if v == "" {
 		return ""
 	}
@@ -484,29 +479,7 @@ func normalizeRecent(v string) string {
 
 func recentKey(v string) string {
 	if runtime.GOOS == "windows" {
-		return lowerASCII(v)
+		return strings.ToLower(v)
 	}
 	return v
-}
-
-func lowerASCII(s string) string {
-	b := []byte(s)
-	for i, c := range b {
-		if c >= 'A' && c <= 'Z' {
-			b[i] = c + 32
-		}
-	}
-	return string(b)
-}
-
-func trimSpaces(s string) string {
-	start := 0
-	for start < len(s) && (s[start] == ' ' || s[start] == '\t') {
-		start++
-	}
-	end := len(s)
-	for end > start && (s[end-1] == ' ' || s[end-1] == '\t') {
-		end--
-	}
-	return s[start:end]
 }

@@ -121,25 +121,8 @@ func RenderCanvas(req CanvasRequest) (image.Image, error) {
 		return nil, err
 	}
 	canvas := image.NewNRGBA(image.Rect(0, 0, w, h))
-	if strings.TrimSpace(req.BackgroundImage) != "" {
-		opened, err := codec.OpenSRGB(req.BackgroundImage)
-		if err == nil {
-			filled := imaging.Fill(opened.Image, w, h, imaging.Center, imaging.Lanczos)
-			draw.Draw(canvas, canvas.Bounds(), filled, filled.Bounds().Min, draw.Src)
-			dim := clampF(req.BackgroundDim, 0, 100) / 100
-			if dim > 0 {
-				draw.Draw(canvas, canvas.Bounds(),
-					&image.Uniform{color.NRGBA{A: uint8(dim * 255)}}, image.Point{}, draw.Over)
-			}
-		} else {
-			return nil, fmt.Errorf("背景图读取失败：%w", err)
-		}
-	} else {
-		bg := markColor(req.Background)
-		if strings.TrimSpace(req.Background) == "" {
-			bg = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
-		}
-		draw.Draw(canvas, canvas.Bounds(), &image.Uniform{bg}, image.Point{}, draw.Src)
+	if err := fillBackground(canvas, req.Background, color.NRGBA{R: 255, G: 255, B: 255, A: 255}, req.BackgroundImage, req.BackgroundDim); err != nil {
+		return nil, err
 	}
 	for i, layer := range req.Layers {
 		if err := drawCanvasLayer(canvas, layer); err != nil {

@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/lllll081926i/imageflow-go/internal/netdl"
 )
 
 func ImportLocalModel(ctx context.Context, root, parameter string, scale int) (Model, error) {
@@ -66,7 +68,7 @@ func ImportLocalModel(ctx context.Context, root, parameter string, scale int) (M
 			input.Close()
 			return Model{}, err
 		}
-		count, copyErr := io.Copy(output, io.LimitReader(contextReader{ctx, input}, limit+1))
+		count, copyErr := io.Copy(output, io.LimitReader(netdl.ContextReader{Ctx: ctx, Reader: input}, limit+1))
 		input.Close()
 		closeErr := output.Close()
 		if copyErr != nil {

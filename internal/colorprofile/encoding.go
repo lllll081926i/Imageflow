@@ -1,11 +1,17 @@
 package colorprofile
 
 import (
+	"context"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
 	"math"
+	"runtime"
+	"sync"
 )
+
+type contextType = context.Context
 
 type Chromaticities struct{ White, Red, Green, Blue [2]float64 }
 type Encoding struct {
@@ -180,18 +186,57 @@ func (e Encoding) linear(v float64) float64 {
 		return math.Pow((v+.055)/1.055, 2.4)
 	}
 }
-func srgbEncode(v float64) uint16 {
-	v = math.Max(0, math.Min(1, v))
-	if v <= .0031308 {
-		v *= 12.92
-	} else {
-		v = 1.055*math.Pow(v, 1/2.4) - .055
+var (
+	srgbLUTOnce sync.Once
+	srgbLUT     [65536]uint16
+)
+
+func initSRGBLUT() {
+	for i := range srgbLUT {
+		v := float64(i) / 65535
+		if v <= .0031308 {
+			v *= 12.92
+		} else {
+			v = 1.055*math.Pow(v, 1/2.4) - .055
+		}
+		srgbLUT[i] = uint16(math.Round(v * 65535))
 	}
-	return uint16(math.Round(v * 65535))
+}
+
+func srgbEncode(v float64) uint16 {
+	srgbLUTOnce.Do(initSRGBLUT)
+	if v <= 0 {
+		return 0
+	}
+	if v >= 1 {
+		return 65535
+	}
+	return srgbLUT[int(v*65535+0.5)]
+}
+
+func parallelRowsCP(h, total int, fn func(y0, y1 int)) {
+	workers := runtime.GOMAXPROCS(0)
+	if workers <= 1 || total < 32768 || h < 8 {
+		fn(0, h)
+		return
+	}
+	if workers > h {
+		workers = h
+	}
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for worker := range workers {
+		y0 := worker * h / workers
+		y1 := (worker + 1) * h / workers
+		go func() {
+			defer wg.Done()
+			fn(y0, y1)
+		}()
+	}
+	wg.Wait()
 }
 
 // DecodeEncoding 将 PNG / CICP 描述的像素转换到 sRGB。HDR 输出为 SDR。
-// PQ 采用 ST 2084 绝对亮度；HLG 采用 BT.2100 的 1000 nit、1.2 系统伽马。
 func DecodeEncoding(img image.Image, e Encoding) (image.Image, error) {
 	if e.Gamma < 0 || math.IsNaN(e.Gamma) || math.IsInf(e.Gamma, 0) {
 		return nil, fmt.Errorf("无效的 PNG 伽马")
@@ -200,64 +245,130 @@ func DecodeEncoding(img image.Image, e Encoding) (image.Image, error) {
 	if err != nil {
 		return nil, err
 	}
+	srgbLUTOnce.Do(initSRGBLUT)
 	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	out := image.NewNRGBA64(image.Rect(0, 0, w, h))
+	if w <= 0 || h <= 0 {
+		return out, nil
+	}
 	hdr := e.Transfer == 16 || e.Transfer == 18
-	var curve [65536]float64
-	for i := range curve {
-		curve[i] = e.linear(float64(i) / 65535)
-	}
-	linear := func(c color.NRGBA64) [3]float64 {
-		v := m.vec([3]float64{curve[c.R], curve[c.G], curve[c.B]})
-		if e.Transfer == 18 {
-			y := math.Max(0, .2126*v[0]+.7152*v[1]+.0722*v[2])
-			s := 1000 * math.Pow(y, .2)
-			for i := range 3 {
-				v[i] *= s
-			}
+
+	var curve16 *[65536]float64
+	var curve8 [256]float64
+	_, isNRGBA := img.(*image.NRGBA)
+	_, isRGBA := img.(*image.RGBA)
+	_, isYCbCr := img.(*image.YCbCr)
+	eightBit := isNRGBA || isRGBA || isYCbCr
+	if eightBit {
+		for i := range curve8 {
+			curve8[i] = e.linear(float64(i) / 255)
 		}
-		return v
+	} else {
+		curve16 = new([65536]float64)
+		for i := range curve16 {
+			curve16[i] = e.linear(float64(i) / 65535)
+		}
 	}
-	// 依据实际峰值确定扩展 Reinhard 白点，避免依赖缺失的 HDR 峰值标签。
+
+	readPixel := func(x, y int) (r, g, bl float64, a uint16) {
+		switch s := img.(type) {
+		case *image.NRGBA:
+			so := s.PixOffset(b.Min.X+x, b.Min.Y+y)
+			return curve8[s.Pix[so+0]], curve8[s.Pix[so+1]], curve8[s.Pix[so+2]], uint16(s.Pix[so+3]) * 257
+		case *image.RGBA:
+			so := s.PixOffset(b.Min.X+x, b.Min.Y+y)
+			pa := s.Pix[so+3]
+			pr, pg, pb := s.Pix[so+0], s.Pix[so+1], s.Pix[so+2]
+			if pa > 0 && pa < 255 {
+				ia := uint32(pa)
+				pr = uint8(min(255, (uint32(pr)*255+ia/2)/ia))
+				pg = uint8(min(255, (uint32(pg)*255+ia/2)/ia))
+				pb = uint8(min(255, (uint32(pb)*255+ia/2)/ia))
+			}
+			return curve8[pr], curve8[pg], curve8[pb], uint16(pa) * 257
+		case *image.YCbCr:
+			sx, sy := b.Min.X+x, b.Min.Y+y
+			pr, pg, pb := color.YCbCrToRGB(s.Y[s.YOffset(sx, sy)], s.Cb[s.COffset(sx, sy)], s.Cr[s.COffset(sx, sy)])
+			return curve8[pr], curve8[pg], curve8[pb], 65535
+		case *image.NRGBA64:
+			c := s.NRGBA64At(b.Min.X+x, b.Min.Y+y)
+			return curve16[c.R], curve16[c.G], curve16[c.B], c.A
+		default:
+			c := straightPixel(img, b.Min.X+x, b.Min.Y+y)
+			return curve16[c.R], curve16[c.G], curve16[c.B], c.A
+		}
+	}
+
 	peak := 203.0
 	if hdr {
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			for x := b.Min.X; x < b.Max.X; x++ {
-				c := straightPixel(img, x, y)
-				if c.A == 0 {
-					continue
-				}
-				v := linear(c)
-				peak = math.Max(peak, .2126*v[0]+.7152*v[1]+.0722*v[2])
-			}
-		}
-	}
-	white := math.Min(10000, peak) / 203
-	out := image.NewNRGBA64(image.Rect(0, 0, b.Dx(), b.Dy()))
-	for y := 0; y < b.Dy(); y++ {
-		for x := 0; x < b.Dx(); x++ {
-			c := straightPixel(img, b.Min.X+x, b.Min.Y+y)
-			v := linear(c)
-			if hdr {
-				lum := math.Max(0, .2126*v[0]+.7152*v[1]+.0722*v[2]) / 203
-				s := 0.0
-				if lum > 0 {
-					s = (1 + lum/(white*white)) / (1 + lum) / 203
-				}
-				for i := range 3 {
-					v[i] *= s
-				}
-			}
-			// 超出 sRGB 时按最大通道压缩，保留高光层次。
-			if hdr {
-				maxv := math.Max(v[0], math.Max(v[1], v[2]))
-				if maxv > 1 {
-					for i := range 3 {
-						v[i] /= maxv
+		var peakMu sync.Mutex
+		parallelRowsCP(h, w*h, func(y0, y1 int) {
+			lPeak := 203.0
+			for y := y0; y < y1; y++ {
+				for x := 0; x < w; x++ {
+					cr, cg, cb, ca := readPixel(x, y)
+					if ca == 0 {
+						continue
+					}
+					v := m.vec([3]float64{cr, cg, cb})
+					lum := .2126*v[0] + .7152*v[1] + .0722*v[2]
+					if e.Transfer == 18 && lum > 0 {
+						lum *= 1000 * math.Pow(lum, .2)
+					}
+					if lum > lPeak {
+						lPeak = lum
 					}
 				}
 			}
-			out.SetNRGBA64(x, y, color.NRGBA64{srgbEncode(v[0]), srgbEncode(v[1]), srgbEncode(v[2]), c.A})
-		}
+			peakMu.Lock()
+			if lPeak > peak {
+				peak = lPeak
+			}
+			peakMu.Unlock()
+		})
 	}
+
+	white := min(10000.0, peak) / 203
+	invWhite2 := 1 / (white * white)
+	parallelRowsCP(h, w*h, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			dRow := out.Pix[y*out.Stride:]
+			for x := 0; x < w; x++ {
+				cr, cg, cb, ca := readPixel(x, y)
+				v := m.vec([3]float64{cr, cg, cb})
+				if e.Transfer == 18 {
+					ly := max(0.0, .2126*v[0]+.7152*v[1]+.0722*v[2])
+					s := 1000 * math.Pow(ly, .2)
+					v[0] *= s
+					v[1] *= s
+					v[2] *= s
+				}
+				if hdr {
+					lum := max(0.0, .2126*v[0]+.7152*v[1]+.0722*v[2]) / 203
+					if lum > 0 {
+						s := (1 + lum*invWhite2) / (1 + lum) / 203
+						v[0] *= s
+						v[1] *= s
+						v[2] *= s
+					} else {
+						v[0], v[1], v[2] = 0, 0, 0
+					}
+					maxv := max(v[0], v[1], v[2])
+					if maxv > 1 {
+						invMax := 1 / maxv
+						v[0] *= invMax
+						v[1] *= invMax
+						v[2] *= invMax
+					}
+				}
+				o := x * 8
+				binary.BigEndian.PutUint16(dRow[o+0:], srgbEncode(v[0]))
+				binary.BigEndian.PutUint16(dRow[o+2:], srgbEncode(v[1]))
+				binary.BigEndian.PutUint16(dRow[o+4:], srgbEncode(v[2]))
+				binary.BigEndian.PutUint16(dRow[o+6:], ca)
+			}
+		}
+	})
 	return out, nil
 }

@@ -12,7 +12,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/disintegration/imaging"
 	"github.com/gen2brain/webp"
@@ -79,21 +81,32 @@ func isMP4Path(path string) bool {
 	return false
 }
 
-// ProbeAnimation reports the frame count and canvas size.
+// ProbeAnimation reports the frame count and canvas size without decoding pixels.
 func ProbeAnimation(path string) (frames, width, height int, format string, err error) {
 	if isMP4Path(path) {
-		// MP4 不解像素就能报出帧数与尺寸，不必为了一个小卡片去解全部帧。
 		info, protoErr := ProbeMP4(path)
 		if protoErr != nil {
 			return 0, 0, 0, "", protoErr
 		}
 		return info.Frames, info.Width, info.Height, "MP4", nil
 	}
-	a, err := LoadAnimation(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return 0, 0, 0, "", err
 	}
-	return len(a.Frames), a.Width, a.Height, a.Format, nil
+	defer f.Close()
+	raw, err := readAnimation(f)
+	if err != nil {
+		return 0, 0, 0, "", err
+	}
+	frames, width, height, format, err = probeAnimationBytes(raw)
+	if err != nil {
+		return 0, 0, 0, "", err
+	}
+	if frames < 2 {
+		return 0, 0, 0, "", fmt.Errorf("不是动图: %s 只有 %d 帧", format, frames)
+	}
+	return frames, width, height, format, nil
 }
 
 // LoadAnimation decodes any of the four supported animation containers.
@@ -148,19 +161,10 @@ func LoadAnimationContext(ctx context.Context, path string, fps int) (*Animation
 		}
 		return out, nil
 	case n >= 3 && head[0] == 0x89 && string(head[1:3]) == "PN":
-		if _, err := r.Seek(0, 0); err != nil {
-			return nil, err
-		}
-		raw, err := io.ReadAll(r)
-		if err != nil {
-			return nil, err
-		}
-		// A plain PNG carries no animation control chunk; treating it as a
-		// one-frame animation would silently accept still images.
-		if !bytes.Contains(raw, []byte("acTL")) {
+		if !bytes.Contains(rawInput, []byte("acTL")) {
 			return nil, fmt.Errorf("不是动图: PNG 缺少 acTL 块")
 		}
-		a, err := apng.DecodeAll(bytes.NewReader(raw))
+		a, err := apng.DecodeAll(bytes.NewReader(rawInput))
 		if err != nil {
 			return nil, err
 		}
@@ -187,17 +191,10 @@ func LoadAnimationContext(ctx context.Context, path string, fps int) (*Animation
 		}
 		return out, nil
 	case n >= 12 && string(head[0:4]) == "RIFF" && string(head[8:12]) == "WEBP":
-		if _, err := r.Seek(0, 0); err != nil {
-			return nil, err
-		}
-		raw, err := io.ReadAll(r)
-		if err != nil {
-			return nil, err
-		}
-		if !bytes.Contains(raw, []byte("ANIM")) {
+		if !bytes.Contains(rawInput, []byte("ANIM")) {
 			return nil, fmt.Errorf("不是动图: WebP 缺少 ANIM 块")
 		}
-		a, err := webp.DecodeAll(bytes.NewReader(raw))
+		a, err := webp.DecodeAll(bytes.NewReader(rawInput))
 		if err != nil {
 			return nil, err
 		}
@@ -401,9 +398,9 @@ func resizeFrames(a *Animation, req GIFRequest) error {
 	if err := animationSize(int(width), int(height), len(a.Frames)); err != nil {
 		return err
 	}
-	for i := range a.Frames {
+	parallelFrames(len(a.Frames), func(i int) {
 		a.Frames[i].Image = resizeImage(a.Frames[i].Image, int(width), int(height))
-	}
+	})
 	b := a.Frames[0].Image.Bounds()
 	a.Width, a.Height = b.Dx(), b.Dy()
 	return nil
@@ -451,27 +448,57 @@ func exportFrames(req GIFRequest) Result {
 		return Fail("WRITE_FAILED", err.Error())
 	}
 	base := strings.TrimSuffix(filepath.Base(req.InputPath), filepath.Ext(req.InputPath))
-	var written []string
-	for i := start; i < end; i++ {
+	count := end - start
+	targets := make([]string, count)
+	for idx := range count {
+		i := start + idx
 		name := fmt.Sprintf("%s_frame_%04d.%s", base, i+1, canonicalExt(format))
-		target := filepath.Join(req.OutputDir, name)
-		target, err = uniquePath(target)
+		target, err := uniquePath(filepath.Join(req.OutputDir, name))
 		if err != nil {
 			return Fail("WRITE_FAILED", err.Error())
 		}
-		quality := req.Quality
-		if quality <= 0 {
-			quality = 95
-		}
-		if err := codec.Save(animation.Frames[i].Image, target, codec.SaveOptions{Quality: quality, MetadataSource: req.InputPath}); err != nil {
-			return Fail("WRITE_FAILED", err.Error())
-		}
-		written = append(written, target)
+		targets[idx] = target
+	}
+	quality := defaultQuality(req.Quality, 95)
+	workers := min(count, runtime.GOMAXPROCS(0))
+	var (
+		mu       sync.Mutex
+		firstErr error
+		nextIdx  int
+		wg       sync.WaitGroup
+	)
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				if firstErr != nil || nextIdx >= count {
+					mu.Unlock()
+					return
+				}
+				idx := nextIdx
+				nextIdx++
+				mu.Unlock()
+				if err := codec.Save(animation.Frames[start+idx].Image, targets[idx], codec.SaveOptions{Quality: quality, MetadataSource: req.InputPath}); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return Fail("WRITE_FAILED", firstErr.Error())
 	}
 	out := OK()
 	out.OutputDir = req.OutputDir
-	out.Outputs = written
-	out.Count = len(written)
+	out.Outputs = targets
+	out.Count = len(targets)
 	return out
 }
 
@@ -505,17 +532,10 @@ func transformAnimation(req GIFRequest, mutation func(*Animation) error) Result 
 	if err := animationSize(animation.Width, animation.Height, len(animation.Frames)); err != nil {
 		return Fail("OUTPUT_TOO_LARGE", err.Error())
 	}
-	switch format {
-	case "gif":
-		err = writeGIF(animation, target, req.Quality)
-	case "apng", "png":
-		err = writeAPNG(animation, target)
-	case "webp":
-		err = writeAnimatedWebP(animation, target, req.Quality)
-	default:
-		return Fail("GIF_BAD_REQUEST", "不支持的输出格式: "+format)
-	}
-	if err != nil {
+	if err := writeAnimationContext(context.Background(), animation, target, format, req.Quality); err != nil {
+		if strings.HasPrefix(err.Error(), "不支持") {
+			return Fail("GIF_BAD_REQUEST", err.Error())
+		}
 		return Fail("WRITE_FAILED", err.Error())
 	}
 	out := OK()
@@ -529,6 +549,52 @@ func transformAnimation(req GIFRequest, mutation func(*Animation) error) Result 
 	return out
 }
 
+func writeAnimationContext(ctx context.Context, a *Animation, target, format string, quality int) error {
+	switch format {
+	case "gif":
+		return writeGIFContext(ctx, a, target, quality)
+	case "apng", "png":
+		return writeAPNGContext(ctx, a, target)
+	case "webp":
+		return writeAnimatedWebPContext(ctx, a, target, quality)
+	default:
+		return fmt.Errorf("不支持的输出格式: %s", format)
+	}
+}
+
+func parallelFrames(n int, fn func(i int)) {
+	if n <= 0 {
+		return
+	}
+	workers := min(n, runtime.GOMAXPROCS(0))
+	if workers <= 1 || n < 2 {
+		for i := range n {
+			fn(i)
+		}
+		return
+	}
+	var next int
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				i := next
+				next++
+				mu.Unlock()
+				if i >= n {
+					return
+				}
+				fn(i)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 func loopValue(loop int) int {
 	if loop < 0 {
 		return 0
@@ -540,11 +606,6 @@ func writeGIF(a *Animation, target string, quality int) error {
 	return writeGIFContext(context.Background(), a, target, quality)
 }
 
-// gifDiffMinFrames 是启用差分编码的帧数阈值。
-//
-// 实测（480×510 / 8 fps / 58 帧）：逐帧整幅 4.76 MB，差分后 3.36 MB（tol=6）。
-// 短动画省不下多少，而差分带来的透明度与子帧会让「跳到第 N 帧」依赖前面所有
-// 帧，保持逐帧整幅对兼容性更安全。
 const gifDiffMinFrames = 20
 
 func writeGIFContext(ctx context.Context, a *Animation, target string, quality int) error {
@@ -552,35 +613,19 @@ func writeGIFContext(ctx context.Context, a *Animation, target string, quality i
 		return writeGIFDiffContext(ctx, a, target, quality)
 	}
 	colors := gifColorsForQuality(quality)
-	paletted := make([]*image.Paletted, 0, len(a.Frames))
-	delays := make([]int, 0, len(a.Frames))
-	for _, frame := range a.Frames {
-		if err := ctx.Err(); err != nil {
-			return err
+	paletted := make([]*image.Paletted, len(a.Frames))
+	delays := make([]int, len(a.Frames))
+	parallelFrames(len(a.Frames), func(i int) {
+		if ctx.Err() != nil {
+			return
 		}
-		// 调色板仍然逐帧自适应，只把「查最近色」从 256 项线性搜索换成 5-5-5 位
-		// LUT 预计算。实测（视频 109 帧 / 480×510）：3.88 s → 1.48 s，PSNR
-		// 40.53 → 37.56 dB。全局调色板虽然只要 0.15 s，但 PSNR 跌到 26.48 dB，
-		// 肉眼可见的色彩变块——速度不值得那个代价。
-		paletted = append(paletted, toPaletted(frame.Image, colors))
-		d := frame.Delay / 10
-		if d < 2 {
-			d = 2
-		}
-		delays = append(delays, d)
-	}
-	out := &gif.GIF{
-		Image:     paletted,
-		Delay:     delays,
-		LoopCount: loopValue(a.Loop),
-		Config:    image.Config{ColorModel: paletted[0].Palette, Width: a.Width, Height: a.Height},
-	}
-	return codec.WriteAtomic(target, func(file *os.File) error {
-		if err := gif.EncodeAll(animationWriter{ctx, file}, out); err != nil {
-			return err
-		}
-		return ctx.Err()
+		paletted[i] = toPaletted(a.Frames[i].Image, colors)
+		delays[i] = max(2, a.Frames[i].Delay/10)
 	})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return writePalettedFrames(ctx, a, paletted, delays, target)
 }
 
 // writePalettedFrames 把已经索引化的帧写成 GIF。
@@ -693,16 +738,12 @@ func (writer animationWriter) Write(data []byte) (int, error) {
 	return writer.writer.Write(data)
 }
 
-// adaptivePalette builds a palette of at most colors entries from the frame's
-// own colours, which reproduces a photographic gradient far better than a fixed
-// lattice of evenly spaced RGB values.
 func adaptivePalette(img image.Image, colors int) color.Palette {
-	samples, _ := quantize(imaging.Fit(img, 128, 128, imaging.Linear), colors)
+	samples, _ := medianCut(imaging.Fit(img, 128, 128, imaging.Linear), colors, 1, 16, false)
 	if len(samples) == 0 {
 		return webPalette
 	}
 	pal := make(color.Palette, 0, len(samples)+1)
-	// Index 0 is the transparent key, as GIF viewers expect.
 	pal = append(pal, color.NRGBA{})
 	for _, c := range samples {
 		pal = append(pal, c)
@@ -713,26 +754,18 @@ func adaptivePalette(img image.Image, colors int) color.Palette {
 	return pal
 }
 
-// toPaletted converts an image into a paletted frame of at most colors entries.
-//
-// 调色板逐帧自适应；查最近色的方式用 5-5-5 位 LUT 预计算。
-//
-// 为什么不用「全局调色板」：它能把 109 帧 / 480×510 的构建时间从 1.45 s 降到
-// 0.15 s，但 PSNR 从 37.6 dB 跌到 26.5 dB——皮肤、头发、暗部被压成几块明显的
-// 色块，是肉眼可见的退化。速度不值得那个代价。
 func toPaletted(img image.Image, colors int) *image.Paletted {
 	pal := adaptivePalette(img, colors)
+	var palRGB [256][3]int32
+	palLen := min(len(pal), 256)
+	for i := 1; i < palLen; i++ {
+		pc := color.NRGBAModel.Convert(pal[i]).(color.NRGBA)
+		palRGB[i] = [3]int32{int32(pc.R), int32(pc.G), int32(pc.B)}
+	}
 	bounds := img.Bounds()
-	paletted := image.NewPaletted(image.Rect(0, 0, bounds.Dx(), bounds.Dy()), pal)
+	w, h := bounds.Dx(), bounds.Dy()
+	paletted := image.NewPaletted(image.Rect(0, 0, w, h), pal)
 
-	// LUT 把 RGB 量化到 32768 个格子，每格只算一次最近色。对它来说，原先的
-	// 「逐像素在 256 项里线搜索」是主要开销（实测占 44%）。
-	//
-	// 透明像素不进 LUT，直接返回索引 0。这不是优化，而是正确性要求：LUT 的键
-	// 只有 RGB 的 5-5-5 位，不含 alpha。若把 alpha 也丢进同一个桶，结果是「先
-	// 出现的那类 alpha 赢了整桶」：一张 RGB 恒定、alpha 从 0 渐变的抗锯齿边缘
-	// 会因为首像素透明，把整帧实色区域全部抹成透明（实测 32 列全透明）。
-	// GIF 的 alpha 只有「全透明 / 全不透明」两种，所以这个分支就够了。
 	var lookup [32768]int16
 	for i := range lookup {
 		lookup[i] = -1
@@ -744,32 +777,31 @@ func toPaletted(img image.Image, colors int) *image.Paletted {
 		key := uint32(r>>3)<<10 | uint32(g>>3)<<5 | uint32(b>>3)
 		index := lookup[key]
 		if index < 0 {
-			// alpha 传 255：上面的分支已经拦住了透明像素，进到这里的都是实色，
-			// 最近色只取决于 RGB。
-			index = int16(nearestIndexPalette(color.NRGBA{R: r, G: g, B: b, A: 255}, pal))
+			best := 1
+			bestDist := int32(1 << 30)
+			ri, gi, bi := int32(r), int32(g), int32(b)
+			for i := 1; i < palLen; i++ {
+				dr := ri - palRGB[i][0]
+				dg := gi - palRGB[i][1]
+				db := bi - palRGB[i][2]
+				if d := dr*dr + dg*dg + db*db; d < bestDist {
+					bestDist = d
+					best = i
+				}
+			}
+			index = int16(best)
 			lookup[key] = index
 		}
 		return uint8(index)
 	}
 
-	// 快路径：源图是 NRGBA 时直接读 Pix，跳过 At() 的接口分派。
-	if nrgba, ok := img.(*image.NRGBA); ok {
-		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			row := paletted.PixOffset(0, y-bounds.Min.Y)
-			source := nrgba.PixOffset(bounds.Min.X, y)
-			for x := 0; x < bounds.Dx(); x++ {
-				i := source + x*4
-				paletted.Pix[row+x] = resolve(nrgba.Pix[i], nrgba.Pix[i+1], nrgba.Pix[i+2], nrgba.Pix[i+3])
-			}
-		}
-		return paletted
-	}
-
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		row := paletted.PixOffset(0, y-bounds.Min.Y)
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			r, g, b, a := img.At(x, y).RGBA()
-			paletted.Pix[row+x-bounds.Min.X] = resolve(uint8(r>>8), uint8(g>>8), uint8(b>>8), uint8(a>>8))
+	s := asNRGBA(img)
+	for y := 0; y < h; y++ {
+		sr := s.Pix[y*s.Stride:]
+		dr := paletted.Pix[y*paletted.Stride:]
+		for x := 0; x < w; x++ {
+			o := x * 4
+			dr[x] = resolve(sr[o+0], sr[o+1], sr[o+2], sr[o+3])
 		}
 	}
 	return paletted

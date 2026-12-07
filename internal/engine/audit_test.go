@@ -434,3 +434,78 @@ func firstInk(img image.Image) int {
 	}
 	return best
 }
+
+// TestSubImageAndNilSafetyContracts ensures pixel transforms handle nil inputs
+// safely (untyped nil) and produce identical results for non-zero Bounds().Min
+// sub-images without reading margin sentinel pixels.
+func TestSubImageAndNilSafetyContracts(t *testing.T) {
+	if asNRGBA(nil) != nil || cloneNRGBA(nil) != nil {
+		t.Fatal("asNRGBA/cloneNRGBA(nil) must return nil")
+	}
+	if ApplyFilter(nil, FilterRequest{Kind: "invert", Strength: 100}) != nil {
+		t.Fatal("ApplyFilter(nil) must return nil")
+	}
+	if Grade(nil, GradeParams{Contrast: 10}) != nil {
+		t.Fatal("Grade(nil) must return nil")
+	}
+	if _, err := RenderEdit(nil, EditRequest{Opacity: 100}); err == nil {
+		t.Fatal("RenderEdit(nil) must return an error")
+	}
+
+	base := image.NewNRGBA(image.Rect(0, 0, 20, 16))
+	sentinel := color.NRGBA{R: 255, G: 0, B: 255, A: 255}
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 20; x++ {
+			base.SetNRGBA(x, y, sentinel)
+		}
+	}
+	rect := image.Rect(4, 3, 12, 9)
+	for y := rect.Min.Y; y < rect.Max.Y; y++ {
+		for x := rect.Min.X; x < rect.Max.X; x++ {
+			base.SetNRGBA(x, y, color.NRGBA{
+				R: uint8((x - rect.Min.X) * 20),
+				G: uint8((y - rect.Min.Y) * 30),
+				B: 90,
+				A: 200,
+			})
+		}
+	}
+	sub := base.SubImage(rect)
+	cropped := cloneNRGBA(sub)
+
+	if subAnalysis, cropAnalysis := Analyze(AnalysisRequest{Image: sub}), Analyze(AnalysisRequest{Image: cropped}); subAnalysis != cropAnalysis {
+		t.Fatalf("Analyze(sub) != Analyze(cropped): %+v vs %+v", subAnalysis, cropAnalysis)
+	}
+
+	assertSame := func(name string, gotSub, gotCrop image.Image) {
+		t.Helper()
+		b1, b2 := gotSub.Bounds(), gotCrop.Bounds()
+		if b1.Dx() != b2.Dx() || b1.Dy() != b2.Dy() {
+			t.Fatalf("%s size mismatch: %v vs %v", name, b1, b2)
+		}
+		for y := 0; y < b1.Dy(); y++ {
+			for x := 0; x < b1.Dx(); x++ {
+				c1 := gotSub.At(b1.Min.X+x, b1.Min.Y+y)
+				c2 := gotCrop.At(b2.Min.X+x, b2.Min.Y+y)
+				if c1 != c2 {
+					t.Fatalf("%s pixel (%d,%d) mismatch: %v vs %v", name, x, y, c1, c2)
+				}
+			}
+		}
+	}
+
+	for _, kind := range []string{"invert", "grayscale", "blur"} {
+		req := FilterRequest{Kind: kind, Strength: 100, Radius: 2}
+		assertSame("filter/"+kind, ApplyFilter(sub, req), ApplyFilter(cropped, req))
+	}
+	assertSame("grade", Grade(sub, GradeParams{Contrast: 20}), Grade(cropped, GradeParams{Contrast: 20}))
+	eSub, err := RenderEdit(sub, EditRequest{Opacity: 100, Grayscale: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eCrop, err := RenderEdit(cropped, EditRequest{Opacity: 100, Grayscale: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSame("renderEdit", eSub, eCrop)
+}

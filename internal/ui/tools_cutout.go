@@ -128,7 +128,7 @@ func (t *CutoutTool) Panel(c *myui.Context, a *App) {
 					Tooltip(tier.Label() + " · " + spec.Purpose)
 				switch {
 				case active:
-					card = card.Background(st.CardHover).Border(1, st.Brand)
+					card = card.Background(st.BrandSoft).Border(1, st.Brand)
 				case card.Hovered():
 					card = card.Background(st.CardHover).Border(1, st.Brand)
 				default:
@@ -136,14 +136,14 @@ func (t *CutoutTool) Panel(c *myui.Context, a *App) {
 				}
 				tint := st.Text
 				if active {
-					tint = st.Brand
+					tint = st.BrandText
 				}
 				button := card
 				button.OnClick(func() { t.model = spec.Name })
 				button.Children(func() {
 					myui.Row(c).FillWidth().Gap(8).AlignItems(myui.Center).Children(func() {
 						myui.Text(c, tier.Label()).FontSize(11.5).TextColor(st.TextDim)
-						myui.Text(c, spec.Label).FontSize(12.5).TextColor(tint)
+						myui.Text(c, spec.Label).FontSize(12.5).FontWeight(600).TextColor(tint)
 					})
 				})
 				continue
@@ -183,12 +183,13 @@ func (t *CutoutTool) Panel(c *myui.Context, a *App) {
 
 	sectionCard(c, "边缘", func() {
 		sliderRow(c, "羽化", &t.feather, 0, 4, 0.5, "%.1f px")
+		switchField(c, &t.advanced, "高级选项（去白边与阈值）")
 		if t.advanced {
 			revealBlock(c, "cutout-advanced", func() {
 				sliderRow(c, "去白边", &t.despill, 0, 100, 5, "%.0f%%")
 				sliderRow(c, "二值化阈值", &t.threshold, 0, 255, 1, "%.0f")
 				if t.threshold > 0 {
-					warnAlert(c, "阈值大于 0 会得到硬边，头发丝会被切断")
+					warnAlert(c, "开启阈值将二值化边缘，可能损失发丝细节")
 				}
 			})
 		}

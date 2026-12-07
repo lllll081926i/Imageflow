@@ -211,7 +211,7 @@ func RenderRichTextImage(req RichTextRequest) (image.Image, error) {
 			if targetW < 1 {
 				continue
 			}
-			targetH := maxInt(1, int(float64(opened.Height)*float64(targetW)/float64(opened.Width)))
+			targetH := max(1, int(float64(opened.Height)*float64(targetW)/float64(opened.Width)))
 			if err := output.CheckSize(targetW, targetH); err != nil {
 				return nil, err
 			}

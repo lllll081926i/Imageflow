@@ -64,6 +64,7 @@ var (
 	fontIndex     map[string]string // lower-case base name -> absolute path
 
 	faceCacheMu sync.Mutex
+	sfntCache   = map[string]*sfnt.Font{}
 	faceCache   = map[faceKey]*fontHolder{}
 
 	// fontMu serialises every glyph operation: x/image/font/opentype caches
@@ -205,9 +206,13 @@ func FontFace(label string, size int, dpi int, bold bool) (font.Face, error) {
 	if h, ok := faceCache[key]; ok {
 		return h.face, nil
 	}
-	f, err := loadSFNT(path)
-	if err != nil {
-		return nil, err
+	f, ok := sfntCache[path]
+	if !ok {
+		f, err = loadSFNT(path)
+		if err != nil {
+			return nil, err
+		}
+		sfntCache[path] = f
 	}
 	face, err := opentype.NewFace(f, &opentype.FaceOptions{
 		Size:    float64(size),

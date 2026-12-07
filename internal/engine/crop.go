@@ -6,7 +6,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/disintegration/imaging"
 
@@ -159,7 +161,7 @@ func Split(req SplitRequest) Result {
 
 func centerSquare(img image.Image) image.Image {
 	b := img.Bounds()
-	side := minInt(b.Dx(), b.Dy())
+	side := min(b.Dx(), b.Dy())
 	x0 := b.Min.X + (b.Dx()-side)/2
 	y0 := b.Min.Y + (b.Dy()-side)/2
 	return imaging.Crop(img, image.Rect(x0, y0, x0+side, y0+side))
@@ -174,8 +176,7 @@ func cutCells(img image.Image, dir, baseName string, cols, rows int, format stri
 		return Fail("WRITE_FAILED", err.Error())
 	}
 	b := img.Bounds()
-	cellW := b.Dx() / cols
-	cellH := b.Dy() / rows
+	cellW, cellH := b.Dx()/cols, b.Dy()/rows
 	if cellW < 1 || cellH < 1 {
 		return Fail("BAD_INPUT", "图像尺寸小于切分数量")
 	}
@@ -185,31 +186,66 @@ func cutCells(img image.Image, dir, baseName string, cols, rows int, format stri
 	if baseName == "" || baseName == "." {
 		baseName = kind
 	}
-	qualityValue := quality
-	if qualityValue <= 0 {
-		qualityValue = 95
+	qualityValue := defaultQuality(quality, 95)
+
+	type job struct {
+		idx    int
+		rect   image.Rectangle
+		target string
 	}
-	var written []string
+	jobs := make([]job, 0, rows*cols)
+	written := make([]string, rows*cols)
 	for r := 0; r < rows; r++ {
 		for c := 0; c < cols; c++ {
-			rect := image.Rect(
-				b.Min.X+c*cellW,
-				b.Min.Y+r*cellH,
-				b.Min.X+(c+1)*cellW,
-				b.Min.Y+(r+1)*cellH,
-			)
-			cell := imaging.Crop(img, rect)
 			name := fmt.Sprintf("%s_%02d_%02d.%s", baseName, r+1, c+1, canonicalExt(format))
-			target := filepath.Join(dir, name)
-			target, err := uniquePath(target)
+			target, err := uniquePath(filepath.Join(dir, name))
 			if err != nil {
 				return Fail("WRITE_FAILED", err.Error())
 			}
-			if err := codec.Save(cell, target, codec.SaveOptions{Quality: qualityValue, MetadataSource: metadataSource}); err != nil {
-				return Fail("WRITE_FAILED", err.Error())
-			}
-			written = append(written, target)
+			idx := r*cols + c
+			written[idx] = target
+			jobs = append(jobs, job{
+				idx:    idx,
+				rect:   image.Rect(b.Min.X+c*cellW, b.Min.Y+r*cellH, b.Min.X+(c+1)*cellW, b.Min.Y+(r+1)*cellH),
+				target: target,
+			})
 		}
+	}
+	workers := min(len(jobs), runtime.GOMAXPROCS(0))
+	var (
+		mu       sync.Mutex
+		firstErr error
+		nextIdx  int
+		wg       sync.WaitGroup
+	)
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				if firstErr != nil || nextIdx >= len(jobs) {
+					mu.Unlock()
+					return
+				}
+				j := jobs[nextIdx]
+				nextIdx++
+				mu.Unlock()
+				cell := imaging.Crop(img, j.rect)
+				if err := codec.Save(cell, j.target, codec.SaveOptions{Quality: qualityValue, MetadataSource: metadataSource}); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return Fail("WRITE_FAILED", firstErr.Error())
 	}
 	out := OK()
 	out.OutputDir = dir

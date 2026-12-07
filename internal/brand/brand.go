@@ -16,7 +16,6 @@ import (
 	"bytes"
 	"image"
 	"image/color"
-	"image/png"
 	"sync"
 )
 
@@ -43,7 +42,6 @@ const RepoLabel = "lllll081926i/Imageflow"
 var (
 	markMu  sync.Mutex
 	markMap map[int]*image.NRGBA
-	pngMap  map[int][]byte
 )
 
 // Mark returns the embedded mark at one size, or nil for a size this build does
@@ -74,29 +72,7 @@ func Mark(size int) image.Image {
 // PNG returns the embedded mark at one size as PNG bytes, for the tray and the
 // platform, which take a picture rather than an image.Image.
 func PNG(size int) []byte {
-	markMu.Lock()
-	if data, ok := pngMap[size]; ok {
-		markMu.Unlock()
-		return data
-	}
-	markMu.Unlock()
-
-	img := Mark(size)
-	if img == nil {
-		return nil
-	}
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		return nil
-	}
-	data := buf.Bytes()
-
-	markMu.Lock()
-	if pngMap == nil {
-		pngMap = map[int][]byte{}
-	}
-	pngMap[size] = data
-	markMu.Unlock()
+	data, _ := markFile(size)
 	return data
 }
 

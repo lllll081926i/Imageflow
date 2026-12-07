@@ -2,6 +2,7 @@ package thumbs
 
 import (
 	"bytes"
+	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -11,26 +12,19 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
-
-	"github.com/disintegration/imaging"
+	"sync/atomic"
 
 	"github.com/lllll081926i/imageflow-go/internal/codec"
 )
 
 const (
-	// MaxEdge caps the thumbnail's long edge in pixels.
-	MaxEdge = 256
-	// MemoryEntries caps the in-memory LRU size.
+	MaxEdge       = 256
 	MemoryEntries = 256
-	// MemoryBytes caps the total decoded bytes held in memory.
-	MemoryBytes = 32 << 20
-	// DiskFiles caps how many files the on-disk cache keeps.
-	DiskFiles = 800
-	// DiskBytes caps the total size of the on-disk cache.
-	DiskBytes = 128 << 20
+	MemoryBytes   = 32 << 20
+	DiskFiles     = 800
+	DiskBytes     = 128 << 20
 )
 
-// Info is one rendered thumbnail.
 type Info struct {
 	Image    image.Image
 	Data     []byte
@@ -40,22 +34,33 @@ type Info struct {
 }
 
 type memoryEntry struct {
+	key  string
 	info *Info
 	size int
 }
 
-// Cache keeps decoded thumbnails in memory and encoded ones on disk.
-type Cache struct {
-	mu         sync.Mutex
-	order      []string // LRU keys, oldest first
-	entries    map[string]*memoryEntry
-	totalBytes int
-	dir        string
+type inflightCall struct {
+	done chan struct{}
+	info *Info
+	err  error
 }
 
-// New creates a cache rooted at the user's cache directory.
+type Cache struct {
+	mu       sync.Mutex
+	lru      *list.List // front = newest, back = oldest
+	entries  map[string]*list.Element
+	inflight map[string]*inflightCall
+	total    int
+	dir      string
+	writes   atomic.Uint64
+}
+
 func New() *Cache {
-	c := &Cache{entries: map[string]*memoryEntry{}}
+	c := &Cache{
+		lru:      list.New(),
+		entries:  map[string]*list.Element{},
+		inflight: map[string]*inflightCall{},
+	}
 	base, err := os.UserCacheDir()
 	if err == nil {
 		dir := filepath.Join(base, "imageflow", "thumb_cache")
@@ -71,42 +76,53 @@ func keyFor(path string, modTimeNS, size int64) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Get returns a cached thumbnail, rendering it when missing.
 func (c *Cache) Get(path string, modTimeNS, size int64) (*Info, error) {
 	key := keyFor(path, modTimeNS, size)
 	c.mu.Lock()
-	if entry, ok := c.entries[key]; ok {
-		c.touchLocked(key)
+	if elem, ok := c.entries[key]; ok {
+		c.lru.MoveToFront(elem)
+		info := elem.Value.(*memoryEntry).info
 		c.mu.Unlock()
-		return entry.info, nil
+		return info, nil
 	}
+	if call, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		<-call.done
+		return call.info, call.err
+	}
+	call := &inflightCall{done: make(chan struct{})}
+	c.inflight[key] = call
 	dir := c.dir
 	c.mu.Unlock()
 
+	var info *Info
+	var err error
 	if dir != "" {
-		if info, err := readDisk(dir, key); err == nil {
-			c.remember(key, info)
-			return info, nil
+		info, err = readDisk(dir, key)
+	}
+	if info == nil {
+		info, err = render(path)
+		if err == nil && dir != "" {
+			c.writeDisk(dir, key, info.Data)
 		}
 	}
+	if err == nil {
+		c.remember(key, info)
+	}
 
-	info, err := render(path)
-	if err != nil {
-		return nil, err
-	}
-	if dir != "" {
-		writeDisk(dir, key, info.Data)
-	}
-	c.remember(key, info)
-	return info, nil
+	c.mu.Lock()
+	delete(c.inflight, key)
+	call.info, call.err = info, err
+	close(call.done)
+	c.mu.Unlock()
+	return info, err
 }
 
 func render(path string) (*Info, error) {
-	opened, err := codec.OpenSRGB(path)
+	thumb, err := codec.OpenThumbnail(path, MaxEdge)
 	if err != nil {
 		return nil, err
 	}
-	thumb := imaging.Fit(opened.Image, MaxEdge, MaxEdge, imaging.Lanczos)
 	var buf bytes.Buffer
 	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
 	if err := encoder.Encode(&buf, thumb); err != nil {
@@ -132,7 +148,7 @@ func readDisk(dir, key string) (*Info, error) {
 	return &Info{Image: img, Data: data, Width: b.Dx(), Height: b.Dy(), FromDisk: true}, nil
 }
 
-func writeDisk(dir, key string, data []byte) {
+func (c *Cache) writeDisk(dir, key string, data []byte) {
 	target := filepath.Join(dir, key+".png")
 	tmp, err := os.CreateTemp(dir, ".thumb-*")
 	if err != nil {
@@ -152,7 +168,9 @@ func writeDisk(dir, key string, data []byte) {
 		os.Remove(name)
 		return
 	}
-	pruneIfNeeded(dir)
+	if c.writes.Add(1)%32 == 0 {
+		go pruneIfNeeded(dir)
+	}
 }
 
 func pruneIfNeeded(dir string) {
@@ -181,9 +199,6 @@ func pruneIfNeeded(dir string) {
 	if len(files) <= DiskFiles && total <= DiskBytes {
 		return
 	}
-	// Oldest first, then drop until both budgets hold. The index walks the sorted
-	// list once; a file that cannot be removed still advances the cursor, which
-	// a slice-reslice would not do.
 	sort.Slice(files, func(i, j int) bool { return files[i].mod < files[j].mod })
 	remaining := len(files)
 	for _, f := range files {
@@ -204,41 +219,29 @@ func (c *Cache) remember(key string, info *Info) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// A key can be remembered twice when two goroutines render the same file at
-	// once; the LRU order must still hold one entry per key.
-	if old, ok := c.entries[key]; ok {
-		c.totalBytes -= old.size
-		delete(c.entries, key)
-		for i, k := range c.order {
-			if k == key {
-				c.order = append(c.order[:i], c.order[i+1:]...)
-				break
-			}
-		}
+	if elem, ok := c.entries[key]; ok {
+		old := elem.Value.(*memoryEntry)
+		c.total -= old.size
+		old.info = info
+		old.size = size
+		c.total += size
+		c.lru.MoveToFront(elem)
+	} else {
+		elem := c.lru.PushFront(&memoryEntry{key: key, info: info, size: size})
+		c.entries[key] = elem
+		c.total += size
 	}
-	c.entries[key] = &memoryEntry{info: info, size: size}
-	c.order = append(c.order, key)
-	c.totalBytes += size
-	for len(c.order) > MemoryEntries || c.totalBytes > MemoryBytes {
-		oldest := c.order[0]
-		c.order = c.order[1:]
-		if entry, ok := c.entries[oldest]; ok {
-			c.totalBytes -= entry.size
-			delete(c.entries, oldest)
+	for c.lru.Len() > MemoryEntries || c.total > MemoryBytes {
+		back := c.lru.Back()
+		if back == nil {
+			break
 		}
+		entry := c.lru.Remove(back).(*memoryEntry)
+		delete(c.entries, entry.key)
+		c.total -= entry.size
 	}
 }
 
-func (c *Cache) touchLocked(key string) {
-	for i, k := range c.order {
-		if k == key {
-			c.order = append(append(c.order[:i:i], c.order[i+1:]...), key)
-			return
-		}
-	}
-}
-
-// Len reports how many thumbnails are held in memory, for tests.
 func (c *Cache) Len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -248,15 +251,13 @@ func (c *Cache) Len() int {
 func (c *Cache) ClearMemory() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries = map[string]*memoryEntry{}
-	c.order = nil
-	c.totalBytes = 0
+	c.entries = map[string]*list.Element{}
+	c.lru.Init()
+	c.total = 0
 }
 
-// OrderLen reports the LRU order's length, for tests: it must equal Len, or an
-// entry would be evicted out of turn.
 func (c *Cache) OrderLen() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.order)
+	return c.lru.Len()
 }

@@ -1,6 +1,7 @@
 package upscale
 
 import (
+	"bytes"
 	"fmt"
 	"strconv"
 	"strings"
@@ -28,24 +29,34 @@ func validateGPUIds(value string) (string, error) {
 }
 
 type inferenceLog struct {
-	pending string
-	tail    string
+	pending []byte
+	tail    []byte
 	notify  func(int, string)
 }
 
 func (log *inferenceLog) Write(data []byte) (int, error) {
-	log.tail += string(data)
+	log.tail = append(log.tail, data...)
 	if len(log.tail) > 16<<10 {
-		log.tail = log.tail[len(log.tail)-(16<<10):]
+		keep := 16 << 10
+		copy(log.tail, log.tail[len(log.tail)-keep:])
+		log.tail = log.tail[:keep]
 	}
-	log.pending += strings.ReplaceAll(string(data), "\r", "\n")
+	for _, b := range data {
+		if b == '\r' {
+			log.pending = append(log.pending, '\n')
+		} else {
+			log.pending = append(log.pending, b)
+		}
+	}
 	for {
-		end := strings.IndexByte(log.pending, '\n')
+		end := bytes.IndexByte(log.pending, '\n')
 		if end < 0 {
 			break
 		}
-		line := strings.TrimSpace(log.pending[:end])
-		log.pending = log.pending[end+1:]
+		line := strings.TrimSpace(string(log.pending[:end]))
+		remaining := len(log.pending) - (end + 1)
+		copy(log.pending, log.pending[end+1:])
+		log.pending = log.pending[:remaining]
 		if line == "" || log.notify == nil {
 			continue
 		}
@@ -59,9 +70,11 @@ func (log *inferenceLog) Write(data []byte) (int, error) {
 		log.notify(percent, line)
 	}
 	if len(log.pending) > 4096 {
-		log.pending = log.pending[len(log.pending)-4096:]
+		keep := 4096
+		copy(log.pending, log.pending[len(log.pending)-keep:])
+		log.pending = log.pending[:keep]
 	}
 	return len(data), nil
 }
 
-func (log *inferenceLog) String() string { return log.tail }
+func (log *inferenceLog) String() string { return string(log.tail) }

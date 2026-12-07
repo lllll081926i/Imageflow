@@ -98,22 +98,25 @@ func ExpandContext(ctx context.Context, values []string) ExpandResult {
 	seen := map[string]bool{}
 	dirs := map[string]bool{}
 
-	add := func(path, rel string) {
+	add := func(path, rel string, info os.FileInfo) {
 		if ctx.Err() != nil {
+			return
+		}
+		if !SupportedInputExtensions[strings.ToLower(filepath.Ext(path))] {
+			out.Skipped = append(out.Skipped, path)
 			return
 		}
 		key := identityKey(path)
 		if seen[key] {
 			return
 		}
-		info, err := os.Stat(path)
-		if err != nil {
-			out.Skipped = append(out.Skipped, path)
-			return
-		}
-		if !SupportedInputExtensions[strings.ToLower(filepath.Ext(path))] {
-			out.Skipped = append(out.Skipped, path)
-			return
+		if info == nil {
+			var err error
+			info, err = os.Stat(path)
+			if err != nil {
+				out.Skipped = append(out.Skipped, path)
+				return
+			}
 		}
 		seen[key] = true
 		mod := info.ModTime().UnixNano()
@@ -126,6 +129,10 @@ func ExpandContext(ctx context.Context, values []string) ExpandResult {
 		})
 	}
 
+	type walkedEntry struct {
+		path string
+		info os.FileInfo
+	}
 	for _, raw := range values {
 		if ctx.Err() != nil {
 			break
@@ -140,7 +147,7 @@ func ExpandContext(ctx context.Context, values []string) ExpandResult {
 			continue
 		}
 		if !info.IsDir() {
-			add(path, "")
+			add(path, "", info)
 			continue
 		}
 		key := identityKey(path)
@@ -148,27 +155,28 @@ func ExpandContext(ctx context.Context, values []string) ExpandResult {
 			dirs[key] = true
 			out.InputDirs = append(out.InputDirs, path)
 		}
-		var walked []string
+		var walked []walkedEntry
 		_ = filepath.WalkDir(path, func(p string, d os.DirEntry, err error) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if err != nil {
+			if err != nil || d.IsDir() {
 				return nil
 			}
-			if d.IsDir() {
-				return nil
+			var dinfo os.FileInfo
+			if SupportedInputExtensions[strings.ToLower(filepath.Ext(p))] {
+				dinfo, _ = d.Info()
 			}
-			walked = append(walked, p)
+			walked = append(walked, walkedEntry{path: p, info: dinfo})
 			return nil
 		})
-		sort.Strings(walked)
-		for _, p := range walked {
-			rel, rerr := filepath.Rel(path, p)
+		sort.Slice(walked, func(i, j int) bool { return walked[i].path < walked[j].path })
+		for _, entry := range walked {
+			rel, rerr := filepath.Rel(path, entry.path)
 			if rerr != nil {
 				rel = ""
 			}
-			add(p, rel)
+			add(entry.path, rel, entry.info)
 		}
 	}
 	sort.SliceStable(out.Files, func(i, j int) bool { return out.Files[i].Path < out.Files[j].Path })
@@ -304,8 +312,22 @@ func ResolveOutput(base string, reserved []string, strategy string) (string, boo
 type OutputReservations map[string]struct{}
 
 func (reserved *OutputReservations) Reserve(base, strategy string) (string, bool, error) {
+	dirCache := map[string]string{}
+	dirKeyFor := func(path string) string {
+		dir := filepath.Dir(path)
+		dk, ok := dirCache[dir]
+		if !ok {
+			dk = identityKey(dir)
+			dirCache[dir] = dk
+		}
+		name := filepath.Base(path)
+		if runtime.GOOS == "windows" {
+			name = strings.ToLower(name)
+		}
+		return filepath.Join(dk, name)
+	}
 	resolved, exists, err := resolveOutput(base, strategy, func(path string) bool {
-		_, taken := (*reserved)[identityKey(path)]
+		_, taken := (*reserved)[dirKeyFor(path)]
 		return taken
 	})
 	if err != nil || strategy == "skip" && exists {
@@ -314,7 +336,7 @@ func (reserved *OutputReservations) Reserve(base, strategy string) (string, bool
 	if *reserved == nil {
 		*reserved = make(OutputReservations)
 	}
-	(*reserved)[identityKey(resolved)] = struct{}{}
+	(*reserved)[dirKeyFor(resolved)] = struct{}{}
 	return resolved, exists, nil
 }
 

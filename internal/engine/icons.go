@@ -11,11 +11,14 @@ import (
 	"encoding/base64"
 	"fmt"
 	"image"
+	"image/color"
 	"image/draw"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/disintegration/imaging"
 
@@ -84,28 +87,106 @@ func BuildIconSet(req IconRequest) Result {
 		return Fail("ICON_RENDER_FAILED", err.Error())
 	}
 
-	var written []string
+	// Build distinct sizes progressively descending (1024->512->256...) and share with ICOs.
+	needSizes := map[int]bool{}
+	for _, s := range sizes {
+		needSizes[s] = true
+	}
+	if req.WithICO {
+		for _, s := range IconICOSizes {
+			needSizes[s] = true
+		}
+	}
+	if req.WithFavicon {
+		for _, s := range FaviconSizes {
+			needSizes[s] = true
+		}
+	}
+	allNeed := make([]int, 0, len(needSizes))
+	for s := range needSizes {
+		if s >= 8 && s <= 1024 {
+			allNeed = append(allNeed, s)
+		}
+	}
+	sort.Sort(sort.Reverse(sort.IntSlice(allNeed)))
+	resized := make(map[int]image.Image, len(allNeed))
+	prev := square
+	for _, s := range allNeed {
+		if prev.Bounds().Dx() == s {
+			resized[s] = prev
+			continue
+		}
+		img := imaging.Resize(prev, s, s, imaging.Lanczos)
+		resized[s] = img
+		// Step down progressively when hitting power-of-two thresholds for crisper, faster minification.
+		if s == 512 || s == 256 || s == 128 || s == 64 || s == 32 {
+			prev = img
+		}
+	}
+
+	written := make([]string, len(sizes))
 	for _, size := range sizes {
 		if err := output.CheckSize(size, size); err != nil {
 			return Fail("OUTPUT_TOO_LARGE", err.Error())
 		}
-		thumb := imaging.Resize(square, size, size, imaging.Lanczos)
-		target := filepath.Join(req.OutputDir, fmt.Sprintf("icon-%dx%d.png", size, size))
-		if err := codec.Save(thumb, target, codec.SaveOptions{SRGB: true}); err != nil {
-			return Fail("WRITE_FAILED", err.Error())
+	}
+	workers := min(len(sizes), runtime.GOMAXPROCS(0))
+	var (
+		mu       sync.Mutex
+		firstErr error
+		nextIdx  int
+		wg       sync.WaitGroup
+	)
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				if firstErr != nil || nextIdx >= len(sizes) {
+					mu.Unlock()
+					return
+				}
+				idx := nextIdx
+				nextIdx++
+				mu.Unlock()
+				size := sizes[idx]
+				target := filepath.Join(req.OutputDir, fmt.Sprintf("icon-%dx%d.png", size, size))
+				if err := codec.Save(resized[size], target, codec.SaveOptions{SRGB: true}); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
+				}
+				written[idx] = target
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return Fail("WRITE_FAILED", firstErr.Error())
+	}
+	entriesFor := func(want []int) []image.Image {
+		out := make([]image.Image, 0, len(want))
+		for _, s := range want {
+			if img, ok := resized[s]; ok {
+				out = append(out, img)
+			}
 		}
-		written = append(written, target)
+		return out
 	}
 	if req.WithICO {
 		target := filepath.Join(req.OutputDir, "icon.ico")
-		if err := codec.SaveICO(iconEntries(square, IconICOSizes), target); err != nil {
+		if err := codec.SaveICO(entriesFor(IconICOSizes), target); err != nil {
 			return Fail("WRITE_FAILED", err.Error())
 		}
 		written = append(written, target)
 	}
 	if req.WithFavicon {
 		target := filepath.Join(req.OutputDir, "favicon.ico")
-		if err := codec.SaveICO(iconEntries(square, FaviconSizes), target); err != nil {
+		if err := codec.SaveICO(entriesFor(FaviconSizes), target); err != nil {
 			return Fail("WRITE_FAILED", err.Error())
 		}
 		written = append(written, target)
@@ -181,51 +262,18 @@ func iconSquare(src image.Image, req IconRequest) (image.Image, error) {
 		inner = imaging.Resize(square, innerSide, innerSide, imaging.Lanczos)
 	}
 	canvas := image.NewNRGBA(image.Rect(0, 0, side, side))
-	// A transparent canvas needs no fill; a chosen one is painted first.
 	if strings.TrimSpace(req.Background) != "" {
 		fill := hexToColor(req.Background, 255)
 		draw.Draw(canvas, canvas.Bounds(), &image.Uniform{fill}, image.Point{}, draw.Src)
 	}
 	offset := (side - inner.Bounds().Dx()) / 2
-	drawRoundedSquare(canvas, offset, offset, inner, radius)
+	innerNRGBA := cloneNRGBA(inner)
+	if radius > 0 {
+		r := float64(innerNRGBA.Bounds().Dx()) * float64(radius) / 100
+		maskRoundedCorners(innerNRGBA, r, color.NRGBA{})
+	}
+	draw.Draw(canvas, image.Rect(offset, offset, offset+innerNRGBA.Bounds().Dx(), offset+innerNRGBA.Bounds().Dy()), innerNRGBA, innerNRGBA.Bounds().Min, draw.Over)
 	return canvas, nil
-}
-
-// drawRoundedSquare blits src at (x,y), masked to a square rounded by radius
-// percent of its side. A zero radius copies every pixel.
-func drawRoundedSquare(dst *image.NRGBA, x, y int, src image.Image, radius int) {
-	sb := src.Bounds()
-	side := sb.Dx()
-	r := float64(side) * float64(radius) / 100
-	for dy := 0; dy < side; dy++ {
-		for dx := 0; dx < side; dx++ {
-			if r > 0 && outsideRoundedCorner(dx, dy, side, r) {
-				continue
-			}
-			dst.Set(x+dx, y+dy, src.At(sb.Min.X+dx, sb.Min.Y+dy))
-		}
-	}
-}
-
-// outsideRoundedCorner reports whether a pixel lies beyond a square of the given
-// side rounded by r.
-func outsideRoundedCorner(x, y, side int, r float64) bool {
-	cx, cy := float64(x)+0.5, float64(y)+0.5
-	limit := float64(side) - r
-	var ox, oy float64
-	switch {
-	case cx < r && cy < r:
-		ox, oy = cx-r, cy-r
-	case cx > limit && cy < r:
-		ox, oy = cx-limit, cy-r
-	case cx < r && cy > limit:
-		ox, oy = cx-r, cy-limit
-	case cx > limit && cy > limit:
-		ox, oy = cx-limit, cy-limit
-	default:
-		return false
-	}
-	return ox*ox+oy*oy > r*r
 }
 
 // writeIconSVG wraps the square in an SVG with the PNG embedded, which is what a

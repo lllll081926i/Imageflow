@@ -166,20 +166,6 @@ func applyResize(img image.Image, spec ResizeSpec) (image.Image, error) {
 	return codec.ResizePixels(img, int(nw), int(nh)), nil
 }
 
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 // ensureExtension forces the output path to carry the target format suffix.
 //
 // A source SVG named logo.svg already ends in .svg, which is not the encoder's

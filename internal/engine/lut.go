@@ -1,12 +1,5 @@
 package engine
 
-// lut.go parses 3D `.cube` lookup tables and applies them.
-//
-// The PRD asks for a `.cube` import with a strength control and forbids accepting
-// a table whose header and data disagree. The format is plain text: a `.cube`
-// header carries the title, the LUT size and the domain, then size³ lines of
-// "r g b" triples ordered with red varying fastest.
-
 import (
 	"bufio"
 	"fmt"
@@ -17,82 +10,81 @@ import (
 	"strings"
 )
 
-// LUTMinSize and LUTMaxSize bound the accepted table. A 64³ table is already
-// 262 144 lines; anything larger is either a mistake or an attempt to exhaust
-// memory, so it is refused with a readable error.
 const (
 	LUTMinSize = 2
 	LUTMaxSize = 128
 )
 
-// LUT3D is one parsed cube table.
 type LUT3D struct {
-	Title string
-	// Size is the edge length of the cube.
-	Size int
-	// Domain is the input range the table expects, 0..1 by default.
+	Title     string
+	Size      int
 	DomainMin [3]float64
 	DomainMax [3]float64
-	// Data holds Size³ RGB triples in 0..1, red varying fastest.
-	Data []float32
+	Data      []float32
 }
 
-// Index returns the offset of one lattice point.
 func (l *LUT3D) Index(r, g, b int) int {
 	return ((b*l.Size)+g)*l.Size + r
 }
 
-// Apply maps one colour through the table with trilinear interpolation.
-//
-// A nearest-neighbour lookup would show visible steps on a smooth gradient, which
-// is exactly the artefact a grading LUT is used to remove.
+// Apply maps one RGB color through the 3D LUT with trilinear interpolation.
 func (l *LUT3D) Apply(r, g, b float64) (float64, float64, float64) {
 	if l == nil || l.Size < LUTMinSize || len(l.Data) < l.Size*l.Size*l.Size*3 {
 		return r, g, b
 	}
+	sz := l.Size
+	last := sz - 1
 	norm := func(v float64, axis int) float64 {
 		lo, hi := l.DomainMin[axis], l.DomainMax[axis]
 		if hi <= lo {
 			lo, hi = 0, 1
 		}
-		return clampF((v/255-lo)/(hi-lo), 0, 1)
+		t := (v/255 - lo) / (hi - lo)
+		if t <= 0 {
+			return 0
+		}
+		if t >= 1 {
+			return 1
+		}
+		return t
 	}
-	fr, fg, fb := norm(r, 0), norm(g, 1), norm(b, 2)
-	last := l.Size - 1
-	sr, sg, sb := fr*float64(last), fg*float64(last), fb*float64(last)
-	r0 := int(math.Floor(sr))
-	g0 := int(math.Floor(sg))
-	b0 := int(math.Floor(sb))
-	r1 := minIntG(r0+1, last)
-	g1 := minIntG(g0+1, last)
-	b1 := minIntG(b0+1, last)
-	tr, tg, tb := sr-float64(r0), sg-float64(g0), sb-float64(b0)
+	sr := norm(r, 0) * float64(last)
+	sg := norm(g, 1) * float64(last)
+	sb := norm(b, 2) * float64(last)
+	r0 := int(sr)
+	g0 := int(sg)
+	b0 := int(sb)
+	r1 := min(r0+1, last)
+	g1 := min(g0+1, last)
+	b1 := min(b0+1, last)
+	tr := float32(sr - float64(r0))
+	tg := float32(sg - float64(g0))
+	tb := float32(sb - float64(b0))
 
-	sample := func(ri, gi, bi int, ch int) float64 {
-		return float64(l.Data[l.Index(ri, gi, bi)*3+ch])
+	strideG := sz * 3
+	strideB := sz * sz * 3
+	i000 := b0*strideB + g0*strideG + r0*3
+	i001 := b1*strideB + g0*strideG + r0*3
+	i010 := b0*strideB + g1*strideG + r0*3
+	i011 := b1*strideB + g1*strideG + r0*3
+	i100 := b0*strideB + g0*strideG + r1*3
+	i101 := b1*strideB + g0*strideG + r1*3
+	i110 := b0*strideB + g1*strideG + r1*3
+	i111 := b1*strideB + g1*strideG + r1*3
+	d := l.Data
+
+	lerpCh := func(ch int) float64 {
+		c00 := d[i000+ch] + (d[i001+ch]-d[i000+ch])*tb
+		c01 := d[i010+ch] + (d[i011+ch]-d[i010+ch])*tb
+		c10 := d[i100+ch] + (d[i101+ch]-d[i100+ch])*tb
+		c11 := d[i110+ch] + (d[i111+ch]-d[i110+ch])*tb
+		c0 := c00 + (c01-c00)*tg
+		c1 := c10 + (c11-c10)*tg
+		return float64(c0+(c1-c0)*tr) * 255
 	}
-	lerp := func(a, b, t float64) float64 { return a + (b-a)*t }
-	out := [3]float64{}
-	for ch := 0; ch < 3; ch++ {
-		c00 := lerp(sample(r0, g0, b0, ch), sample(r0, g0, b1, ch), tb)
-		c01 := lerp(sample(r0, g1, b0, ch), sample(r0, g1, b1, ch), tb)
-		c10 := lerp(sample(r1, g0, b0, ch), sample(r1, g0, b1, ch), tb)
-		c11 := lerp(sample(r1, g1, b0, ch), sample(r1, g1, b1, ch), tb)
-		c0 := lerp(c00, c01, tg)
-		c1 := lerp(c10, c11, tg)
-		out[ch] = lerp(c0, c1, tr) * 255
-	}
-	return out[0], out[1], out[2]
+	return lerpCh(0), lerpCh(1), lerpCh(2)
 }
 
-func minIntG(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-// LoadLUT reads a `.cube` file.
 func LoadLUT(path string) (*LUT3D, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -102,64 +94,61 @@ func LoadLUT(path string) (*LUT3D, error) {
 	return ParseLUT(f)
 }
 
-// ParseLUT parses a `.cube` document from r.
-//
-// The parser is deliberately strict about the two things that make a table
-// unusable: the declared size must match the sample count, and no sample may be
-// NaN or infinite.
 func ParseLUT(r io.Reader) (*LUT3D, error) {
 	lut := &LUT3D{DomainMin: [3]float64{0, 0, 0}, DomainMax: [3]float64{1, 1, 1}}
 	declared := 0
 	scanner := bufio.NewScanner(r)
-	// A 128³ table is 2M lines; the default 64 KiB token limit is enough per line
-	// but the buffer is raised anyway so an unusually wide header line does not
-	// abort the import.
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	line := 0
 	for scanner.Scan() {
 		line++
 		text := strings.TrimSpace(scanner.Text())
-		if text == "" || strings.HasPrefix(text, "#") {
+		if text == "" || text[0] == '#' {
 			continue
 		}
-		upper := strings.ToUpper(text)
-		switch {
-		case strings.HasPrefix(upper, "TITLE"):
-			if i := strings.IndexByte(text, '"'); i >= 0 {
-				if j := strings.LastIndexByte(text, '"'); j > i {
-					lut.Title = text[i+1 : j]
+		first := text[0]
+		isNumeric := (first >= '0' && first <= '9') || first == '-' || first == '.' || first == '+'
+		if !isNumeric {
+			upper := strings.ToUpper(text)
+			switch {
+			case strings.HasPrefix(upper, "TITLE"):
+				if i := strings.IndexByte(text, '"'); i >= 0 {
+					if j := strings.LastIndexByte(text, '"'); j > i {
+						lut.Title = text[i+1 : j]
+					}
 				}
+				continue
+			case strings.HasPrefix(upper, "LUT_3D_SIZE"):
+				if declared != 0 {
+					return nil, fmt.Errorf("第 %d 行：重复声明 LUT_3D_SIZE", line)
+				}
+				fields := strings.Fields(text)
+				if len(fields) != 2 {
+					return nil, fmt.Errorf("第 %d 行：LUT_3D_SIZE 缺少数值", line)
+				}
+				size, err := strconv.Atoi(fields[1])
+				if err != nil {
+					return nil, fmt.Errorf("第 %d 行：LUT_3D_SIZE 不是整数：%v", line, err)
+				}
+				if size < LUTMinSize || size > LUTMaxSize {
+					return nil, fmt.Errorf("LUT 尺寸 %d 超出 %d–%d 的支持范围", size, LUTMinSize, LUTMaxSize)
+				}
+				declared = size
+				lut.Data = make([]float32, 0, declared*declared*declared*3)
+				continue
+			case strings.HasPrefix(upper, "LUT_1D_SIZE"):
+				return nil, fmt.Errorf("只支持 3D LUT，文件声明的是 1D 表")
+			case strings.HasPrefix(upper, "DOMAIN_MIN"):
+				if err := parseTriple(text, &lut.DomainMin); err != nil {
+					return nil, fmt.Errorf("第 %d 行：%v", line, err)
+				}
+				continue
+			case strings.HasPrefix(upper, "DOMAIN_MAX"):
+				if err := parseTriple(text, &lut.DomainMax); err != nil {
+					return nil, fmt.Errorf("第 %d 行：%v", line, err)
+				}
+				continue
 			}
-			continue
-		case strings.HasPrefix(upper, "LUT_3D_SIZE"):
-			if declared != 0 {
-				return nil, fmt.Errorf("第 %d 行：重复声明 LUT_3D_SIZE", line)
-			}
-			fields := strings.Fields(text)
-			if len(fields) != 2 {
-				return nil, fmt.Errorf("第 %d 行：LUT_3D_SIZE 缺少数值", line)
-			}
-			size, err := strconv.Atoi(fields[1])
-			if err != nil {
-				return nil, fmt.Errorf("第 %d 行：LUT_3D_SIZE 不是整数：%v", line, err)
-			}
-			if size < LUTMinSize || size > LUTMaxSize {
-				return nil, fmt.Errorf("LUT 尺寸 %d 超出 %d–%d 的支持范围", size, LUTMinSize, LUTMaxSize)
-			}
-			declared = size
-			continue
-		case strings.HasPrefix(upper, "LUT_1D_SIZE"):
-			return nil, fmt.Errorf("只支持 3D LUT，文件声明的是 1D 表")
-		case strings.HasPrefix(upper, "DOMAIN_MIN"):
-			if err := parseTriple(text, &lut.DomainMin); err != nil {
-				return nil, fmt.Errorf("第 %d 行：%v", line, err)
-			}
-			continue
-		case strings.HasPrefix(upper, "DOMAIN_MAX"):
-			if err := parseTriple(text, &lut.DomainMax); err != nil {
-				return nil, fmt.Errorf("第 %d 行：%v", line, err)
-			}
-			continue
 		}
 		if declared == 0 {
 			return nil, fmt.Errorf("第 %d 行：数据出现在 LUT_3D_SIZE 之前", line)
@@ -201,7 +190,6 @@ func ParseLUT(r io.Reader) (*LUT3D, error) {
 	return lut, nil
 }
 
-// parseTriple reads the three numbers of a DOMAIN line.
 func parseTriple(text string, dst *[3]float64) error {
 	fields := strings.Fields(text)
 	if len(fields) != 4 {
@@ -220,8 +208,6 @@ func parseTriple(text string, dst *[3]float64) error {
 	return nil
 }
 
-// IdentityLUT builds the identity table of one size, which the tests use to prove
-// that a table round-trips exactly.
 func IdentityLUT(size int) *LUT3D {
 	lut := &LUT3D{Size: size, DomainMin: [3]float64{0, 0, 0}, DomainMax: [3]float64{1, 1, 1}}
 	lut.Data = make([]float32, size*size*size*3)

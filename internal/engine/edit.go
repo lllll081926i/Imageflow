@@ -13,6 +13,7 @@ import (
 	"image/color"
 	"image/draw"
 	"math"
+	"path/filepath"
 	"strings"
 
 	"github.com/disintegration/imaging"
@@ -75,14 +76,10 @@ func BasicEdit(req EditRequest) Result {
 	if err != nil {
 		return Fail("EDIT_FAILED", err.Error())
 	}
-	format := normalizeFormat(req.OutputFormat)
+	target, format := resolveTarget(req.OutputPath, req.OutputFormat, "png")
 	if format == "" {
-		format = normalizeFormat(strings.TrimPrefix(extOfPath(req.OutputPath), "."))
+		format = normalizeFormat(strings.TrimPrefix(filepath.Ext(req.OutputPath), "."))
 	}
-	if format == "" {
-		format = "png"
-	}
-	target := ensureExtension(req.OutputPath, format)
 	quality := req.Quality
 	if quality <= 0 {
 		quality = 95
@@ -155,7 +152,7 @@ func RenderEdit(src image.Image, req EditRequest) (image.Image, error) {
 			bg = color.NRGBA{}
 		}
 		draw.Draw(canvas, canvas.Bounds(), &image.Uniform{bg}, image.Point{}, draw.Src)
-		ox, oy := anchorOffset(req.Anchor, cw, ch, b.Dx(), b.Dy())
+		ox, oy := anchorPos(req.Anchor, cw, ch, b.Dx(), b.Dy(), 0)
 		draw.Draw(canvas, image.Rect(ox, oy, ox+b.Dx(), oy+b.Dy()), img, b.Min, draw.Over)
 		img = canvas
 	}
@@ -167,7 +164,7 @@ func RenderEdit(src image.Image, req EditRequest) (image.Image, error) {
 		img = roundCorners(img, radius, req.Background)
 	}
 	if req.Shadow {
-		img = addShadow(img, maxInt(6, img.Bounds().Dy()/40))
+		img = addShadow(img, max(6, img.Bounds().Dy()/40))
 	}
 	if opacity := clampInt(req.Opacity, 0, 100); opacity < 100 {
 		img = applyOpacity(img, float64(opacity)/100)
@@ -190,61 +187,76 @@ func RenderEdit(src image.Image, req EditRequest) (image.Image, error) {
 	return img, nil
 }
 
-// anchorOffset places a w×h picture inside a cw×ch canvas.
-func anchorOffset(anchor string, cw, ch, w, h int) (int, int) {
-	x, y := (cw-w)/2, (ch-h)/2
-	switch strings.ToLower(strings.TrimSpace(anchor)) {
-	case "tl":
-		x, y = 0, 0
-	case "tc":
-		y = 0
-	case "tr":
-		x, y = cw-w, 0
-	case "cl":
-		x = 0
-	case "cr":
-		x = cw - w
-	case "bl":
-		x, y = 0, ch-h
-	case "bc":
-		y = ch - h
-	case "br":
-		x, y = cw-w, ch-h
-	}
-	if x < 0 {
-		x = 0
-	}
-	if y < 0 {
-		y = 0
-	}
-	return x, y
-}
-
-// rotateAndCrop rotates and then removes the transparent corners the rotation
-// exposed, which is the "crop away the empty area" option.
+// rotateAndCrop rotates and trims empty transparent border rows/columns via inward scan.
 func rotateAndCrop(src image.Image, angle float64) image.Image {
 	rotated := imaging.Rotate(src, angle, color.NRGBA{})
-	nrgba := toNRGBA(rotated)
-	b := nrgba.Bounds()
-	minX, minY := b.Dx(), b.Dy()
-	maxX, maxY := 0, 0
-	for y := 0; y < b.Dy(); y++ {
-		for x := 0; x < b.Dx(); x++ {
-			if nrgba.NRGBAAt(x, y).A != 0 {
-				if x < minX {
-					minX = x
-				}
-				if y < minY {
-					minY = y
-				}
-				if x > maxX {
-					maxX = x
-				}
-				if y > maxY {
-					maxY = y
-				}
+	nrgba := asNRGBA(rotated)
+	w, h := nrgba.Bounds().Dx(), nrgba.Bounds().Dy()
+	if w <= 0 || h <= 0 {
+		return rotated
+	}
+	minY := 0
+	for minY < h {
+		row := nrgba.Pix[minY*nrgba.Stride:]
+		hit := false
+		for x := 3; x < w*4; x += 4 {
+			if row[x] != 0 {
+				hit = true
+				break
 			}
 		}
+		if hit {
+			break
+		}
+		minY++
+	}
+	if minY >= h {
+		return rotated
+	}
+	maxY := h - 1
+	for maxY > minY {
+		row := nrgba.Pix[maxY*nrgba.Stride:]
+		hit := false
+		for x := 3; x < w*4; x += 4 {
+			if row[x] != 0 {
+				hit = true
+				break
+			}
+		}
+		if hit {
+			break
+		}
+		maxY--
+	}
+	minX := 0
+	for minX < w {
+		hit := false
+		off := minX*4 + 3
+		for y := minY; y <= maxY; y++ {
+			if nrgba.Pix[y*nrgba.Stride+off] != 0 {
+				hit = true
+				break
+			}
+		}
+		if hit {
+			break
+		}
+		minX++
+	}
+	maxX := w - 1
+	for maxX > minX {
+		hit := false
+		off := maxX*4 + 3
+		for y := minY; y <= maxY; y++ {
+			if nrgba.Pix[y*nrgba.Stride+off] != 0 {
+				hit = true
+				break
+			}
+		}
+		if hit {
+			break
+		}
+		maxX--
 	}
 	if minX >= maxX || minY >= maxY {
 		return rotated
@@ -252,7 +264,6 @@ func rotateAndCrop(src image.Image, angle float64) image.Image {
 	return imaging.Crop(rotated, image.Rect(minX, minY, maxX+1, maxY+1))
 }
 
-// addBorder grows the canvas by the border width and fills the ring.
 func addBorder(src image.Image, width int, col color.NRGBA) image.Image {
 	b := src.Bounds()
 	w, h := b.Dx()+width*2, b.Dy()+width*2
@@ -265,31 +276,25 @@ func addBorder(src image.Image, width int, col color.NRGBA) image.Image {
 	return out
 }
 
-// addShadow pads the picture with room for a blurred silhouette underneath it.
 func addShadow(src image.Image, spread int) image.Image {
 	b := src.Bounds()
-	w, h := b.Dx()+spread*2, b.Dy()+spread*2
+	bw, bh := b.Dx(), b.Dy()
+	w, h := bw+spread*2, bh+spread*2
 	if err := output.CheckSize(w, h); err != nil {
 		return src
 	}
-	mask := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
-	draw.Draw(mask, mask.Bounds(), src, b.Min, draw.Src)
-	shadow := boxBlur(mask, maxInt(2, spread/2))
-	out := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			// Offset down and right, the way a light from the top-left throws it.
-			sx, sy := x-spread-spread/3, y-spread-spread/3
-			if sx < 0 || sy < 0 || sx >= b.Dx() || sy >= b.Dy() {
-				continue
-			}
-			a := shadow.NRGBAAt(sx, sy).A
-			if a == 0 {
-				continue
-			}
-			out.SetNRGBA(x, y, color.NRGBA{A: uint8(float64(a) * 0.35)})
+	s := asNRGBA(src)
+	alpha := make([]uint8, bw*bh)
+	for y := 0; y < bh; y++ {
+		row := s.Pix[y*s.Stride:]
+		dst := alpha[y*bw:]
+		for x := 0; x < bw; x++ {
+			dst[x] = row[x*4+3]
 		}
 	}
-	draw.Draw(out, image.Rect(spread, spread, spread+b.Dx(), spread+b.Dy()), src, b.Min, draw.Over)
+	out := image.NewNRGBA(image.Rect(0, 0, w, h))
+	off := spread + spread/3
+	drawAlphaShadow(out, alpha, bw, bh, off, off, max(2, spread/2), 0.35)
+	draw.Draw(out, image.Rect(spread, spread, spread+bw, spread+bh), src, b.Min, draw.Over)
 	return out
 }

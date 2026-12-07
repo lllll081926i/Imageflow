@@ -152,9 +152,7 @@ func normalizeExt(v string) string {
 		return "tiff"
 	case "heic", "heif":
 		return "heif"
-	case "apng", "png":
-		// APNG is PNG's animation profile, so both spellings resolve to PNG for
-		// the still-image abilities and to APNG only for the animation ones.
+	case "png":
 		return "png"
 	}
 	return v

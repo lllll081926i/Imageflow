@@ -13,7 +13,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/disintegration/imaging"
 	"github.com/gen2brain/avif"
@@ -23,38 +25,31 @@ import (
 	"github.com/rwcarlsen/goexif/exif"
 	"github.com/sergeymakinen/go-ico"
 	"golang.org/x/image/bmp"
+	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/tiff"
 
 	"github.com/lllll081926i/imageflow-go/internal/colorprofile"
 	"github.com/lllll081926i/imageflow-go/internal/output"
+	"github.com/lllll081926i/imageflow-go/internal/pngopt"
 	"github.com/lllll081926i/imageflow-go/internal/svg"
 )
 
-// ErrUnsupported reports a format the app cannot read or write.
 var ErrUnsupported = errors.New("不支持的图像格式")
 
-// OutputFormats lists the formats the converter offers, in the order the page
-// shows them. The UI reads this list, so the labels and the engine cannot drift
-// apart.
 var OutputFormats = []string{"jpg", "png", "webp", "avif", "tiff", "bmp", "ico"}
 
-// QualityFormats are the formats that honour a quality setting.
 var QualityFormats = map[string]bool{"jpg": true, "jpeg": true, "webp": true, "avif": true}
 
 func init() {
-	// Register the decoders that follow the standard image registry so that
-	// image.Decode understands them when a caller sniffs the format.
 	image.RegisterFormat("webp", "RIFF????WEBPVP8", func(r io.Reader) (image.Image, error) { return webp.Decode(r) }, func(r io.Reader) (image.Config, error) { return webp.DecodeConfig(r) })
 	image.RegisterFormat("avif", "\x00\x00\x00 ftypavif", func(r io.Reader) (image.Image, error) { return avif.Decode(r) }, func(r io.Reader) (image.Config, error) { return avif.DecodeConfig(r) })
 	image.RegisterFormat("heic", "\x00\x00\x00 ftypheic", func(r io.Reader) (image.Image, error) { return heic.Decode(r) }, func(r io.Reader) (image.Config, error) { return heic.DecodeConfig(r) })
 }
 
-// IsSVG reports whether path names an SVG document.
 func IsSVG(path string) bool {
 	return strings.EqualFold(filepath.Ext(path), ".svg")
 }
 
-// OpenResult is a decoded image together with the metadata callers need.
 type OpenResult struct {
 	Image      image.Image
 	Format     string
@@ -63,16 +58,32 @@ type OpenResult struct {
 	Normalized bool
 }
 
-// Open decodes path, applying EXIF orientation for raster formats and
-// rasterising SVG through the shared safe reader.
 func Open(path string) (*OpenResult, error) {
-	if _, _, _, err := Probe(path); err != nil {
+	return openImage(path, false, 0)
+}
+
+func OpenSRGB(path string) (*OpenResult, error) {
+	return openImage(path, true, 0)
+}
+
+// OpenThumbnail decodes path, orients it, downscales to maxEdge before running
+// color profile conversion, and returns an sRGB thumbnail.
+func OpenThumbnail(path string, maxEdge int) (image.Image, error) {
+	res, err := openImage(path, true, maxEdge)
+	if err != nil {
 		return nil, err
 	}
+	return res.Image, nil
+}
+
+func openImage(path string, forceSRGB bool, maxThumbEdge int) (*OpenResult, error) {
 	if IsSVG(path) {
 		img, err := svg.Render(path, 0, 0)
 		if err != nil {
 			return nil, err
+		}
+		if maxThumbEdge > 0 {
+			img = imaging.Fit(img, maxThumbEdge, maxThumbEdge, imaging.Linear)
 		}
 		return &OpenResult{Image: img, Format: "SVG", Width: img.Bounds().Dx(), Height: img.Bounds().Dy()}, nil
 	}
@@ -81,48 +92,68 @@ func Open(path string) (*OpenResult, error) {
 		return nil, err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > MaxSourceBytes {
+		return nil, fmt.Errorf("图片源文件超过 %d MiB 限制", MaxSourceBytes>>20)
+	}
+	cfg, err := decodeConfig(f, path)
+	if err != nil {
+		return nil, err
+	}
+	if err := output.CheckSize(cfg.Width, cfg.Height); err != nil {
+		return nil, err
+	}
+	ext := strings.ToLower(filepath.Ext(path))
+	m, err := readMetadataFile(f, info.Size(), ext)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
 
-	format := strings.ToUpper(strings.TrimPrefix(filepath.Ext(path), "."))
+	format := formatName(path, "")
 	var img image.Image
-	switch strings.ToLower(format) {
+	switch strings.TrimPrefix(ext, ".") {
 	case "jpg", "jpeg":
 		img, err = jpeg.Decode(f)
-		format = "JPEG"
-	case "png":
+	case "png", "apng":
 		img, err = png.Decode(f)
-	case "apng":
-		// An APNG decodes as a PNG; only its first frame is the still image, and
-		// the GIF tool reads the animation separately.
-		img, err = png.Decode(f)
-		format = "APNG"
 	case "gif":
 		img, err = gif.Decode(f)
 	case "bmp":
 		img, err = bmp.Decode(f)
 	case "tif", "tiff":
 		img, err = tiff.Decode(f)
-		format = "TIFF"
 	case "webp":
 		img, err = webp.Decode(f, webp.Options{AutoRotate: true})
 	case "avif":
 		img, err = avif.Decode(f, avif.Options{AutoRotate: true})
-		format = "AVIF"
 	case "heic", "heif":
 		img, err = heic.Decode(f)
-		format = "HEIF"
 	case "ico":
 		img, err = ico.Decode(f)
-		format = "ICO"
 	default:
 		return nil, fmt.Errorf("%w: %s", ErrUnsupported, format)
 	}
 	if err != nil {
 		return nil, err
 	}
-	m, err := readMetadata(path)
-	if err != nil {
-		return nil, err
+
+	orient := 1
+	if format == "JPEG" || format == "PNG" || format == "APNG" {
+		orient = orientationFrom(ext, f, m)
 	}
+	if maxThumbEdge > 0 {
+		if orient >= 2 && orient <= 8 {
+			img = applyOrientationCode(orient, img)
+		}
+		img = imaging.Fit(img, maxThumbEdge, maxThumbEdge, imaging.Linear)
+	}
+
 	normalized, err := normalizesSource(m)
 	if err != nil {
 		return nil, err
@@ -140,15 +171,54 @@ func Open(path string) (*OpenResult, error) {
 		if err != nil {
 			return nil, err
 		}
+	} else if forceSRGB {
+		if len(m.icc) > 0 {
+			img, err = colorprofile.ToSRGB(img, m.icc)
+			if err != nil {
+				return nil, fmt.Errorf("%s：%w", path, err)
+			}
+		}
+		normalized = true
 	}
-	if format == "JPEG" || format == "PNG" || format == "APNG" {
-		img = applyOrientation(path, img)
+
+	if maxThumbEdge <= 0 && orient >= 2 && orient <= 8 {
+		img = applyOrientationCode(orient, img)
 	}
 	b := img.Bounds()
 	return &OpenResult{Image: img, Format: format, Width: b.Dx(), Height: b.Dy(), Normalized: normalized}, nil
 }
 
-// Probe returns only the pixel dimensions, without decoding the pixels fully.
+// IsPlainSRGB reports whether path is an Orientation-1 PNG/JPEG/WebP without
+// ICC, CICP, NCLX, gamma, or chromaticity tags that would alter pixel interpretation.
+func IsPlainSRGB(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	switch ext {
+	case ".jpg", ".jpeg", ".png", ".webp":
+	default:
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() > MaxSourceBytes {
+		return false
+	}
+	m, err := readMetadataFile(f, info.Size(), ext)
+	if err != nil {
+		return false
+	}
+	if len(m.icc) > 0 || len(m.nclx) > 0 || len(m.cicp) > 0 || len(m.gamma) > 0 || len(m.chromaticities) > 0 {
+		return false
+	}
+	if ext == ".webp" {
+		return true
+	}
+	return orientationFrom(ext, f, m) <= 1
+}
+
 func Probe(path string) (width, height int, format string, err error) {
 	if IsSVG(path) {
 		size, serr := svg.SizeOf(path)
@@ -176,20 +246,23 @@ func Probe(path string) (width, height int, format string, err error) {
 	if err := output.CheckSize(cfg.Width, cfg.Height); err != nil {
 		return 0, 0, "", err
 	}
-	if ext := strings.ToLower(filepath.Ext(path)); ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".apng" || ext == ".webp" {
-		if o := orientation(path); o >= 5 && o <= 8 {
-			cfg.Width, cfg.Height = cfg.Height, cfg.Width
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".apng" || ext == ".webp" {
+		if _, seekErr := f.Seek(0, io.SeekStart); seekErr == nil {
+			var o int
+			if ext == ".jpg" || ext == ".jpeg" {
+				o = orientationFrom(ext, f, imageMetadata{})
+			} else if m, merr := readMetadataFile(f, info.Size(), ext); merr == nil {
+				o = orientationFrom(ext, f, m)
+			}
+			if o >= 5 && o <= 8 {
+				cfg.Width, cfg.Height = cfg.Height, cfg.Width
+			}
 		}
 	}
-	// image.DecodeConfig reports whichever decoder registered that magic number
-	// first, and github.com/kettek/apng sorts before image/png, so a still PNG
-	// comes back as "apng". The extension is the authoritative label here: the
-	// app dispatches by extension everywhere else.
 	return cfg.Width, cfg.Height, formatName(path, ""), nil
 }
 
-// formatName labels a file for the UI: the extension's canonical name, falling
-// back to the decoder registry's when the extension is unfamiliar.
 func formatName(path, decoded string) string {
 	switch strings.ToLower(strings.TrimPrefix(filepath.Ext(path), ".")) {
 	case "jpg", "jpeg":
@@ -218,8 +291,35 @@ func formatName(path, decoded string) string {
 	return strings.ToUpper(decoded)
 }
 
-func applyOrientation(path string, img image.Image) image.Image {
-	o := orientation(path)
+func orientationFrom(ext string, f *os.File, m imageMetadata) int {
+	var r io.Reader
+	if ext == ".png" || ext == ".apng" || ext == ".webp" {
+		if len(m.exif) == 0 {
+			return 1
+		}
+		r = bytes.NewReader(m.exif)
+	} else {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return 1
+		}
+		r = f
+	}
+	meta, err := exif.Decode(r)
+	if err != nil {
+		return 1
+	}
+	tag, err := meta.Get(exif.Orientation)
+	if err != nil {
+		return 1
+	}
+	value, err := tag.Int(0)
+	if err != nil {
+		return 1
+	}
+	return value
+}
+
+func applyOrientationCode(o int, img image.Image) image.Image {
 	if o >= 2 && o <= 8 && highDepth(img) {
 		return orientHighDepth(img, o)
 	}
@@ -242,68 +342,20 @@ func applyOrientation(path string, img image.Image) image.Image {
 	return img
 }
 
-func orientation(path string) int {
-	ext := strings.ToLower(filepath.Ext(path))
-	if ext == ".png" || ext == ".apng" || ext == ".webp" {
-		m, err := readMetadata(path)
-		if err != nil || len(m.exif) == 0 {
-			return 1
-		}
-		meta, err := exif.Decode(bytes.NewReader(m.exif))
-		if err != nil {
-			return 1
-		}
-		tag, err := meta.Get(exif.Orientation)
-		if err != nil {
-			return 1
-		}
-		value, err := tag.Int(0)
-		if err != nil {
-			return 1
-		}
-		return value
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return 1
-	}
-	defer f.Close()
-	meta, err := exif.Decode(f)
-	if err != nil {
-		return 1
-	}
-	tag, err := meta.Get(exif.Orientation)
-	if err != nil {
-		return 1
-	}
-	value, err := tag.Int(0)
-	if err != nil {
-		return 1
-	}
-	return value
-}
-
-// SaveOptions configures one encode.
 type SaveOptions struct {
-	Quality   int
-	IcoSizes  []int
-	Lossless  bool
-	StripMeta bool
-	// SRGB 表示像素已归一化，输出时标记标准 sRGB，替代源 ICC。
-	SRGB bool
-
-	// MetadataSource 指定元数据来源；默认保留 ICC。
-	// KeepMetadata 额外保留 EXIF / XMP，不支持的输出格式明确报错。
+	Quality        int
+	IcoSizes       []int
+	Lossless       bool
+	StripMeta      bool
+	SRGB           bool
 	KeepMetadata   bool
 	MetadataSource string
 }
 
-// Save encodes img to path in the format named by the extension.
 func Save(img image.Image, path string, opts SaveOptions) error {
 	return SaveContext(context.Background(), img, path, opts)
 }
 
-// SaveContext 在编码前和原子提交前响应取消，不改变已有输出。
 func SaveContext(ctx context.Context, img image.Image, path string, opts SaveOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -317,7 +369,7 @@ func SaveContext(ctx context.Context, img image.Image, path string, opts SaveOpt
 		if err != nil {
 			return err
 		}
-		return writeFile(path, func(f *os.File) error {
+		return output.Commit(path, func(f *os.File) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -327,18 +379,53 @@ func SaveContext(ctx context.Context, img image.Image, path string, opts SaveOpt
 			return ctx.Err()
 		})
 	}
-	if err := writeFile(path, func(f *os.File) error {
+	return output.Commit(path, func(f *os.File) error {
 		if err := encode(f, img, ext, opts); err != nil {
 			return err
 		}
 		return ctx.Err()
-	}); err != nil {
-		return err
-	}
-	return nil
+	})
 }
 
-// EncodeBytes encodes img to memory, used for previews.
+func WriteAtomic(target string, write func(*os.File) error) error {
+	return output.Atomic(target, write)
+}
+
+func SaveICO(images []image.Image, target string) error {
+	if len(images) == 0 {
+		return fmt.Errorf("没有可写入的图标")
+	}
+	for _, img := range images {
+		if img == nil {
+			return fmt.Errorf("图标为空")
+		}
+		b := img.Bounds()
+		if b.Dx() > 256 || b.Dy() > 256 {
+			return fmt.Errorf("ICO 条目不能超过 256×256")
+		}
+	}
+	return output.Commit(target, func(f *os.File) error {
+		return ico.EncodeAll(f, images)
+	})
+}
+
+func CompressBytes(img image.Image, format string, quality int, lossless bool) ([]byte, error) {
+	var buf bytes.Buffer
+	switch format {
+	case "webp":
+		err := webp.Encode(&buf, img, webp.Options{Quality: quality, Lossless: lossless, Method: 6})
+		return buf.Bytes(), err
+	case "avif":
+		err := avif.Encode(&buf, img, avif.Options{Quality: quality, QualityAlpha: 100, Speed: 4})
+		return buf.Bytes(), err
+	}
+	data, err := EncodeBytes(img, format, SaveOptions{Quality: quality, Lossless: lossless})
+	if err != nil || format != "png" {
+		return data, err
+	}
+	return pngopt.Optimize(data)
+}
+
 func EncodeBytes(img image.Image, ext string, opts SaveOptions) ([]byte, error) {
 	ext = strings.ToLower(strings.TrimPrefix(ext, "."))
 	if (ext == "bmp" || ext == "ico" || ext == "gif") && opts.MetadataSource != "" && !opts.SRGB {
@@ -362,7 +449,7 @@ func EncodeBytes(img image.Image, ext string, opts SaveOptions) ([]byte, error) 
 		opts.SRGB = true
 	}
 	buf := &memWriter{}
-	if err := encode(buf, img, strings.ToLower(strings.TrimPrefix(ext, ".")), opts); err != nil {
+	if err := encode(buf, img, ext, opts); err != nil {
 		return nil, err
 	}
 	if opts.StripMeta {
@@ -390,7 +477,7 @@ func encode(w writer, img image.Image, ext string, opts SaveOptions) error {
 		jpegli.Init()
 		return jpegli.Encode(w, flatten(img), o)
 	case "png":
-		e := png.Encoder{CompressionLevel: png.BestCompression}
+		e := png.Encoder{CompressionLevel: png.DefaultCompression}
 		return e.Encode(w, img)
 	case "webp":
 		if opts.Lossless {
@@ -412,13 +499,10 @@ func encode(w writer, img image.Image, ext string, opts SaveOptions) error {
 		}
 		images := make([]image.Image, 0, len(sizes))
 		for _, s := range sizes {
-			// An ICO directory stores one byte per side and its encoders reject an
-			// entry beyond 256, so a size outside that range is dropped rather than
-			// failing the whole conversion.
 			if s < 1 || s > 256 {
 				continue
 			}
-			images = append(images, resizeSquare(img, s))
+			images = append(images, imaging.Fill(img, s, s, imaging.Center, imaging.Lanczos))
 		}
 		if len(images) == 0 {
 			return fmt.Errorf("%w: ICO 尺寸需在 1–256 之间", ErrUnsupported)
@@ -428,50 +512,157 @@ func encode(w writer, img image.Image, ext string, opts SaveOptions) error {
 	return fmt.Errorf("%w: %s", ErrUnsupported, ext)
 }
 
-// flatten drops alpha for formats that cannot carry it.
-func flatten(img image.Image) image.Image {
-	if _, ok := img.(*image.NRGBA); ok {
-		if opaque(img) {
-			return img
-		}
+func parallelRowsCodec(h, total int, fn func(y0, y1 int)) {
+	workers := runtime.GOMAXPROCS(0)
+	if workers <= 1 || total < 65536 || h < 8 {
+		fn(0, h)
+		return
 	}
-	if opaque(img) {
+	if workers > h {
+		workers = h
+	}
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for worker := range workers {
+		y0 := worker * h / workers
+		y1 := (worker + 1) * h / workers
+		go func() {
+			defer wg.Done()
+			fn(y0, y1)
+		}()
+	}
+	wg.Wait()
+}
+
+func flatten(img image.Image) image.Image {
+	if o, ok := img.(interface{ Opaque() bool }); ok && o.Opaque() {
 		return img
 	}
-	dst := image.NewNRGBA(img.Bounds())
-	bg := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
-	for y := img.Bounds().Min.Y; y < img.Bounds().Max.Y; y++ {
-		for x := img.Bounds().Min.X; x < img.Bounds().Max.X; x++ {
-			// RGBA() returns alpha-premultiplied channels. Converting through
-			// NRGBAModel first recovers the straight values, so alpha is applied
-			// exactly once. Multiplying the premultiplied channels by alpha again
-			// made translucent pixels markedly darker than their source.
-			c := color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
-			alpha := float64(c.A) / 255
-			dst.SetNRGBA(x, y, color.NRGBA{
-				R: uint8(float64(c.R)*alpha + float64(bg.R)*(1-alpha)),
-				G: uint8(float64(c.G)*alpha + float64(bg.G)*(1-alpha)),
-				B: uint8(float64(c.B)*alpha + float64(bg.B)*(1-alpha)),
-				A: 255,
-			})
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := image.NewNRGBA(b)
+	switch s := img.(type) {
+	case *image.NRGBA:
+		parallelRowsCodec(h, w*h, func(y0, y1 int) {
+			for y := y0; y < y1; y++ {
+				so := s.PixOffset(b.Min.X, b.Min.Y+y)
+				do := dst.PixOffset(b.Min.X, b.Min.Y+y)
+				for x := 0; x < w; x++ {
+					si, di := so+x*4, do+x*4
+					a := uint32(s.Pix[si+3])
+					switch a {
+					case 255:
+						dst.Pix[di+0], dst.Pix[di+1], dst.Pix[di+2], dst.Pix[di+3] = s.Pix[si+0], s.Pix[si+1], s.Pix[si+2], 255
+					case 0:
+						dst.Pix[di+0], dst.Pix[di+1], dst.Pix[di+2], dst.Pix[di+3] = 255, 255, 255, 255
+					default:
+						inv := (255 - a) * 255
+						dst.Pix[di+0] = uint8((uint32(s.Pix[si+0])*a + inv + 127) / 255)
+						dst.Pix[di+1] = uint8((uint32(s.Pix[si+1])*a + inv + 127) / 255)
+						dst.Pix[di+2] = uint8((uint32(s.Pix[si+2])*a + inv + 127) / 255)
+						dst.Pix[di+3] = 255
+					}
+				}
+			}
+		})
+	case *image.RGBA:
+		parallelRowsCodec(h, w*h, func(y0, y1 int) {
+			for y := y0; y < y1; y++ {
+				so := s.PixOffset(b.Min.X, b.Min.Y+y)
+				do := dst.PixOffset(b.Min.X, b.Min.Y+y)
+				for x := 0; x < w; x++ {
+					si, di := so+x*4, do+x*4
+					a := s.Pix[si+3]
+					inv := 255 - a
+					dst.Pix[di+0] = uint8(min(255, int(s.Pix[si+0])+int(inv)))
+					dst.Pix[di+1] = uint8(min(255, int(s.Pix[si+1])+int(inv)))
+					dst.Pix[di+2] = uint8(min(255, int(s.Pix[si+2])+int(inv)))
+					dst.Pix[di+3] = 255
+				}
+			}
+		})
+	default:
+		for y := 0; y < h; y++ {
+			do := dst.PixOffset(b.Min.X, b.Min.Y+y)
+			for x := 0; x < w; x++ {
+				c := color.NRGBAModel.Convert(img.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
+				di := do + x*4
+				a := uint32(c.A)
+				inv := (255 - a) * 255
+				dst.Pix[di+0] = uint8((uint32(c.R)*a + inv + 127) / 255)
+				dst.Pix[di+1] = uint8((uint32(c.G)*a + inv + 127) / 255)
+				dst.Pix[di+2] = uint8((uint32(c.B)*a + inv + 127) / 255)
+				dst.Pix[di+3] = 255
+			}
 		}
 	}
 	return dst
 }
 
-func opaque(img image.Image) bool {
-	if o, ok := img.(interface{ Opaque() bool }); ok {
-		return o.Opaque()
+func highDepth(img image.Image) bool {
+	switch img.(type) {
+	case *image.NRGBA64, *image.RGBA64, *image.Gray16:
+		return true
 	}
 	return false
 }
 
-func resizeSquare(img image.Image, size int) image.Image {
-	// An ICO entry is square: the format's directory records a single side per
-	// entry and Windows draws it as a square. imaging.Fit kept the source ratio, so
-	// a 16:9 image produced 16×9 entries — a malformed icon set that some readers
-	// reject. Fill centre-crops instead, which is what an icon wants.
-	return imaging.Fill(img, size, size, imaging.Center, imaging.Lanczos)
+func ResizePixels(img image.Image, w, h int) image.Image {
+	if !highDepth(img) {
+		return imaging.Resize(img, w, h, imaging.Lanczos)
+	}
+	b := img.Bounds()
+	if w <= 0 {
+		w = max(1, int(float64(b.Dx())*float64(h)/float64(b.Dy())+.5))
+	}
+	if h <= 0 {
+		h = max(1, int(float64(b.Dy())*float64(w)/float64(b.Dx())+.5))
+	}
+	dst := image.NewNRGBA64(image.Rect(0, 0, w, h))
+	xdraw.CatmullRom.Scale(dst, dst.Bounds(), img, b, xdraw.Src, nil)
+	return dst
+}
+
+func orientHighDepth(img image.Image, orientation int) image.Image {
+	b := img.Bounds()
+	bw, bh := b.Dx(), b.Dy()
+	w, h := bw, bh
+	if orientation >= 5 {
+		w, h = bh, bw
+	}
+	dst := image.NewNRGBA64(image.Rect(0, 0, w, h))
+	src64, isNRGBA64 := img.(*image.NRGBA64)
+	parallelRowsCodec(h, w*h, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			for x := 0; x < w; x++ {
+				sx, sy := x, y
+				switch orientation {
+				case 2:
+					sx = bw - 1 - x
+				case 3:
+					sx, sy = bw-1-x, bh-1-y
+				case 4:
+					sy = bh - 1 - y
+				case 5:
+					sx, sy = y, x
+				case 6:
+					sx, sy = y, bh-1-x
+				case 7:
+					sx, sy = bw-1-y, bh-1-x
+				case 8:
+					sx, sy = bw-1-y, x
+				}
+				if isNRGBA64 {
+					so := src64.PixOffset(b.Min.X+sx, b.Min.Y+sy)
+					do := y*dst.Stride + x*8
+					copy(dst.Pix[do:do+8], src64.Pix[so:so+8])
+				} else {
+					dst.Set(x, y, img.At(b.Min.X+sx, b.Min.Y+sy))
+				}
+			}
+		}
+	})
+	return dst
 }
 
 type writer interface {

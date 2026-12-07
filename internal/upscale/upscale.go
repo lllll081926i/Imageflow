@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"image"
 	"io"
@@ -20,6 +19,7 @@ import (
 
 	"github.com/disintegration/imaging"
 	"github.com/lllll081926i/imageflow-go/internal/codec"
+	"github.com/lllll081926i/imageflow-go/internal/netdl"
 	"github.com/lllll081926i/imageflow-go/internal/output"
 	"github.com/lllll081926i/imageflow-go/internal/paths"
 )
@@ -244,7 +244,7 @@ func dirHashContext(ctx context.Context, dir string, names ...string) (string, e
 		if err != nil {
 			return "", err
 		}
-		if _, err := io.Copy(h, contextReader{ctx, f}); err != nil {
+		if _, err := io.Copy(h, netdl.ContextReader{Ctx: ctx, Reader: f}); err != nil {
 			f.Close()
 			return "", err
 		}
@@ -253,16 +253,50 @@ func dirHashContext(ctx context.Context, dir string, names ...string) (string, e
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-type contextReader struct {
-	ctx    context.Context
-	reader io.Reader
+type verifiedHashEntry struct {
+	paramSize, paramMod int64
+	binSize, binMod     int64
+	hash                string
 }
 
-func (reader contextReader) Read(data []byte) (int, error) {
-	if err := reader.ctx.Err(); err != nil {
-		return 0, err
+var (
+	verifiedHashMu    sync.Mutex
+	verifiedHashCache = map[string]verifiedHashEntry{}
+)
+
+func cachedModelHash(ctx context.Context, model Model, root string) (string, error) {
+	dir := model.Dir(root)
+	pInfo, err := os.Stat(filepath.Join(dir, model.ParamFile))
+	if err != nil {
+		return "", err
 	}
-	return reader.reader.Read(data)
+	bInfo, err := os.Stat(filepath.Join(dir, model.BinFile))
+	if err != nil {
+		return "", err
+	}
+	verifiedHashMu.Lock()
+	if e, ok := verifiedHashCache[dir+"\x00"+model.ParamFile+"\x00"+model.BinFile]; ok &&
+		e.paramSize == pInfo.Size() && e.paramMod == pInfo.ModTime().UnixNano() &&
+		e.binSize == bInfo.Size() && e.binMod == bInfo.ModTime().UnixNano() {
+		verifiedHashMu.Unlock()
+		return e.hash, nil
+	}
+	verifiedHashMu.Unlock()
+
+	hash, err := dirHashContext(ctx, dir, model.ParamFile, model.BinFile)
+	if err != nil {
+		return "", err
+	}
+	verifiedHashMu.Lock()
+	verifiedHashCache[dir+"\x00"+model.ParamFile+"\x00"+model.BinFile] = verifiedHashEntry{
+		paramSize: pInfo.Size(),
+		paramMod:  pInfo.ModTime().UnixNano(),
+		binSize:   bInfo.Size(),
+		binMod:    bInfo.ModTime().UnixNano(),
+		hash:      hash,
+	}
+	verifiedHashMu.Unlock()
+	return hash, nil
 }
 
 // Request is one upscale run.
@@ -364,7 +398,7 @@ func Run(ctx context.Context, req Request) (*Report, error) {
 	if model.SHA256 == "" {
 		return nil, newError(CodeModelMissing, "模型未登记哈希，不能启用：%s", model.Name)
 	}
-	actual, err := dirHashContext(ctx, model.Dir(req.ModelsRoot), model.ParamFile, model.BinFile)
+	actual, err := cachedModelHash(ctx, model, req.ModelsRoot)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, newError(CodeCancelled, "已取消")
@@ -374,11 +408,35 @@ func Run(ctx context.Context, req Request) (*Report, error) {
 	if !strings.EqualFold(actual, model.SHA256) {
 		return nil, newError(CodeModelMissing, "模型哈希不匹配，拒绝加载：%s", model.Name)
 	}
-	source, err := codec.OpenSRGB(req.InputPath)
-	if err != nil {
-		return nil, newError(CodeBadRequest, "输入图像无效：%v", err)
+	plainSRGB := codec.IsPlainSRGB(req.InputPath)
+	ext := strings.ToLower(filepath.Ext(req.InputPath))
+	var (
+		inputWidth, inputHeight int
+		sourceImg               image.Image
+		inputOpaque             bool
+		inputPath               string
+		removeInput             bool
+	)
+	if plainSRGB && (ext == ".jpg" || ext == ".jpeg") {
+		w, h, _, probeErr := codec.Probe(req.InputPath)
+		if probeErr != nil {
+			return nil, newError(CodeBadRequest, "输入图像无效：%v", probeErr)
+		}
+		inputWidth, inputHeight = w, h
+		inputOpaque = true
+		inputPath = req.InputPath
+	} else {
+		source, openErr := codec.OpenSRGB(req.InputPath)
+		if openErr != nil {
+			return nil, newError(CodeBadRequest, "输入图像无效：%v", openErr)
+		}
+		sourceImg = source.Image
+		inputWidth, inputHeight = sourceImg.Bounds().Dx(), sourceImg.Bounds().Dy()
+		inputOpaque = imageIsOpaque(sourceImg)
+		if plainSRGB && inputOpaque {
+			inputPath = req.InputPath
+		}
 	}
-	inputWidth, inputHeight := source.Image.Bounds().Dx(), source.Image.Bounds().Dy()
 	scale := req.Scale
 	if scale == 0 {
 		scale = model.Scale
@@ -406,14 +464,19 @@ func Run(ctx context.Context, req Request) (*Report, error) {
 	if err := os.MkdirAll(filepath.Dir(req.OutputPath), 0o755); err != nil {
 		return nil, newError(CodeBadRequest, "输出目录不可用：%v", err)
 	}
-	inputPath, err := writeInferenceInput(ctx, source.Image, filepath.Dir(req.OutputPath))
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, newError(CodeCancelled, "已取消")
+	if inputPath == "" {
+		inputPath, err = writeInferenceInput(ctx, sourceImg, filepath.Dir(req.OutputPath))
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, newError(CodeCancelled, "已取消")
+			}
+			return nil, newError(CodeBadRequest, "准备推理输入失败：%v", err)
 		}
-		return nil, newError(CodeBadRequest, "准备推理输入失败：%v", err)
+		removeInput = true
 	}
-	defer os.Remove(inputPath)
+	if removeInput {
+		defer os.Remove(inputPath)
+	}
 	temporary, err := os.CreateTemp(filepath.Dir(req.OutputPath), ".imageflow-upscale-*."+format)
 	if err != nil {
 		return nil, newError(CodeEngineFailed, "创建临时输出失败：%v", err)
@@ -493,69 +556,81 @@ func Run(ctx context.Context, req Request) (*Report, error) {
 		}
 		return nil, newError(CodeEngineFailed, "推理进程失败：%s", firstLine(detail))
 	}
-	width, height, actualFormat, err := codec.Probe(temporaryPath)
-	if err == nil {
-		file, openErr := os.Open(temporaryPath)
-		if openErr != nil {
-			err = openErr
-		} else {
-			_, actualFormat, err = image.DecodeConfig(file)
-			file.Close()
-			if actualFormat == "apng" {
-				actualFormat = "png"
-			}
+	file, openErr := os.Open(temporaryPath)
+	var cfg image.Config
+	var actualFormat string
+	if openErr != nil {
+		err = openErr
+	} else {
+		cfg, actualFormat, err = image.DecodeConfig(file)
+		file.Close()
+		if actualFormat == "apng" {
+			actualFormat = "png"
 		}
 	}
+	width, height := cfg.Width, cfg.Height
 	if err != nil || width != inputWidth*model.Scale || height != inputHeight*model.Scale ||
 		!strings.EqualFold(strings.TrimPrefix(actualFormat, "."), format) && !(format == "jpg" && strings.EqualFold(actualFormat, "jpeg")) {
 		return nil, newError(CodeVerifyFailed, "引擎输出格式或尺寸不正确：%dx%d %s（%v）", width, height, actualFormat, err)
 	}
-	decoded, err := codec.Open(temporaryPath)
-	if err != nil {
-		return nil, newError(CodeVerifyFailed, "引擎输出解码失败：%v", err)
-	}
-	var finalImage image.Image = decoded.Image
-	alphaRestored := false
-	if format != "jpg" {
-		finalImage, alphaRestored, err = restoreInputAlpha(runCtx, finalImage, source.Image)
-		if err != nil {
-			return nil, newError(CodeCancelled, "已取消")
-		}
-	}
+	needsAlphaRestore := format != "jpg" && !inputOpaque
 	resized := targetWidth != width || targetHeight != height
-	if resized {
-		finalImage = imaging.Resize(finalImage, targetWidth, targetHeight, imaging.Lanczos)
-	}
-	if resized || alphaRestored || req.Compression > 0 {
-		if err := codec.SaveContext(runCtx, finalImage, temporaryPath, codec.SaveOptions{Quality: max(1, 100-req.Compression), SRGB: true}); err != nil {
-			if runCtx.Err() != nil {
+	if needsAlphaRestore || resized || req.Compression > 0 {
+		decoded, err := codec.Open(temporaryPath)
+		if err != nil {
+			return nil, newError(CodeVerifyFailed, "引擎输出解码失败：%v", err)
+		}
+		var finalImage image.Image = decoded.Image
+		alphaRestored := false
+		if needsAlphaRestore {
+			finalImage, alphaRestored, err = restoreInputAlpha(runCtx, finalImage, sourceImg)
+			if err != nil {
 				return nil, newError(CodeCancelled, "已取消")
 			}
-			return nil, newError(CodeVerifyFailed, "目标缩放写入失败：%v", err)
+		}
+		if resized {
+			finalImage = imaging.Resize(finalImage, targetWidth, targetHeight, imaging.Lanczos)
+		}
+		if resized || alphaRestored || req.Compression > 0 {
+			if err := codec.SaveContext(runCtx, finalImage, temporaryPath, codec.SaveOptions{Quality: max(1, 100-req.Compression), SRGB: true}); err != nil {
+				if runCtx.Err() != nil {
+					return nil, newError(CodeCancelled, "已取消")
+				}
+				return nil, newError(CodeVerifyFailed, "目标缩放写入失败：%v", err)
+			}
 		}
 	}
 	if runCtx.Err() != nil {
 		return nil, newError(CodeCancelled, "已取消")
 	}
-	if err := output.Atomic(req.OutputPath, func(file *os.File) error {
-		if runCtx.Err() != nil {
-			return runCtx.Err()
+	var commitErr error
+	for attempt := 0; attempt < 8; attempt++ {
+		if commitErr = os.Rename(temporaryPath, req.OutputPath); commitErr == nil {
+			break
 		}
-		input, err := os.Open(temporaryPath)
-		if err != nil {
+		time.Sleep(time.Duration(attempt+1) * time.Millisecond)
+	}
+	if commitErr != nil {
+		if err := output.Atomic(req.OutputPath, func(file *os.File) error {
+			if runCtx.Err() != nil {
+				return runCtx.Err()
+			}
+			input, err := os.Open(temporaryPath)
+			if err != nil {
+				return err
+			}
+			defer input.Close()
+			_, err = io.Copy(file, input)
+			if err == nil {
+				err = runCtx.Err()
+			}
 			return err
+		}); err != nil {
+			if runCtx.Err() != nil {
+				return nil, newError(CodeCancelled, "已取消")
+			}
+			return nil, newError(CodeVerifyFailed, "提交输出失败：%v", err)
 		}
-		defer input.Close()
-		_, err = io.Copy(file, input)
-		if err == nil {
-			err = runCtx.Err()
-		}
-		return err
-	}); err != nil {
-		if runCtx.Err() != nil {
-			return nil, newError(CodeCancelled, "已取消")
-		}
-		return nil, newError(CodeVerifyFailed, "提交输出失败：%v", err)
 	}
 	report := &Report{
 		OutputPath:   req.OutputPath,
@@ -612,6 +687,3 @@ func RegistrySnapshot() []Model {
 	defer modelMu.RUnlock()
 	return append([]Model(nil), Registry...)
 }
-
-// ErrNoEngine is the sentinel a caller compares against.
-var ErrNoEngine = errors.New("没有可用的本地推理引擎")

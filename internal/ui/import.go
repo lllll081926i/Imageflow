@@ -4,6 +4,10 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/lllll081926i/imageflow-go/internal/batch"
 	"github.com/lllll081926i/imageflow-go/internal/codec"
@@ -53,7 +57,7 @@ func (a *App) importPaths(raw []string, publish func(func())) {
 	inputs := append([]string(nil), raw...)
 	a.SetStatus("正在导入图片…")
 	go func() {
-		failed := 0
+		var failed atomic.Int64
 		defer func() {
 			publish(func() {
 				a.importMu.Lock()
@@ -63,7 +67,7 @@ func (a *App) importPaths(raw []string, publish func(func())) {
 				pending := a.importPending
 				a.importMu.Unlock()
 				if ctx.Err() == nil && pending == 0 {
-					a.SetStatus(fmt.Sprintf("导入完成：%d 张，跳过 %d 项", a.Session.Len(), failed))
+					a.SetStatus(fmt.Sprintf("导入完成：%d 张，跳过 %d 项", a.Session.Len(), failed.Load()))
 				}
 			})
 		}()
@@ -72,10 +76,18 @@ func (a *App) importPaths(raw []string, publish func(func())) {
 		if ctx.Err() != nil {
 			return
 		}
+		type importedItem struct {
+			file    paths.InputFile
+			width   int
+			height  int
+			format  string
+			thumb   string
+			preview image.Image
+		}
 		if err := batch.Execute(func(_ *batch.Cancel) error {
 			expanded := paths.ExpandContext(ctx, inputs)
-			failed += len(expanded.Skipped)
-			if ctx.Err() != nil {
+			failed.Add(int64(len(expanded.Skipped)))
+			if ctx.Err() != nil || len(expanded.Files) == 0 {
 				return nil
 			}
 			for _, dir := range expanded.InputDirs {
@@ -83,59 +95,102 @@ func (a *App) importPaths(raw []string, publish func(func())) {
 					a.rememberInputDir(dir)
 				}
 			}
-			previewPrepared := a.Preview() != nil
-			for _, file := range expanded.Files {
-				if ctx.Err() != nil {
-					break
-				}
-				width, height, format, err := probeInput(file.Path)
-				if err != nil {
-					failed++
-					continue
-				}
-				thumb := ""
-				var preview image.Image
-				if info, err := a.Thumbs.Get(file.Path, file.ModTimeNS, file.Size); err == nil {
-					thumb = string(info.Data)
-				}
-				if !previewPrepared {
-					if opened, err := codec.OpenSRGB(file.Path); err == nil {
-						preview = opened.Image
-						previewPrepared = true
+
+			workers := min(4, max(1, runtime.NumCPU()))
+			if len(expanded.Files) < workers {
+				workers = len(expanded.Files)
+			}
+			var previewClaimed atomic.Bool
+			if a.Preview() != nil {
+				previewClaimed.Store(true)
+			}
+
+			jobs := make(chan paths.InputFile, len(expanded.Files))
+			for _, f := range expanded.Files {
+				jobs <- f
+			}
+			close(jobs)
+
+			results := make(chan importedItem, min(64, len(expanded.Files)))
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func() {
+					defer wg.Done()
+					for file := range jobs {
+						if ctx.Err() != nil {
+							return
+						}
+						width, height, format, err := probeInput(file.Path)
+						if err != nil {
+							failed.Add(1)
+							continue
+						}
+						thumb := ""
+						if info, err := a.Thumbs.Get(file.Path, file.ModTimeNS, file.Size); err == nil {
+							thumb = string(info.Data)
+						}
+						var preview image.Image
+						if !isVideoPath(file.Path) && !previewClaimed.Swap(true) {
+							if opened, err := codec.OpenSRGB(file.Path); err == nil {
+								preview = opened.Image
+							} else {
+								previewClaimed.Store(false)
+							}
+						}
+						results <- importedItem{
+							file: file, width: width, height: height,
+							format: format, thumb: thumb, preview: preview,
+						}
 					}
+				}()
+			}
+			go func() {
+				wg.Wait()
+				close(results)
+			}()
+
+			flushBatch := func(pending []importedItem) {
+				if len(pending) == 0 {
+					return
 				}
-				if ctx.Err() != nil {
-					break
-				}
+				items := pending
 				publish(func() {
 					if ctx.Err() != nil {
 						return
 					}
-					a.Session.Add([]paths.InputFile{file})
-					rows := a.Session.Snapshot()
-					for i, row := range rows {
-						if paths.SamePath(row.Path, file.Path) {
-							a.Session.SetMeta(i, width, height, format, thumb)
-							break
+					for _, it := range items {
+						a.Session.AddOrUpdate(it.file, it.width, it.height, it.format, it.thumb)
+						if a.Preview() == nil && it.preview != nil {
+							a.setInitialPreview(it.file.Path, it.preview)
 						}
-					}
-					if a.Preview() == nil && preview != nil {
-						a.setInitialPreview(file.Path, preview)
 					}
 					a.SetStatus(fmt.Sprintf("正在导入：已添加 %d 张", a.Session.Len()))
 				})
 			}
+
+			var batchBuf []importedItem
+			lastFlush := time.Now()
+			for item := range results {
+				if ctx.Err() != nil {
+					break
+				}
+				batchBuf = append(batchBuf, item)
+				if len(batchBuf) >= 16 || time.Since(lastFlush) >= 50*time.Millisecond {
+					flushBatch(batchBuf)
+					batchBuf = nil
+					lastFlush = time.Now()
+				}
+			}
+			flushBatch(batchBuf)
 			return nil
 		}, nil); err != nil {
-			failed++
+			failed.Add(1)
 		}
 	}()
 }
 
 // probeInput 读取一个输入的尺寸与格式。
-//
-// 视频走 engine 的容器探测：codec 只认识图片。视频项不生成缩略图也不做初始预览，
-// 这是有意的——解码一帧要几十毫秒，导入一批视频时逐个解码会卡住列表。
 func probeInput(path string) (width, height int, format string, err error) {
 	if isVideoPath(path) {
 		info, probeErr := engine.ProbeMP4(path)
@@ -146,4 +201,3 @@ func probeInput(path string) (width, height int, format string, err error) {
 	}
 	return codec.Probe(path)
 }
-

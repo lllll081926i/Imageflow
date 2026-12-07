@@ -93,9 +93,6 @@ type CollageTool struct {
 	aspectID    string
 	customRatio string
 	longEdge    float64
-	// aspectRow remembers which pill each ratio row shows, so a row that does not
-	// hold the active ratio keeps its own selection.
-	aspectRow [3]int
 
 	marginTop    float64
 	marginRight  float64
@@ -183,6 +180,10 @@ type CollageTool struct {
 	lastClickAt  int
 
 	handle      myui.Handle
+	boardHandle myui.Handle
+	boardX      float32
+	boardY      float32
+	boardHasPos bool
 	initialised bool
 }
 
@@ -205,7 +206,6 @@ func (t *CollageTool) ensure() {
 		t.markDrag = -1
 		t.dragCell = -1
 		t.lastClickAt = -1
-		t.aspectRow = [3]int{0, 0, 0}
 		t.maxBatch = 8
 		t.applyPersisted(settings.DefaultCollage())
 		t.initialised = true
@@ -622,31 +622,21 @@ func (t *CollageTool) PreviewPanel(c *myui.Context, a *App) {
 	box := myui.Column(c).Fill().Padding(12).Gap(8).Radius(st.RadiusPanel).
 		MinHeight(0).Clip().Background(st.Recessed).Label("拼图预览区")
 	box.Children(func() {
-		myui.Row(c).FillWidth().Wrap().AlignItems(myui.Center).Gap(6).Children(func() {
+		myui.Row(c).FillWidth().AlignItems(myui.Center).Gap(5).Children(func() {
 			myui.Icon(c, lucide.LayoutTemplate()).Width(13).Height(13).TextColor(st.TextDim)
-			myui.Text(c, "拼图预览").FontSize(11).FontWeight(500).TextColor(st.TextSub)
+			myui.Text(c, "拼图预览").FontSize(11).FontWeight(500).TextColor(st.TextSub).NoWrap()
 			if t.previewBusy {
-				myui.Text(c, "合成中…").FontSize(11).TextColor(st.TextDim)
+				myui.Text(c, "合成中…").FontSize(11).TextColor(st.TextDim).NoWrap()
 			}
-			myui.Row(c).Width(1).Height(10).Background(st.Divider).MarginX(2)
-			myui.Text(c, t.PreviewCaption(a)).FontSize(11).TextColor(st.TextDim).SingleLine()
 			myui.Spacer(c).Grow(1)
 			if t.selectedCell >= 0 {
-				a.ghostButton(c, st, "换图", lucide.ImagePlus(), func() {
-					t.replaceCell(a, t.selectedCell)
-				})
+				a.ghostButton(c, st, "换图", lucide.ImagePlus(), func() { t.replaceCell(a, t.selectedCell) })
 				if _, replaced := t.overrides[t.selectedCell]; replaced {
-					a.ghostButton(c, st, "还原", lucide.Undo2(), func() {
-						t.resetCell(t.selectedCell)
-					})
+					a.ghostButton(c, st, "还原", lucide.Undo2(), func() { t.resetCell(t.selectedCell) })
 				}
-				a.ghostButton(c, st, "左右镜像", lucide.FlipHorizontal(), func() {
-					t.toggleFlip(t.selectedCell, true)
-				})
-				a.ghostButton(c, st, "上下翻转", lucide.FlipVertical(), func() {
-					t.toggleFlip(t.selectedCell, false)
-				})
-				a.ghostButton(c, st, "居中当前格", lucide.Focus(), func() {
+				a.ghostButton(c, st, "镜像", lucide.FlipHorizontal(), func() { t.toggleFlip(t.selectedCell, true) })
+				a.ghostButton(c, st, "翻转", lucide.FlipVertical(), func() { t.toggleFlip(t.selectedCell, false) })
+				a.ghostButton(c, st, "居中", lucide.Focus(), func() {
 					delete(t.frames, t.selectedCell)
 					t.previewKey = ""
 				})
@@ -663,7 +653,7 @@ func (t *CollageTool) PreviewPanel(c *myui.Context, a *App) {
 		if dropped := droppedRows(len(rows), t.slotCount()); dropped > 0 && t.mode == collageAllInOne {
 			// One canvas holds one picture per slot. Saying so here is what makes the
 			// grouping switch discoverable instead of looking like a lost file.
-			warnAlert(c, fmt.Sprintf("当前布局只放得下 %d 张，多余 %d 张不会上画；改用「每 N 张一张」可全部输出",
+			warnAlert(c, fmt.Sprintf("当前版式容纳 %d 张，超出 %d 张未排入；切换「每 N 张一张」可全部导出",
 				t.slotCount(), dropped))
 		}
 		aspect := t.aspect()
@@ -719,7 +709,7 @@ func (t *CollageTool) PreviewPanel(c *myui.Context, a *App) {
 					}
 					pad := float32(4)
 					p.StrokeDashed(myui.Rect{
-						X: minFloat32(x1, x2) - pad, Y: minFloat32(y1, y2) - pad,
+						X: min(x1, x2) - pad, Y: min(y1, y2) - pad,
 						W: absFloat32(x2-x1) + 2*pad, H: absFloat32(y2-y1) + 2*pad,
 					}, st.Brand, 3, 1.5)
 				})
@@ -811,8 +801,8 @@ func (t *CollageTool) markHit(m engine.CollageMark, cx, cy int) bool {
 		px, py := float64(x1)+dx*t0, float64(y1)+dy*t0
 		return math.Hypot(float64(cx)-px, float64(cy)-py) <= float64(band)
 	case "rect", "ellipse":
-		if cx < minInt(x1, x2)-band || cx > maxInt(x1, x2)+band ||
-			cy < minInt(y1, y2)-band || cy > maxInt(y1, y2)+band {
+		if cx < min(x1, x2)-band || cx > max(x1, x2)+band ||
+			cy < min(y1, y2)-band || cy > max(y1, y2)+band {
 			return false
 		}
 		// On the outline, not the middle: a filled box would swallow the picture it
@@ -834,20 +824,6 @@ func (t *CollageTool) markHit(m engine.CollageMark, cx, cy int) bool {
 // askRedraw marks the composed preview stale, so the next frame recomposes it.
 func (t *CollageTool) askRedraw() {
 	t.previewKey = ""
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 func absInt(v int) int {
@@ -1421,7 +1397,13 @@ func (t *CollageTool) mergeEditor(c *myui.Context, st style, a *App) {
 		board := myui.Box(c).FillWidth().
 			AspectRatio(float32(t.grid.Cols) / float32(t.grid.Rows)).
 			Radius(st.RadiusPill).Background(st.Recessed).Clip().
-			Cursor(myui.CursorPointer).Label("网格编辑器")
+			Cursor(myui.CursorPointer).Label("网格编辑器").Bind(&t.boardHandle)
+		board.HandleInput(func(ev myui.InputEvent) bool {
+			if ev.Kind == myui.InputPointerMove || ev.Kind == myui.InputPointerDown {
+				t.boardX, t.boardY, t.boardHasPos = ev.X, ev.Y, true
+			}
+			return false
+		})
 		board.DrawOver(func(p *myui.Painter, r myui.Rect) {
 			cw := r.W / float32(t.grid.Cols)
 			ch := r.H / float32(t.grid.Rows)
@@ -1449,7 +1431,7 @@ func (t *CollageTool) mergeEditor(c *myui.Context, st style, a *App) {
 			}
 		})
 		board.OnClick(func() {
-			col, row, ok := t.gridCellAt(c, board)
+			col, row, ok := t.gridCellAt(c)
 			if !ok {
 				return
 			}
@@ -1466,7 +1448,7 @@ func (t *CollageTool) mergeEditor(c *myui.Context, st style, a *App) {
 		board.RightClicked()
 		board.ContextMenu(func(m *myui.Menu) {
 			if m.Item("拆分区块").Chosen() {
-				col, row, ok := t.gridCellAt(c, board)
+				col, row, ok := t.gridCellAt(c)
 				if ok && t.grid.SplitAt(col, row) {
 					t.frames = map[int]collageFrame{}
 					t.previewKey = ""
@@ -1498,141 +1480,70 @@ func (t *CollageTool) mergeEditor(c *myui.Context, st style, a *App) {
 	})
 }
 
-// gridCellAt maps the pointer on the editor board to a grid cell.
-func (t *CollageTool) gridCellAt(c *myui.Context, board myui.Element) (int, int, bool) {
-	x, y, ok := board.PointerPosition()
-	if !ok {
+func (t *CollageTool) gridCellAt(c *myui.Context) (int, int, bool) {
+	if !t.boardHasPos {
 		return 0, 0, false
 	}
-	b := board.Bounds()
+	b := t.boardHandle.Bounds(c)
 	if b.W <= 0 || b.H <= 0 {
 		return 0, 0, false
 	}
-	col := int(x / b.W * float32(t.grid.Cols))
-	row := int(y / b.H * float32(t.grid.Rows))
+	col := int(t.boardX / b.W * float32(t.grid.Cols))
+	row := int(t.boardY / b.H * float32(t.grid.Rows))
 	if col < 0 || col >= t.grid.Cols || row < 0 || row >= t.grid.Rows {
 		return 0, 0, false
 	}
 	return col, row, true
 }
 
-// canvasSection is the ratio, the output size and the margins.
 func (t *CollageTool) canvasSection(c *myui.Context) {
 	sectionCard(c, "画布", func() {
-		rows := [][]string{
-			{"1:1", "16:9", "9:16", "16:10", "4:3", "3:4"},
-			{"6寸", "6寸横", "7寸", "7寸横", "8寸", "8寸横"},
-			{"A4", "A4横"},
+		aspectLabels := []string{
+			"1:1", "16:9", "9:16", "16:10",
+			"4:3", "3:4", "6寸", "6寸横",
+			"7寸", "7寸横", "8寸", "8寸横",
+			"A4", "A4横", "自定义",
 		}
-		// The row that holds the active ratio shows it selected; every other row
-		// keeps its own pick. A row only changes the ratio when the user clicks a
-		// different pill, so nothing re-keys the preview on a passive frame.
-		applied := false
-		for ri, row := range rows {
-			selected := -1
-			for i, label := range row {
-				if preset, ok := collage.AspectByLabel(label); ok && preset.ID == t.aspectID {
-					selected = i
+		pick := len(aspectLabels) - 1
+		if t.aspectID != collage.CustomAspectID {
+			for i, lbl := range aspectLabels[:len(aspectLabels)-1] {
+				if preset, ok := collage.AspectByLabel(lbl); ok && preset.ID == t.aspectID {
+					pick = i
+					break
 				}
 			}
-			pick := selected
-			if pick < 0 {
-				if t.aspectRow[ri] >= 0 && t.aspectRow[ri] < len(row) {
-					pick = t.aspectRow[ri]
-				} else {
-					pick = 0
-				}
-			}
-			last := t.aspectRow[ri]
-			segmented(c, &pick, row)
-			t.aspectRow[ri] = pick
-			if applied || pick == last || pick == selected {
-				continue
-			}
-			if preset, ok := collage.AspectByLabel(row[pick]); ok {
+		}
+		beforePick := pick
+		choiceGrid(c, &pick, aspectLabels, 4)
+		if pick != beforePick {
+			if pick == len(aspectLabels)-1 {
+				t.aspectID = collage.CustomAspectID
+			} else if preset, ok := collage.AspectByLabel(aspectLabels[pick]); ok {
 				t.aspectID = preset.ID
-				t.previewKey = ""
-				applied = true
 			}
+			t.previewKey = ""
 		}
-		myui.Row(c).FillWidth().AlignItems(myui.Center).Gap(6).Children(func() {
-			label(c, "特殊比例")
-			myui.Spacer(c).Grow(1)
-			custom := 0
-			if t.aspectID == collage.CustomAspectID {
-				custom = 1
-			}
-			active := custom == 1
-			btn := myui.ButtonBase(c).Height(28).PaddingX(11).Radius(styles(c).RadiusPill).
-				Border(1, styles(c).Divider).Background(styles(c).Recessed).
-				Cursor(myui.CursorPointer).Label("自定义比例").Transition(motion(springTap))
-			textColor := styles(c).TextSub
-			if active {
-				btn.Border(1, styles(c).Brand).Background(styles(c).BrandSoft)
-				textColor = styles(c).Brand
-			} else if btn.Hovered() {
-				btn.Border(1, styles(c).Brand).Background(styles(c).CardHover)
-			}
-			btn = pressFeedback(btn, btn.Pressed(), 0.975)
-			btn.Children(func() {
-				myui.Text(c, "自定义比例").FontSize(11.5).FontWeight(500).TextColor(textColor)
-			})
-			if btn.Clicked() {
-				if active {
-					t.aspectID = "1:1"
-				} else {
-					t.aspectID = collage.CustomAspectID
-				}
-				t.previewKey = ""
-			}
-		})
 		if t.aspectID == collage.CustomAspectID {
 			revealBlock(c, "collage-custom-ratio", func() {
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "比例（宽:高）")
-					textField(c, &t.customRatio, "16:9")
-				})
+				labeledText(c, "比例（宽:高）", &t.customRatio, "16:9")
 				if _, ok := collage.ParseAspect(t.customRatio); !ok {
 					warnAlert(c, "比例格式无效，预览按 1:1 处理")
 				}
 			})
 		}
 		sliderRow(c, "长边像素", &t.longEdge, 480, 8000, 80, "%.0f")
-		grid2(c, func() {
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "上边距")
-				numberField(c, &t.marginTop, 0, 800, 1, "0")
-			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "下边距")
-				numberField(c, &t.marginBottom, 0, 800, 1, "0")
-			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "左边距")
-				numberField(c, &t.marginLeft, 0, 800, 1, "0")
-			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "右边距")
-				numberField(c, &t.marginRight, 0, 800, 1, "0")
-			})
-		})
+		numberPair(c, "上边距", &t.marginTop, 0, 800, 1, "下边距", &t.marginBottom, 0, 800, 1)
+		numberPair(c, "左边距", &t.marginLeft, 0, 800, 1, "右边距", &t.marginRight, 0, 800, 1)
 	})
 }
 
-// styleSection is the seam mode, the gap, the radius, the fit and the background.
 func (t *CollageTool) styleSection(c *myui.Context, a *App) {
 	st := styles(c)
 	sectionCard(c, "样式", func() {
-		// The seam is the first choice because it changes what the other two
-		// controls mean: a seamless collage has no gap and square corners by
-		// definition.
 		seam := t.seam
 		segmented(c, &seam, []string{"无接缝", "有接缝"})
 		if seam != t.seam && seam == collageSeamed && t.gap <= 0 && t.radius <= 0 {
-			// Switching to a seamed collage for the first time must show a seam,
-			// not the same picture the seamless mode drew.
-			t.gap = 10
-			t.radius = 8
+			t.gap, t.radius = 10, 8
 		}
 		t.seam = seam
 		if t.seam == collageSeamed {
@@ -1641,17 +1552,12 @@ func (t *CollageTool) styleSection(c *myui.Context, a *App) {
 				sliderRow(c, "圆角", &t.radius, 0, 120, 1, "%.0f px")
 			})
 		}
-		fit := t.fit
-		segmented(c, &fit, []string{"裁切填满", "完整显示", "拉伸"})
-		t.fit = fit
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "背景色")
-			before := t.background
-			colorField(c, &t.background)
-			if t.background != before {
-				t.bgHex = hexOf(t.background)
-			}
-		})
+		segmented(c, &t.fit, []string{"裁切填满", "完整显示", "拉伸"})
+		before := t.background
+		hexColorField(c, "背景色", &t.background)
+		if t.background != before {
+			t.bgHex = hexOf(t.background)
+		}
 		myui.Row(c).FillWidth().AlignItems(myui.Center).Gap(8).Children(func() {
 			myui.Text(c, "背景图片").FontSize(12).FontWeight(500).TextColor(st.TextSub)
 			myui.Spacer(c).Grow(1)
@@ -1663,7 +1569,7 @@ func (t *CollageTool) styleSection(c *myui.Context, a *App) {
 		})
 		myui.Row(c).FillWidth().Gap(6).Children(func() {
 			a.ghostButton(c, st, "上传背景图", lucide.ImagePlus(), func() {
-				a.pickCollageBackground(t)
+				a.pickImageInto(&t.bgPath, func() { t.previewKey = "" })
 			})
 			if t.bgPath != "" {
 				a.ghostButton(c, st, "移除", lucide.Trash2(), func() {
@@ -2076,13 +1982,6 @@ func Tint(c myui.Color, k float32) myui.Color {
 		k = 1
 	}
 	return myui.Color{R: c.R, G: c.G, B: c.B, A: uint8(float32(c.A) * k)}
-}
-
-func minFloat32(a, b float32) float32 {
-	if a < b {
-		return a
-	}
-	return b
 }
 
 func absFloat32(v float32) float32 {

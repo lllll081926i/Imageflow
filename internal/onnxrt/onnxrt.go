@@ -22,6 +22,7 @@ package onnxrt
 import (
 	"fmt"
 	"strings"
+	"strconv"
 	"sync"
 	"unsafe"
 )
@@ -87,6 +88,7 @@ const (
 	idxGetDimensions          = 62
 	idxGetShapeElementCount   = 64
 	idxGetTensorTypeAndShape  = 65
+	idxAllocatorFree          = 76
 	idxGetAllocatorWithDeflt  = 78
 	idxReleaseEnv             = 92
 	idxReleaseStatus          = 93
@@ -271,22 +273,12 @@ func bindAPI(handle uintptr) (uintptr, string, error) {
 	if err := checkVersionParts(major, minor, version); err != nil {
 		return 0, version, err
 	}
-	// GetApi 要的是 ORT_API_VERSION，1.20 对应 20，即主版本*10+次版本。
-	api := call(getAPI, uintptr(apiVersionOf(PinnedORMajor, PinnedORMMinor)))
+	api := call(getAPI, uintptr(PinnedORMMinor))
 	if api == 0 {
 		return 0, version, newError(CodeVersionMismatch,
 			"ONNX Runtime %s 未提供需要的内置 API，拒绝继续", version)
 	}
 	return api, version, nil
-}
-
-// apiVersionOf 把主次版本换算成 ORT_API_VERSION。该编号在头文件里是常量，
-// 1.x 系列等于 x。
-func apiVersionOf(major, minor int) int {
-	if major == 1 {
-		return minor
-	}
-	return minor
 }
 
 // checkVersion 校验一个版本字符串是否落在钉住的版本线上。
@@ -313,29 +305,15 @@ func parseVersion(text string) (int, int, bool) {
 	if len(parts) < 2 {
 		return 0, 0, false
 	}
-	major, ok := atoi(parts[0])
-	if !ok {
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
 		return 0, 0, false
 	}
-	minor, ok := atoi(parts[1])
-	if !ok {
+	minor, err := strconv.Atoi(parts[1])
+	if err != nil {
 		return 0, 0, false
 	}
 	return major, minor, true
-}
-
-func atoi(text string) (int, bool) {
-	if text == "" {
-		return 0, false
-	}
-	value := 0
-	for _, r := range text {
-		if r < '0' || r > '9' {
-			return 0, false
-		}
-		value = value*10 + int(r-'0')
-	}
-	return value, true
 }
 
 func (rt *Runtime) createEnv() error {

@@ -254,28 +254,39 @@ func (a *App) resetPlan() {
 	a.planMu.Unlock()
 }
 
+// runFileBatch 对每个输入文件规划唯一输出路径并并发运行单文件作业。
+func (a *App) runFileBatch(verb, op, ext string, runOne func(context.Context, int, batch.Item, string) engine.Result) {
+	a.runOutputBatch(verb, func(index int, item batch.Item) (string, engine.Result) {
+		target, skip := a.outputPathFor(item, op, ext, index+1)
+		if skip {
+			return target, engine.Skip("目标文件已存在，已按设置跳过")
+		}
+		return target, engine.OK()
+	}, runOne)
+}
+
+// runDirBatch 对每个输入文件规划唯一输出目录并并发运行拆分子目录作业。
+func (a *App) runDirBatch(verb, suffix string, runOne func(context.Context, int, batch.Item, string) engine.Result) {
+	a.runOutputBatch(verb, func(_ int, item batch.Item) (string, engine.Result) {
+		target, skip := a.outputDirectoryFor(item, suffix)
+		if skip {
+			return target, engine.Skip("目标目录已存在，已按设置跳过")
+		}
+		return target, engine.OK()
+	}, runOne)
+}
+
 func extOf(outputFormat string) string {
 	switch strings.ToLower(strings.TrimSpace(outputFormat)) {
-	case "jpg", "jpeg":
-		return "jpg"
-	case "png":
-		return "png"
-	case "webp":
-		return "webp"
-	case "avif":
-		return "avif"
-	case "tiff", "tif":
-		return "tiff"
-	case "bmp":
-		return "bmp"
-	case "ico":
-		return "ico"
 	case "gif":
 		return "gif"
 	case "apng":
 		return "apng"
 	case "pdf":
 		return "pdf"
+	}
+	if ext := engine.OutputExtension(outputFormat); ext != "" {
+		return ext
 	}
 	return "png"
 }

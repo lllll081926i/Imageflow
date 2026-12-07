@@ -62,7 +62,7 @@ func (a *App) homeHeader(c *myui.Context, st style) {
 		}
 		myui.Column(c).Gap(2).Children(func() {
 			myui.Text(c, "ImageFlow").FontSize(22).FontWeight(700).TextColor(st.Text)
-			myui.Text(c, "一站式本地图像处理工作台 · 批量与单图创作").FontSize(12).TextColor(st.TextSub)
+			myui.Text(c, "一站式本地图像处理工作台").FontSize(12).TextColor(st.TextSub)
 		})
 		myui.Spacer(c).Grow(1)
 		statusPill(c, fmt.Sprintf("%d 个工具", len(a.Tools)), st.Brand)
@@ -88,7 +88,7 @@ func (a *App) homeSearch(c *myui.Context, st style) {
 		myui.Icon(c, lucide.Search()).Width(17).Height(17).TextColor(tint)
 		input := myui.TextInput(c, &a.searchQuery).Grow(1).Height(42).
 			Border(0, myui.RGBA(0, 0, 0, 0)).Background(myui.RGBA(0, 0, 0, 0)).FontSize(14).
-			Placeholder("搜索工具 · 输入名称或关键词，如 压缩、打码、拼图").
+			Placeholder("搜索工具名称或关键词（如 压缩、遮盖、拼图）").
 			Bind(&a.homeSearchFocus)
 		input.PlaceholderColor(st.TextDim).FocusRing(false)
 		if strings.TrimSpace(a.searchQuery) != "" {
@@ -249,26 +249,58 @@ func (a *App) openTool(idx int) {
 // is installed. It is the honest counterpart of the AI card below it: a user who
 // clicks 放大 and finds "组件未安装" should have been told here first.
 func (a *App) homeComponentState(c *myui.Context, st style) {
-	tint := st.TextDim
-	text := "AI 高清放大：尚未检查"
+	upscaleTint := st.TextDim
+	upscaleText := "AI 高清放大：尚未检查"
+	cutoutTint := st.TextDim
+	cutoutText := "智能抠图：未检查"
 	for _, tool := range a.Tools {
-		if page, ok := tool.(*UpscaleTool); ok && page.detected {
-			text = "AI 高清放大：未就绪"
-			if page.busy {
-				text = "AI 高清放大：正在检查"
+		switch page := tool.(type) {
+		case *UpscaleTool:
+			if page.env.Available {
+				upscaleTint = st.Success
+				upscaleText = "AI 高清放大：引擎可用"
+			} else if page.detected {
+				upscaleText = "AI 高清放大：未就绪"
+				if page.busy {
+					upscaleText = "AI 高清放大：正在检查"
+				}
+			}
+		case *CutoutTool:
+			readyModels := 0
+			for _, ok := range page.state.Models {
+				if ok {
+					readyModels++
+				}
+			}
+			switch {
+			case page.state.LibraryReady && readyModels > 0:
+				cutoutTint = st.Success
+				cutoutText = fmt.Sprintf("智能抠图：已就绪（%d 个模型）", readyModels)
+			case page.state.LibraryReady:
+				cutoutTint = st.Warning
+				cutoutText = "智能抠图：缺少模型"
+			case readyModels > 0:
+				cutoutTint = st.Warning
+				cutoutText = "智能抠图：缺少运行库"
+			default:
+				cutoutText = "智能抠图：未安装"
 			}
 		}
 	}
-	if a.upscaleAvailable() {
-		tint = st.Success
-		text = "AI 高清放大：引擎可用"
-	}
-	myui.Row(c).FillWidth().Padding(10, 14, 10, 14).Gap(8).AlignItems(myui.Center).
-		Radius(st.RadiusControl).Background(st.Recessed).Border(1, st.Divider).Children(func() {
-		myui.Icon(c, lucide.Sparkles()).Width(14).Height(14).TextColor(tint)
-		myui.Text(c, text).FontSize(11.5).TextColor(st.TextSub)
+	myui.Row(c).FillWidth().Wrap().Padding(10, 14, 10, 14).Gap(10).AlignItems(myui.Center).
+		Radius(st.RadiusControl).Background(st.Section).Border(1, st.DividerTop).Children(func() {
+		myui.Row(c).Gap(7).AlignItems(myui.Center).Children(func() {
+			myui.Icon(c, lucide.Sparkles()).Width(14).Height(14).TextColor(upscaleTint)
+			myui.Text(c, upscaleText).FontSize(11.5).TextColor(st.TextSub)
+		})
+		myui.Row(c).Width(1).Height(12).Background(st.Divider)
+		myui.Row(c).Gap(7).AlignItems(myui.Center).Children(func() {
+			myui.Icon(c, lucide.Scissors()).Width(14).Height(14).TextColor(cutoutTint)
+			myui.Text(c, cutoutText).FontSize(11.5).TextColor(st.TextSub)
+		})
 		myui.Spacer(c).Grow(1)
-		a.ghostButton(c, st, "打开", lucide.ArrowUpRight(), func() { a.openTool(a.toolIndex(ToolUpscale)) })
+		a.ghostButton(c, st, "AI 放大", lucide.ArrowUpRight(), func() { a.openTool(a.toolIndex(ToolUpscale)) })
+		a.ghostButton(c, st, "智能抠图", lucide.ArrowUpRight(), func() { a.openTool(a.toolIndex(ToolCutout)) })
 	})
 }
 

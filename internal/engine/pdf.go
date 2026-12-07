@@ -9,13 +9,17 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
 	pdfmodel "github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
+	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
 	"github.com/signintech/gopdf"
 
 	"github.com/lllll081926i/imageflow-go/internal/codec"
+	"github.com/lllll081926i/imageflow-go/internal/colorprofile"
 	"github.com/lllll081926i/imageflow-go/internal/output"
 )
 
@@ -118,25 +122,63 @@ func GeneratePDFContext(ctx context.Context, req PDFRequest) Result {
 		quality = 90
 	}
 
+	type encodedPage struct {
+		tmp string
+		w   int
+		h   int
+		res Result
+	}
+	encoded := make([]encodedPage, len(paths))
+	workers := min(len(paths), runtime.GOMAXPROCS(0))
+	var (
+		mu      sync.Mutex
+		nextIdx int
+		wg      sync.WaitGroup
+	)
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				if ctx.Err() != nil || nextIdx >= len(paths) {
+					mu.Unlock()
+					return
+				}
+				i := nextIdx
+				nextIdx++
+				mu.Unlock()
+				p := paths[i]
+				opened, oerr := codec.OpenSRGB(p)
+				if oerr != nil {
+					encoded[i].res = Fail("READ_FAILED", fmt.Sprintf("%s: %v", filepath.Base(p), oerr))
+					return
+				}
+				tmp := filepath.Join(tmpDir, fmt.Sprintf("p%04d.jpg", i))
+				var imgForJPEG image.Image = opened.Image
+				if !imageIsOpaque(opened.Image) {
+					paper := image.NewNRGBA(opened.Image.Bounds())
+					draw.Draw(paper, paper.Bounds(), &image.Uniform{color.White}, image.Point{}, draw.Src)
+					draw.Draw(paper, paper.Bounds(), opened.Image, opened.Image.Bounds().Min, draw.Over)
+					imgForJPEG = paper
+				}
+				if err := codec.Save(imgForJPEG, tmp, codec.SaveOptions{Quality: quality}); err != nil {
+					encoded[i].res = Fail("PDF_ENCODE_FAILED", err.Error())
+					return
+				}
+				encoded[i] = encodedPage{tmp: tmp, w: opened.Width, h: opened.Height}
+			}
+		}()
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return Fail("CANCELLED", "已取消")
+	}
+
 	written := 0
-	for i, p := range paths {
-		if ctx.Err() != nil {
-			return Fail("CANCELLED", "已取消")
-		}
-		opened, oerr := codec.OpenSRGB(p)
-		if oerr != nil {
-			return Fail("READ_FAILED", fmt.Sprintf("%s: %v", filepath.Base(p), oerr))
-		}
-		// gopdf embeds a raster file; normalise each input to a JPEG temp. The
-		// extension has to match what codec.Save encodes, which it does because
-		// Save dispatches on the extension.
-		tmp := filepath.Join(tmpDir, fmt.Sprintf("p%04d.jpg", i))
-		// JPEG 无透明通道；先按 PDF 的白色纸面合成，避免透明区域变黑。
-		paper := image.NewNRGBA(opened.Image.Bounds())
-		draw.Draw(paper, paper.Bounds(), &image.Uniform{color.White}, image.Point{}, draw.Src)
-		draw.Draw(paper, paper.Bounds(), opened.Image, opened.Image.Bounds().Min, draw.Over)
-		if err := codec.Save(paper, tmp, codec.SaveOptions{Quality: quality}); err != nil {
-			return Fail("PDF_ENCODE_FAILED", err.Error())
+	for i, ep := range encoded {
+		if ep.res.Error != "" {
+			return ep.res
 		}
 		if i%perPage == 0 {
 			doc.AddPage()
@@ -149,8 +191,8 @@ func GeneratePDFContext(ctx context.Context, req PDFRequest) Result {
 		boxW := cellW - gap
 		boxH := cellH - gap
 
-		iw := float64(opened.Width)
-		ih := float64(opened.Height)
+		iw := float64(ep.w)
+		ih := float64(ep.h)
 		if iw <= 0 || ih <= 0 {
 			continue
 		}
@@ -176,7 +218,7 @@ func GeneratePDFContext(ctx context.Context, req PDFRequest) Result {
 			{X: boxX + boxW, Y: boxY + boxH},
 			{X: boxX, Y: boxY + boxH},
 		})
-		if err := doc.Image(tmp, dx, dy, rect); err != nil {
+		if err := doc.Image(ep.tmp, dx, dy, rect); err != nil {
 			return Fail("PDF_DRAW_FAILED", err.Error())
 		}
 		doc.RestoreGraphicsState()
@@ -271,6 +313,62 @@ func pdfMargin(margin float64, page paperSize) float64 {
 		margin = limit
 	}
 	return margin
+}
+
+func imageIsOpaque(img image.Image) bool {
+	if o, ok := img.(interface{ Opaque() bool }); ok {
+		return o.Opaque()
+	}
+	return false
+}
+
+func tagPDFSRGB(source, target string) error {
+	f, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	conf := pdfmodel.NewDefaultConfiguration()
+	conf.WriteObjectStream = false
+	conf.WriteXRefStream = false
+	c := context.Background()
+	ctx, err := api.ReadAndValidate(c, f, conf)
+	if err != nil {
+		return err
+	}
+	profile, err := ctx.NewStreamDictForBuf(colorprofile.SRGB())
+	if err != nil {
+		return err
+	}
+	profile.InsertInt("N", 3)
+	profile.InsertName("Alternate", "DeviceRGB")
+	if err := profile.Encode(); err != nil {
+		return err
+	}
+	ref, err := ctx.IndRefForNewObject(*profile)
+	if err != nil {
+		return err
+	}
+	count := 0
+	for _, entry := range ctx.Table {
+		sd, ok := entry.Object.(types.StreamDict)
+		if !ok {
+			continue
+		}
+		if subtype := sd.NameEntry("Subtype"); subtype == nil || *subtype != "Image" {
+			continue
+		}
+		if space := sd.NameEntry("ColorSpace"); space == nil || *space != "DeviceRGB" {
+			return fmt.Errorf("PDF 图像包含尚未归一化的色彩空间")
+		}
+		sd.Update("ColorSpace", types.Array{types.Name("ICCBased"), *ref})
+		entry.Object = sd
+		count++
+	}
+	if count == 0 {
+		return fmt.Errorf("PDF 未找到可设置色彩配置的图像")
+	}
+	return api.WriteContextFile(c, ctx, target)
 }
 
 // RenderRichText draws structured blocks onto a canvas.

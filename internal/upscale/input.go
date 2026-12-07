@@ -12,6 +12,16 @@ import (
 	xdraw "golang.org/x/image/draw"
 )
 
+func imageIsOpaque(img image.Image) bool {
+	if img == nil {
+		return true
+	}
+	if op, ok := img.(interface{ Opaque() bool }); ok {
+		return op.Opaque()
+	}
+	return false
+}
+
 func writeInferenceInput(ctx context.Context, source image.Image, directory string) (string, error) {
 	input, err := os.CreateTemp(directory, ".imageflow-upscale-input-*.png")
 	if err != nil {
@@ -33,31 +43,76 @@ func writeInferenceInput(ctx context.Context, source image.Image, directory stri
 }
 
 func restoreInputAlpha(ctx context.Context, rendered, source image.Image) (image.Image, bool, error) {
-	if opaque, ok := source.(interface{ Opaque() bool }); ok && opaque.Opaque() {
+	if imageIsOpaque(source) {
 		return rendered, false, nil
 	}
-	alpha := image.NewAlpha(image.Rect(0, 0, source.Bounds().Dx(), source.Bounds().Dy()))
-	for row := 0; row < alpha.Bounds().Dy(); row++ {
-		if err := ctx.Err(); err != nil {
-			return nil, false, err
+	sb := source.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	alpha := image.NewAlpha(image.Rect(0, 0, sw, sh))
+	allOpaque := true
+	switch src := source.(type) {
+	case *image.NRGBA:
+		for y := 0; y < sh; y++ {
+			sOff := src.PixOffset(sb.Min.X, sb.Min.Y+y)
+			dRow := alpha.Pix[y*alpha.Stride:]
+			for x := 0; x < sw; x++ {
+				a := src.Pix[sOff+x*4+3]
+				if a != 255 {
+					allOpaque = false
+				}
+				dRow[x] = a
+			}
 		}
-		for column := 0; column < alpha.Bounds().Dx(); column++ {
-			_, _, _, opacity := source.At(source.Bounds().Min.X+column, source.Bounds().Min.Y+row).RGBA()
-			alpha.Pix[row*alpha.Stride+column] = uint8(opacity >> 8)
+	case *image.RGBA:
+		for y := 0; y < sh; y++ {
+			sOff := src.PixOffset(sb.Min.X, sb.Min.Y+y)
+			dRow := alpha.Pix[y*alpha.Stride:]
+			for x := 0; x < sw; x++ {
+				a := src.Pix[sOff+x*4+3]
+				if a != 255 {
+					allOpaque = false
+				}
+				dRow[x] = a
+			}
+		}
+	default:
+		for row := 0; row < sh; row++ {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+			dRow := alpha.Pix[row*alpha.Stride:]
+			for column := 0; column < sw; column++ {
+				_, _, _, opacity := source.At(sb.Min.X+column, sb.Min.Y+row).RGBA()
+				a := uint8(opacity >> 8)
+				if a != 255 {
+					allOpaque = false
+				}
+				dRow[column] = a
+			}
 		}
 	}
-	resized := image.NewAlpha(image.Rect(0, 0, rendered.Bounds().Dx(), rendered.Bounds().Dy()))
+	if allOpaque {
+		return rendered, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	rb := rendered.Bounds()
+	resized := image.NewAlpha(image.Rect(0, 0, rb.Dx(), rb.Dy()))
 	xdraw.CatmullRom.Scale(resized, resized.Bounds(), alpha, alpha.Bounds(), draw.Src, nil)
 	result, ok := rendered.(*image.NRGBA)
 	if !ok {
 		result = imaging.Clone(rendered)
 	}
-	for row := 0; row < result.Bounds().Dy(); row++ {
+	rw, rh := result.Bounds().Dx(), result.Bounds().Dy()
+	for row := 0; row < rh; row++ {
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
-		for column := 0; column < result.Bounds().Dx(); column++ {
-			result.Pix[row*result.Stride+column*4+3] = resized.Pix[row*resized.Stride+column]
+		dRow := result.Pix[row*result.Stride:]
+		aRow := resized.Pix[row*resized.Stride:]
+		for column := 0; column < rw; column++ {
+			dRow[column*4+3] = aRow[column]
 		}
 	}
 	return result, true, nil

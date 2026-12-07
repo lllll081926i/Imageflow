@@ -190,8 +190,8 @@ func fillEllipse(canvas *image.NRGBA, x1, y1, x2, y2 float64, col color.NRGBA) {
 		return
 	}
 	b := canvas.Bounds()
-	for y := maxInt(b.Min.Y, int(cy-ry)); y < minInt(b.Max.Y, int(cy+ry)+1); y++ {
-		for x := maxInt(b.Min.X, int(cx-rx)); x < minInt(b.Max.X, int(cx+rx)+1); x++ {
+	for y := max(b.Min.Y, int(cy-ry)); y < min(b.Max.Y, int(cy+ry)+1); y++ {
+		for x := max(b.Min.X, int(cx-rx)); x < min(b.Max.X, int(cx+rx)+1); x++ {
 			dx := (float64(x) + 0.5 - cx) / rx
 			dy := (float64(y) + 0.5 - cy) / ry
 			if dx*dx+dy*dy <= 1 {
@@ -242,7 +242,7 @@ func drawTextMark(canvas *image.NRGBA, m AnnotateMark, col color.NRGBA) error {
 	}
 	_, err := DrawText(canvas, text, float32(m.X1), float32(m.Y1)+float32(size), TextOptions{
 		Family: "", Size: size, Color: col, Bold: true,
-		Stroke: maxInt(1, size/18), StrokeCol: color.NRGBA{A: 150},
+		Stroke: max(1, size/18), StrokeCol: color.NRGBA{A: 150},
 	})
 	return err
 }
@@ -269,35 +269,34 @@ func drawBadge(canvas *image.NRGBA, x, y float64, m AnnotateMark, col color.NRGB
 	})
 }
 
-// pixelateRegion replaces a region with average-coloured blocks.
 func pixelateRegion(canvas *image.NRGBA, x1, y1, x2, y2 float64, block int) error {
 	rect := normalizedRect(x1, y1, x2, y2).Intersect(canvas.Bounds())
-	if rect.Empty() {
+	if rect.Empty() || block < 1 {
 		return nil
 	}
 	for by := rect.Min.Y; by < rect.Max.Y; by += block {
+		maxY := min(by+block, rect.Max.Y)
 		for bx := rect.Min.X; bx < rect.Max.X; bx += block {
-			maxX, maxY := minInt(bx+block, rect.Max.X), minInt(by+block, rect.Max.Y)
+			maxX := min(bx+block, rect.Max.X)
 			var sr, sg, sb, sa, n int
 			for y := by; y < maxY; y++ {
-				for x := bx; x < maxX; x++ {
-					c := canvas.NRGBAAt(x, y)
-					sr += int(c.R)
-					sg += int(c.G)
-					sb += int(c.B)
-					sa += int(c.A)
+				row := canvas.Pix[y*canvas.Stride+bx*4:]
+				for x := 0; x < (maxX-bx)*4; x += 4 {
+					sr += int(row[x+0])
+					sg += int(row[x+1])
+					sb += int(row[x+2])
+					sa += int(row[x+3])
 					n++
 				}
 			}
 			if n == 0 {
 				continue
 			}
-			avg := color.NRGBA{
-				R: uint8(sr / n), G: uint8(sg / n), B: uint8(sb / n), A: uint8(sa / n),
-			}
+			ar, ag, ab, aa := uint8(sr/n), uint8(sg/n), uint8(sb/n), uint8(sa/n)
 			for y := by; y < maxY; y++ {
-				for x := bx; x < maxX; x++ {
-					canvas.SetNRGBA(x, y, avg)
+				row := canvas.Pix[y*canvas.Stride+bx*4:]
+				for x := 0; x < (maxX-bx)*4; x += 4 {
+					row[x+0], row[x+1], row[x+2], row[x+3] = ar, ag, ab, aa
 				}
 			}
 		}
@@ -305,20 +304,30 @@ func pixelateRegion(canvas *image.NRGBA, x1, y1, x2, y2 float64, block int) erro
 	return nil
 }
 
-// blurRegion blurs one rectangle in place.
+// blurRegion blurs one rectangle in place using a 3*radius padded ROI so
+// borders stay seamless without blurring the entire canvas.
 func blurRegion(canvas *image.NRGBA, x1, y1, x2, y2 float64, radius int) error {
-	rect := normalizedRect(x1, y1, x2, y2).Intersect(canvas.Bounds())
+	b := canvas.Bounds()
+	rect := normalizedRect(x1, y1, x2, y2).Intersect(b)
 	if rect.Empty() || radius < 1 {
 		return nil
 	}
-	// Blur the whole canvas once and copy the rectangle back. Blurring the patch
-	// alone would blend in the surrounding pixels' own sharpness at its border and
-	// leave a visible seam.
-	blurred := boxBlur(canvas, radius)
-	for y := rect.Min.Y; y < rect.Max.Y; y++ {
-		for x := rect.Min.X; x < rect.Max.X; x++ {
-			canvas.SetNRGBA(x, y, blurred.NRGBAAt(x, y))
-		}
+	pad := radius * 3
+	roi := rect.Inset(-pad).Intersect(b)
+	patch := image.NewNRGBA(image.Rect(0, 0, roi.Dx(), roi.Dy()))
+	rowBytes := roi.Dx() * 4
+	for y := 0; y < roi.Dy(); y++ {
+		so := canvas.PixOffset(roi.Min.X, roi.Min.Y+y)
+		do := y * patch.Stride
+		copy(patch.Pix[do:do+rowBytes], canvas.Pix[so:so+rowBytes])
+	}
+	blurred := boxBlur(patch, radius)
+	ox, oy := rect.Min.X-roi.Min.X, rect.Min.Y-roi.Min.Y
+	copyBytes := rect.Dx() * 4
+	for y := 0; y < rect.Dy(); y++ {
+		so := (oy+y)*blurred.Stride + ox*4
+		do := canvas.PixOffset(rect.Min.X, rect.Min.Y+y)
+		copy(canvas.Pix[do:do+copyBytes], blurred.Pix[so:so+copyBytes])
 	}
 	return nil
 }
@@ -496,84 +505,72 @@ func paintFrameBackground(canvas *image.NRGBA, req ScreenshotRequest) error {
 	return nil
 }
 
-// fillLinearGradient paints a linear gradient at the given angle in degrees.
 func fillLinearGradient(canvas *image.NRGBA, from, to color.NRGBA, angle float64) {
 	b := canvas.Bounds()
+	w, h := b.Dx(), b.Dy()
 	rad := angle * math.Pi / 180
 	dx, dy := math.Cos(rad), math.Sin(rad)
-	// Project every pixel onto the gradient axis and normalise by the axis length.
-	w, h := float64(b.Dx()), float64(b.Dy())
-	projMax := math.Abs(w*dx) + math.Abs(h*dy)
+	projMax := math.Abs(float64(w)*dx) + math.Abs(float64(h)*dy)
 	if projMax == 0 {
 		draw.Draw(canvas, b, &image.Uniform{from}, image.Point{}, draw.Src)
 		return
 	}
-	for y := 0; y < b.Dy(); y++ {
-		for x := 0; x < b.Dx(); x++ {
-			proj := float64(x)*dx + float64(y)*dy
-			if proj < 0 {
-				proj += projMax
+	invMax := 1 / projMax
+	dr, dg, db, da := float64(to.R)-float64(from.R), float64(to.G)-float64(from.G), float64(to.B)-float64(from.B), float64(to.A)-float64(from.A)
+	fr, fg, fb, fa := float64(from.R), float64(from.G), float64(from.B), float64(from.A)
+	parallelRows(h, w*h, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			row := canvas.Pix[y*canvas.Stride:]
+			base := float64(y) * dy
+			for x := 0; x < w; x++ {
+				proj := float64(x)*dx + base
+				if proj < 0 {
+					proj += projMax
+				}
+				t := clampF(proj*invMax, 0, 1)
+				o := x * 4
+				row[o+0] = clampTo8(fr + dr*t)
+				row[o+1] = clampTo8(fg + dg*t)
+				row[o+2] = clampTo8(fb + db*t)
+				row[o+3] = clampTo8(fa + da*t)
 			}
-			t := clampF(proj/projMax, 0, 1)
-			canvas.SetNRGBA(x, y, color.NRGBA{
-				R: clampTo8(float64(from.R) + (float64(to.R)-float64(from.R))*t),
-				G: clampTo8(float64(from.G) + (float64(to.G)-float64(from.G))*t),
-				B: clampTo8(float64(from.B) + (float64(to.B)-float64(from.B))*t),
-				A: clampTo8(float64(from.A) + (float64(to.A)-float64(from.A))*t),
-			})
 		}
-	}
+	})
 }
 
-// drawSoftShadow paints a blurred rectangle behind the picture.
 func drawSoftShadow(canvas *image.NRGBA, x, y, w, h, radius, distance int, opacity float64) {
-	// Build the shadow mask at half resolution: the blur removes the detail a
-	// full-resolution mask would carry, and the cost drops fourfold.
+	if w <= 0 || h <= 0 || opacity <= 0 {
+		return
+	}
 	mask := image.NewNRGBA(image.Rect(0, 0, w, h))
-	draw.Draw(mask, mask.Bounds(), &image.Uniform{color.NRGBA{A: 255}}, image.Point{}, draw.Src)
+	for i := 3; i < len(mask.Pix); i += 4 {
+		mask.Pix[i] = 255
+	}
 	if radius > 0 {
-		mask = roundedNRGBA(mask, radius)
+		maskRoundedCorners(mask, float64(min(radius, min(w, h)/2)), color.NRGBA{})
 	}
-	blurred := boxBlur(mask, maxInt(2, distance))
-	off := distance / 2
-	for my := 0; my < h; my++ {
-		for mx := 0; mx < w; mx++ {
-			a := blurred.NRGBAAt(mx, my).A
-			if a == 0 {
-				continue
-			}
-			tx := x + mx
-			ty := y + my + off
-			if tx < 0 || ty < 0 || tx >= canvas.Bounds().Dx() || ty >= canvas.Bounds().Dy() {
-				continue
-			}
-			alpha := uint8(float64(a) * opacity)
-			blendPixel(canvas, tx, ty, color.NRGBA{A: alpha}, 255)
-		}
+	alpha := make([]uint8, w*h)
+	for i := 0; i < w*h; i++ {
+		alpha[i] = mask.Pix[i*4+3]
 	}
+	drawAlphaShadow(canvas, alpha, w, h, x, y+distance/2, max(2, distance), opacity)
 }
 
-// roundedNRGBA is roundImage with a concrete return type, so a caller that needs
-// to keep editing the pixels does not have to type-assert.
 func roundedNRGBA(src *image.NRGBA, radius int) *image.NRGBA {
-	if out, ok := roundImage(src, radius).(*image.NRGBA); ok {
-		return out
+	if src == nil || radius <= 0 {
+		return src
 	}
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	maskRoundedCorners(src, float64(clamp(radius, 0, min(w, h)/2)), color.NRGBA{})
 	return src
 }
 
-// roundCanvas clears the four corners of the frame itself.
 func roundCanvas(canvas *image.NRGBA, radius int) {
-	b := canvas.Bounds()
-	w, h := b.Dx(), b.Dy()
-	r := float64(clampInt(radius, 0, minInt(w, h)/2))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			if !insideRounded(x, y, w, h, r) {
-				canvas.SetNRGBA(x, y, color.NRGBA{})
-			}
-		}
+	if canvas == nil || radius <= 0 {
+		return
 	}
+	w, h := canvas.Bounds().Dx(), canvas.Bounds().Dy()
+	maskRoundedCorners(canvas, float64(clamp(radius, 0, min(w, h)/2)), color.NRGBA{})
 }
 
 // Screenshot renders and writes the decorated screenshot.

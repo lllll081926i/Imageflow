@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/lllll081926i/imageflow-go/internal/colorprofile"
@@ -80,18 +81,24 @@ func readMetadata(path string) (imageMetadata, error) {
 	if err != nil {
 		return m, err
 	}
+	return readMetadataFile(f, info.Size(), strings.ToLower(filepath.Ext(path)))
+}
+
+func readMetadataFile(f *os.File, fileSize int64, ext string) (imageMetadata, error) {
+	var m imageMetadata
+	var err error
 	read := func(pos, size int64) ([]byte, error) {
-		if size < 0 || size > maxMetadataBytes || pos < 0 || pos > info.Size()-size {
+		if size < 0 || size > maxMetadataBytes || pos < 0 || pos > fileSize-size {
 			return nil, fmt.Errorf("元数据块超出安全限制")
 		}
 		b := make([]byte, size)
 		_, err := f.ReadAt(b, pos)
 		return b, err
 	}
-	switch extOf(path) {
+	switch ext {
 	case ".jpg", ".jpeg":
 		sequence, total := 0, 0
-		for pos := int64(2); pos+4 <= info.Size(); {
+		for pos := int64(2); pos+4 <= fileSize; {
 			h, err := read(pos, 4)
 			if err != nil {
 				return m, err
@@ -137,12 +144,12 @@ func readMetadata(path string) (imageMetadata, error) {
 			return m, fmt.Errorf("ICC 分段缺失")
 		}
 	case ".png", ".apng", ".webp":
-		png := extOf(path) != ".webp"
+		png := ext != ".webp"
 		start := int64(12)
 		if png {
 			start = 8
 		}
-		for pos := start; pos+8 <= info.Size(); {
+		for pos := start; pos+8 <= fileSize; {
 			h, err := read(pos, 8)
 			if err != nil {
 				return m, err
@@ -155,7 +162,7 @@ func readMetadata(path string) (imageMetadata, error) {
 				n = int64(binary.BigEndian.Uint32(h))
 				step = n + 12
 			}
-			if step > info.Size()-pos {
+			if step > fileSize-pos {
 				return m, fmt.Errorf("截断的图片元数据容器")
 			}
 			if kind == "iCCP" || kind == "ICCP" || kind == "eXIf" || kind == "EXIF" || kind == "XMP " || kind == "iTXt" || (png && (kind == "gAMA" || kind == "cHRM" || kind == "sRGB" || kind == "cICP")) {
@@ -214,12 +221,12 @@ func readMetadata(path string) (imageMetadata, error) {
 			pos += step
 		}
 	case ".avif", ".heic", ".heif":
-		m.icc, m.nclx, err = readBMFFColor(f, info.Size())
+		m.icc, m.nclx, err = readBMFFColor(f, fileSize)
 		if err != nil {
 			return m, err
 		}
 	case ".tif", ".tiff":
-		m.icc, err = readTIFFICC(f, info.Size())
+		m.icc, err = readTIFFICC(f, fileSize)
 		if err != nil {
 			return m, err
 		}
@@ -362,4 +369,136 @@ func webpMetadata(data []byte, m imageMetadata) ([]byte, error) {
 	out := append([]byte("RIFF\x00\x00\x00\x00WEBP"), body...)
 	binary.LittleEndian.PutUint32(out[4:], uint32(len(out)-8))
 	return out, nil
+}
+
+func normalizesSource(m imageMetadata) (bool, error) {
+	if len(m.icc) >= 20 {
+		return string(m.icc[16:20]) == "CMYK" || string(m.icc[16:20]) == "GRAY", nil
+	}
+	e, err := workingEncoding(m)
+	return e != nil, err
+}
+
+func workingEncoding(m imageMetadata) (*colorprofile.Encoding, error) {
+	if len(m.icc) > 0 {
+		return nil, nil
+	}
+	if len(m.nclx) > 0 || len(m.cicp) > 0 {
+		var p, t uint16
+		if len(m.nclx) > 0 {
+			p, t = binary.BigEndian.Uint16(m.nclx), binary.BigEndian.Uint16(m.nclx[2:])
+		} else {
+			if m.cicp[2] != 0 || m.cicp[3] != 1 {
+				return nil, fmt.Errorf("PNG cICP 必须描述全范围 RGB 像素")
+			}
+			p, t = uint16(m.cicp[0]), uint16(m.cicp[1])
+		}
+		e, err := colorprofile.CICP(p, t)
+		if err != nil {
+			return nil, err
+		}
+		if (p == 1 || p == 2) && (t == 2 || t == 13) {
+			return nil, nil
+		}
+		return &e, nil
+	}
+	if m.srgb || len(m.gamma)+len(m.chromaticities) == 0 {
+		return nil, nil
+	}
+	e := colorprofile.Encoding{Primaries: colorprofile.SRGBPrimaries, Transfer: 13}
+	if len(m.gamma) > 0 {
+		g := binary.BigEndian.Uint32(m.gamma)
+		if g == 0 {
+			return nil, fmt.Errorf("PNG gAMA 不能为零")
+		}
+		e.Gamma = float64(g) / 100000
+	}
+	if len(m.chromaticities) > 0 {
+		xy := func(i int) [2]float64 {
+			return [2]float64{float64(binary.BigEndian.Uint32(m.chromaticities[i*8:])) / 100000, float64(binary.BigEndian.Uint32(m.chromaticities[i*8+4:])) / 100000}
+		}
+		e.Primaries = colorprofile.Chromaticities{White: xy(0), Red: xy(1), Green: xy(2), Blue: xy(3)}
+	}
+	return &e, nil
+}
+
+func srgbMetadata(data []byte, format string) ([]byte, error) {
+	m := imageMetadata{icc: colorprofile.SRGB()}
+	switch strings.TrimPrefix(strings.ToLower(format), ".") {
+	case "jpg", "jpeg":
+		return jpegMetadata(data, m)
+	case "png":
+		return pngMetadata(data, m)
+	case "webp":
+		return webpMetadata(data, m)
+	case "avif":
+		return avifICC(data, m.icc)
+	case "tiff", "tif":
+		return tiffICC(data, m.icc)
+	default:
+		return data, nil
+	}
+}
+
+func withOrientationReset(segment []byte) []byte {
+	if len(segment) < 10 {
+		return nil
+	}
+	tiff := segment[10:]
+	if len(tiff) < 8 {
+		return nil
+	}
+	var order binary.ByteOrder
+	switch {
+	case bytes.HasPrefix(tiff, []byte("II")):
+		order = binary.LittleEndian
+	case bytes.HasPrefix(tiff, []byte("MM")):
+		order = binary.BigEndian
+	default:
+		return nil
+	}
+	if order.Uint16(tiff[2:4]) != 42 {
+		return nil
+	}
+	ifdOffset := int(order.Uint32(tiff[4:8]))
+	if ifdOffset < 8 || ifdOffset+2 > len(tiff) {
+		return nil
+	}
+	count := int(order.Uint16(tiff[ifdOffset : ifdOffset+2]))
+	found := false
+	for i := 0; i < count; i++ {
+		entry := ifdOffset + 2 + i*12
+		if entry+12 > len(tiff) {
+			return nil
+		}
+		if order.Uint16(tiff[entry:entry+2]) != 0x0112 {
+			continue
+		}
+		order.PutUint16(tiff[entry+8:entry+10], 1)
+		found = true
+		break
+	}
+	if !found {
+		return append([]byte(nil), segment...)
+	}
+	out := make([]byte, len(segment))
+	copy(out, segment)
+	return out
+}
+
+func spliceJPEGMetadata(encoded []byte, segments [][]byte) []byte {
+	if len(segments) == 0 || len(encoded) < 2 || encoded[0] != 0xFF || encoded[1] != 0xD8 {
+		return encoded
+	}
+	total := 2
+	for _, s := range segments {
+		total += len(s)
+	}
+	out := make([]byte, 0, len(encoded)+total)
+	out = append(out, encoded[:2]...)
+	for _, s := range segments {
+		out = append(out, s...)
+	}
+	out = append(out, encoded[2:]...)
+	return out
 }

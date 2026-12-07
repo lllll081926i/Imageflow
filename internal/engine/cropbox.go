@@ -127,95 +127,34 @@ func RenderCropImage(source image.Image, req CropRequest) (image.Image, error) {
 	return cropped, nil
 }
 
-// cropToRatio returns the largest box of the given ratio that fits the source,
-// placed at anchor.
 func cropToRatio(src image.Image, rw, rh int, anchor string) image.Image {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	boxW, boxH := w, h
 	if w*rh > h*rw {
-		// Source is wider than the ratio: the height is the limit.
-		boxW = maxInt(1, h*rw/rh)
+		boxW = max(1, h*rw/rh)
 	} else {
-		boxH = maxInt(1, w*rh/rw)
+		boxH = max(1, w*rh/rw)
 	}
-	x0 := b.Min.X + (w-boxW)/2
-	y0 := b.Min.Y + (h-boxH)/2
-	switch strings.ToLower(strings.TrimSpace(anchor)) {
-	case "tl":
-		x0, y0 = b.Min.X, b.Min.Y
-	case "tc":
-		y0 = b.Min.Y
-	case "tr":
-		x0, y0 = b.Min.X+w-boxW, b.Min.Y
-	case "cl":
-		x0 = b.Min.X
-	case "cr":
-		x0 = b.Min.X + w - boxW
-	case "bl":
-		x0, y0 = b.Min.X, b.Min.Y+h-boxH
-	case "bc":
-		y0 = b.Min.Y + h - boxH
-	case "br":
-		x0, y0 = b.Min.X+w-boxW, b.Min.Y+h-boxH
-	}
-	return imaging.Crop(src, image.Rect(x0, y0, x0+boxW, y0+boxH))
+	ox, oy := anchorPos(anchor, w, h, boxW, boxH, 0)
+	return imaging.Crop(src, image.Rect(b.Min.X+ox, b.Min.Y+oy, b.Min.X+ox+boxW, b.Min.Y+oy+boxH))
 }
 
-// roundCorners masks the result to a rounded rectangle. A transparent
-// background keeps the corners clear; a colour fills them.
-//
-// The mask is measured against the canvas that is actually written. The previous
-// version tested a square of the short side and then mirrored it, so on a wide
-// canvas the middle of the top edge (x beyond the square, y inside the corner
-// band) was treated as a corner and cleared: a 400×225 crop masked the whole top
-// and bottom edges instead of just the four corners.
 func roundCorners(img image.Image, radiusPercent int, background string) image.Image {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	canvas := image.NewNRGBA(image.Rect(0, 0, w, h))
 	draw.Draw(canvas, canvas.Bounds(), img, b.Min, draw.Src)
-	r := float64(minInt(w, h)) * float64(radiusPercent) / 100
+	r := float64(min(w, h)) * float64(radiusPercent) / 100
 	if r <= 0 {
 		return canvas
 	}
-	bg := hexToColor(background, 255)
-	transparent := strings.TrimSpace(background) == ""
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			if !outsideCorners(x, y, w, h, r) {
-				continue
-			}
-			if transparent {
-				canvas.SetNRGBA(x, y, color.NRGBA{})
-			} else {
-				canvas.SetNRGBA(x, y, bg)
-			}
-		}
+	fill := color.NRGBA{}
+	if strings.TrimSpace(background) != "" {
+		fill = hexToColor(background, 255)
 	}
+	maskRoundedCorners(canvas, r, fill)
 	return canvas
-}
-
-// outsideCorners reports whether a pixel lies beyond the rounded rectangle that
-// fills a w×h canvas with corner radius r. All four corners are tested with the
-// real canvas size, which is what makes a long edge stay filled.
-func outsideCorners(x, y, w, h int, r float64) bool {
-	cx, cy := float64(x)+0.5, float64(y)+0.5
-	lx, ly := float64(w)-r, float64(h)-r
-	var ox, oy float64
-	switch {
-	case cx < r && cy < r:
-		ox, oy = cx-r, cy-r
-	case cx > lx && cy < r:
-		ox, oy = cx-lx, cy-r
-	case cx < r && cy > ly:
-		ox, oy = cx-r, cy-ly
-	case cx > lx && cy > ly:
-		ox, oy = cx-lx, cy-ly
-	default:
-		return false
-	}
-	return ox*ox+oy*oy > r*r
 }
 
 // ParseCropRatio reads "16:9", "16x9" or "16/9".

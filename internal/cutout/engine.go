@@ -108,8 +108,7 @@ type Result struct {
 	Coverage float64
 }
 
-// Process 对一张已解码的图执行抠图。
-func (e *Engine) Process(ctx context.Context, source image.Image, options Options) (*Result, error) {
+func (e *Engine) infer(ctx context.Context, source image.Image) ([]uint8, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, newError(CodeCancelled, "已取消")
 	}
@@ -120,8 +119,6 @@ func (e *Engine) Process(ctx context.Context, source image.Image, options Option
 		return nil, newError(CodeEngineFailed, "引擎已释放")
 	}
 	bounds := source.Bounds()
-	// 在分配任何大缓冲之前拦住过大的输入：后处理的峰值内存随原图像素线性增长，
-	// 而 codec.Open 允许的尺寸比抠图能承受的大得多。
 	if err := checkInputSize(bounds.Dx(), bounds.Dy()); err != nil {
 		return nil, err
 	}
@@ -129,7 +126,7 @@ func (e *Engine) Process(ctx context.Context, source image.Image, options Option
 	if err := ctx.Err(); err != nil {
 		return nil, newError(CodeCancelled, "已取消")
 	}
-	output, _, err := e.session.Run(input.Data, input.Dims)
+	output, _, err := e.session.RunContext(ctx, input.Data, input.Dims)
 	if err != nil {
 		return nil, translate(err)
 	}
@@ -140,11 +137,20 @@ func (e *Engine) Process(ctx context.Context, source image.Image, options Option
 	if err != nil {
 		return nil, newError(CodeOutputFailed, "%s", err.Error())
 	}
+	return mask, nil
+}
+
+// Process 对一张已解码的图执行抠图。
+func (e *Engine) Process(ctx context.Context, source image.Image, options Options) (*Result, error) {
+	mask, err := e.infer(ctx, source)
+	if err != nil {
+		return nil, err
+	}
 	result := Apply(source, mask, e.spec, e.spec.Side, options)
 	return &Result{
 		Image:    result,
 		Side:     e.spec.Side,
-		Coverage: Coverage(flattenMask(result)),
+		Coverage: coverageNRGBA(result),
 	}, nil
 }
 

@@ -18,6 +18,7 @@ import (
 
 	"github.com/lllll081926i/imageflow-go/internal/appcache"
 	"github.com/lllll081926i/imageflow-go/internal/batch"
+	"github.com/lllll081926i/imageflow-go/internal/brand"
 	"github.com/lllll081926i/imageflow-go/internal/engine"
 	"github.com/lllll081926i/imageflow-go/internal/paths"
 	"github.com/lllll081926i/imageflow-go/internal/settings"
@@ -1031,7 +1032,7 @@ func (a *App) railGroupHeader(c *myui.Context, st style, key string, labelAlpha 
 // selected row's icon, label and plate fade on the same value so the palette
 // never snaps a frame ahead of the gradient behind it.
 func mixColor(from, to myui.Color, k float32) myui.Color {
-	k = maxFloat(0, minFloat(1, k))
+	k = max(float32(0), min(float32(1), k))
 	ch := func(a, b uint8) uint8 {
 		return uint8(float32(a) + (float32(b)-float32(a))*k + 0.5)
 	}
@@ -1445,19 +1446,17 @@ func toolPreviewMode(toolID string) previewMode {
 	}
 }
 
-// dropAreaCompact is the file list under a tool that draws its own preview:
-// the list keeps its rows and its add action, but gives the canvas the room.
 func (a *App) dropAreaCompact(c *myui.Context, st style) {
 	items := a.visibleInputRows()
-	height := float32(168)
+	height := float32(154)
 	if a.fileLayout != 0 {
-		height = 228
+		height = 206
 	}
-	area := myui.Column(c).FillWidth().Height(height).MinHeight(0).Gap(8).Padding(12).Clip().
-		Radius(st.RadiusPanel).Border(1, st.Divider).Background(st.Recessed).
+	area := myui.Column(c).FillWidth().Height(height).MinHeight(0).Gap(6).Padding(10).Clip().
+		Radius(st.RadiusPanel).Border(1, st.DividerTop).Background(st.Section).
 		Label("拖放区")
 	area.Children(func() {
-		myui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(myui.Center).Children(func() {
+		myui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(myui.Center).Children(func() {
 			myui.Text(c, fmt.Sprintf("%d 个文件", len(items))).FontSize(11).
 				FontWeight(500).TextColor(st.TextDim)
 			myui.Spacer(c).Grow(1)
@@ -1515,60 +1514,22 @@ func (a *App) inputHeader(c *myui.Context, st style) {
 		})
 }
 
-// ghostButtonOf is the shared secondary action, for a caller that stores its actions
-// in a table. It is the same control the App method builds, so a table-driven row
-// cannot end up looking like a second design.
 func ghostButtonOf(c *myui.Context, st style, text string, icon *myui.SVG, onClick func()) myui.Element {
-	return ghostButtonIn(c, st, text, icon, onClick)
+	return ghostButtonOfState(c, st, text, icon, false, false, onClick)
 }
 
 func (a *App) ghostButton(c *myui.Context, st style, text string, icon *myui.SVG, onClick func()) myui.Element {
-	return a.ghostButtonState(c, st, text, icon, false, false, onClick)
+	return ghostButtonOfState(c, st, text, icon, false, false, onClick)
 }
 
 func (a *App) ghostButtonState(c *myui.Context, st style, text string, icon *myui.SVG, disabled, loading bool, onClick func()) myui.Element {
-	unavailable := disabled || loading
-	btn := myui.ButtonBase(c).Height(32).PaddingX(11).Radius(st.RadiusPill).Gap(5).
-		AlignItems(myui.Center).Cursor(myui.CursorPointer).Label(text).
-		Transition(motion(springTap)).Border(1, st.Divider).Background(st.Card)
-	switch {
-	case unavailable:
-		btn.Disabled(true).Cursor(myui.CursorNotAllowed).Background(st.Recessed)
-	case btn.Pressed():
-		btn.Background(st.DividerTop).Border(1, st.BrandDeep)
-	case btn.Hovered():
-		btn.Background(st.Recessed).Border(1, st.Brand)
-	}
-	if !unavailable {
-		btn = pressFeedback(btn, btn.Pressed(), 0.98)
-	}
-	foreground := st.Text
-	secondary := st.TextSub
-	if unavailable {
-		foreground = st.TextDim
-		secondary = st.TextDim
-	}
-	btn.Children(func() {
-		if loading {
-			loadingIcon(c, 13, secondary)
-		} else if icon != nil {
-			myui.Icon(c, icon).Width(13).Height(13).TextColor(secondary)
-		}
-		myui.Text(c, text).FontSize(12).TextColor(foreground).NoWrap()
-	})
-	if !unavailable && btn.Clicked() && onClick != nil {
-		onClick()
-	}
-	return btn
+	return ghostButtonOfState(c, st, text, icon, disabled, loading, onClick)
 }
 
-// previewArea shows the image the tool produced, as the original watermark page
-// showed a live preview above its drop zone. The image sits on a chequerboard so
-// a transparent PNG reads as transparent instead of as a white picture.
 func (a *App) previewArea(c *myui.Context, st style, img image.Image, caption string) {
 	box := myui.Column(c).Fill().Grow(1).Padding(12).Gap(8).
-		MinHeight(0).Clip().Radius(st.RadiusPanel).Background(st.Recessed).Label("图片预览").
-		OnClick(func() { a.previewFocus.Focus(c) })
+		MinHeight(0).Clip().Radius(st.RadiusPanel).Background(st.Section).Border(1, st.DividerTop).
+		Label("图片预览").OnClick(func() { a.previewFocus.Focus(c) })
 	box.Children(func() {
 		myui.Row(c).FillWidth().AlignItems(myui.Center).Gap(6).Children(func() {
 			myui.Icon(c, lucide.Image()).Width(13).Height(13).TextColor(st.TextDim)
@@ -1588,14 +1549,17 @@ func (a *App) previewArea(c *myui.Context, st style, img image.Image, caption st
 			}
 			myui.Spacer(c).Grow(1)
 			b := img.Bounds()
-			myui.Text(c, fmt.Sprintf("%d × %d", b.Dx(), b.Dy())).FontSize(11).
-				TextColor(st.TextDim)
+			myui.Row(c).PaddingX(7).PaddingY(2).Radius(6).Background(st.Card).
+				Border(1, st.DividerTop).Children(func() {
+				myui.Text(c, fmt.Sprintf("%d × %d", b.Dx(), b.Dy())).FontSize(10.5).
+					FontWeight(500).TextColor(st.TextSub)
+			})
 		})
-		// Contain keeps the whole picture visible instead of cropping it to the
-		// box, which is what a preview must do.
-		// A matte frame around the image keeps light/white canvases readable against Recessed.
 		stage := myui.Box(c).FillWidth().Grow(1).MinHeight(0).Clip().
 			Radius(st.RadiusControl).Background(st.Shell).Border(1, st.Divider)
+		stage.Draw(func(p *myui.Painter, r myui.Rect) {
+			drawCheckerboard(p, r, st.Dark)
+		})
 		stage.Children(func() {
 			myui.Image(c, myui.NewBitmap(img)).Fill().Fit(myui.Contain).Label("预览图像")
 		})
@@ -1800,8 +1764,14 @@ func (a *App) operationFeedback(c *myui.Context, st style) {
 		icon = lucide.CircleCheck()
 		kind = "ok"
 	}
-	row := myui.Row(c).FillWidth().MinHeight(30).Padding(6, 8, 6, 8).Gap(7).
-		AlignItems(myui.Center).Radius(st.RadiusPill).Background(st.Recessed).
+	bg := st.Section
+	border := st.DividerTop
+	if kind != "info" {
+		bg = myui.Color{R: tint.R, G: tint.G, B: tint.B, A: 20}
+		border = myui.Color{R: tint.R, G: tint.G, B: tint.B, A: 42}
+	}
+	row := myui.Row(c).FillWidth().MinHeight(30).Padding(6, 10, 6, 10).Gap(7).
+		AlignItems(myui.Center).Radius(st.RadiusPill).Background(bg).Border(1, border).
 		Key("op-feedback-"+kind).Transition(motion(springSoft)).
 		Role(myui.RoleStatus).Label(text).Tooltip(text)
 	row.Children(func() {
@@ -1829,7 +1799,7 @@ func (a *App) actionBar(c *myui.Context, st style) {
 		if running || percent > 0 {
 			myui.Column(c).FillWidth().Gap(5).Children(func() {
 				track := myui.Row(c).FillWidth().Height(5).Radius(999).Background(st.Recessed)
-				targetPct := maxFloat(2, minFloat(100, percent))
+				targetPct := max(float32(2), min(float32(100), percent))
 				pct := targetPct
 				if !motionReduced {
 					pct = track.AnimateTo("progress-pct", targetPct, smoothCurve)
@@ -1902,20 +1872,6 @@ func (a *App) Invalidate() {
 	}
 }
 
-func maxFloat(a, b float32) float32 {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func minFloat(a, b float32) float32 {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 // hexOf turns a UI colour into the "#RRGGBB" form the engines take.
 func hexOf(c myui.Color) string {
 	return fmt.Sprintf("#%02X%02X%02X", c.R, c.G, c.B)
@@ -1928,4 +1884,44 @@ func colorOf(value string) myui.Color {
 		return myui.RGB(0, 122, 255)
 	}
 	return myui.Hex(value)
+}
+
+const (
+	projectRepoURL   = brand.RepoURL
+	projectRepoLabel = brand.RepoLabel
+
+	logoHomeSize  = 36
+	logoAboutSize = 40
+	logoBadgeSize = 32
+)
+
+func logoImage(size int) image.Image { return brand.Mark(size) }
+func iconImage(size int) image.Image { return brand.Mark(size) }
+func iconPNG(size int) []byte        { return brand.PNG(size) }
+
+var (
+	logoBitmaps  sync.Map
+	trayIconOnce sync.Once
+	trayIconData []byte
+)
+
+func logoBitmap(size int) *myui.Bitmap {
+	if cached, ok := logoBitmaps.Load(size); ok {
+		return cached.(*myui.Bitmap)
+	}
+	mark := iconImage(size)
+	if mark == nil {
+		return nil
+	}
+	bitmap, _ := logoBitmaps.LoadOrStore(size, myui.NewBitmap(mark))
+	return bitmap.(*myui.Bitmap)
+}
+
+func trayIconPNG() []byte {
+	trayIconOnce.Do(func() {
+		if data := iconPNG(logoBadgeSize); data != nil {
+			trayIconData = data
+		}
+	})
+	return trayIconData
 }

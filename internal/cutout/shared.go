@@ -6,10 +6,10 @@ import (
 	"os"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/lllll081926i/imageflow-go/internal/codec"
 	"github.com/lllll081926i/imageflow-go/internal/onnxrt"
 )
 
@@ -68,21 +68,7 @@ func acquireShared(libraryPath, modelPath string, spec Spec) (*sharedEntry, erro
 		existing.users++
 		return existing, nil
 	}
-	// 同一个模型路径的旧版本不再可用：文件已变，留着只会占内存。
-	for oldKey, oldEntry := range sharedEntryMap {
-		if oldKey == key {
-			continue
-		}
-		if strings.HasPrefix(oldKey, cacheKey(spec.Name, modelPath)+"\x00") && oldEntry.users == 0 {
-			delete(sharedEntryMap, oldKey)
-			oldEntry.engine.Close()
-		}
-	}
-	// 只保留一个模型会话。
-	//
-	// 这是内存硬约束：BiRefNet-lite 的会话在 1024 输入下会常驻几百 MB，四个档位
-	// 都摸过之后同时留着就是 1 GB 量级。用户切换档位后旧档位再被选中时要重新
-	// 加载（几百毫秒），这个代价远比内存峰值重要。
+	// 只保留一个模型会话（同时淘汰旧版本与其它模型空闲实例）。
 	for oldKey, oldEntry := range sharedEntryMap {
 		if oldKey == key || oldEntry.users > 0 {
 			continue
@@ -124,6 +110,11 @@ func releaseShared(entry *sharedEntry) {
 //  1. 等正在进行的使用者归零，最多等一段时间；
 //  2. 超时就不卸库，宁可从进程退出时由系统回收，也不能崩。
 func CloseShared() {
+	lastPreviewMask.mu.Lock()
+	lastPreviewMask.source = nil
+	lastPreviewMask.mask = nil
+	lastPreviewMask.inputPath = ""
+	lastPreviewMask.mu.Unlock()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		sharedMu.Lock()
@@ -166,6 +157,78 @@ func SharedModels() []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+// previewMaskCache 缓存最近一次预览的解码原图与模型原始蒙版，避免拖动羽化/去白边/阈值滑块时重解图和重跑 ONNX 推理。
+type previewMaskCache struct {
+	mu         sync.Mutex
+	inputPath  string
+	inputStamp string
+	modelKey   string
+	source     image.Image
+	mask       []uint8
+	side       int
+	spec       Spec
+}
+
+var lastPreviewMask previewMaskCache
+
+// PreviewFileShared 预览或滑块微调时复用最近一次推理蒙版与解码原图，仅重跑轻量化后处理。
+func PreviewFileShared(ctx context.Context, libraryPath, modelPath string, spec Spec, inputPath string, options Options) (*Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, newError(CodeCancelled, "已取消")
+	}
+	if err := spec.runnable(); err != nil {
+		return nil, newError(CodeModelInvalid, "%s", err.Error())
+	}
+	inStamp := fileStamp(inputPath)
+	mKey := spec.Name + "\x00" + modelPath + "\x00" + fileStamp(modelPath)
+
+	lastPreviewMask.mu.Lock()
+	if inStamp != "" &&
+		lastPreviewMask.inputPath == inputPath &&
+		lastPreviewMask.inputStamp == inStamp &&
+		lastPreviewMask.modelKey == mKey &&
+		lastPreviewMask.source != nil &&
+		len(lastPreviewMask.mask) >= spec.Side*spec.Side {
+		src := lastPreviewMask.source
+		mask := lastPreviewMask.mask
+		side := lastPreviewMask.side
+		cachedSpec := lastPreviewMask.spec
+		lastPreviewMask.mu.Unlock()
+		result := Apply(src, mask, cachedSpec, side, options)
+		return &Result{Image: result, Side: side, Coverage: coverageNRGBA(result)}, nil
+	}
+	lastPreviewMask.mu.Unlock()
+
+	opened, err := codec.Open(inputPath)
+	if err != nil {
+		return nil, newError(CodeInputFailed, "读取图片失败：%v", err)
+	}
+	entry, err := acquireShared(libraryPath, modelPath, spec)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseShared(entry)
+	entry.runMu.Lock()
+	mask, err := entry.engine.infer(ctx, opened.Image)
+	entry.runMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if inStamp != "" {
+		lastPreviewMask.mu.Lock()
+		lastPreviewMask.inputPath = inputPath
+		lastPreviewMask.inputStamp = inStamp
+		lastPreviewMask.modelKey = mKey
+		lastPreviewMask.source = opened.Image
+		lastPreviewMask.mask = mask
+		lastPreviewMask.side = spec.Side
+		lastPreviewMask.spec = spec
+		lastPreviewMask.mu.Unlock()
+	}
+	result := Apply(opened.Image, mask, spec, spec.Side, options)
+	return &Result{Image: result, Side: spec.Side, Coverage: coverageNRGBA(result)}, nil
 }
 
 // ProcessShared 用共享引擎处理一张已解码的图。

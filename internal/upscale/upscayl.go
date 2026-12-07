@@ -2,17 +2,19 @@ package upscale
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/lllll081926i/imageflow-go/internal/netdl"
 )
+
+func netModelNotFoundError(name string) error {
+	return fmt.Errorf("不支持的 Upscayl 模型：%s", name)
+}
 
 const UpscaylCommit = "4f39acfc6f88260d105920a64deff8431d5e1544"
 const UpscaylSource = "https://github.com/upscayl/upscayl/tree/" + UpscaylCommit
@@ -71,21 +73,7 @@ func upscaylEngineResources() ([]pinnedResource, error) {
 
 func resourceURL(path string, options DownloadOptions) (string, error) {
 	address := "https://github.com/upscayl/upscayl/raw/" + UpscaylCommit + "/resources/" + path
-	if options.Source == "" || options.Source == "github" {
-		return address, nil
-	}
-	if options.Source != "mirror" {
-		return "", fmt.Errorf("未知的模型下载源：%s", options.Source)
-	}
-	mirror := options.Mirror
-	if mirror == "" {
-		mirror = DefaultModelMirror
-	}
-	parsed, err := url.Parse(mirror)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return "", fmt.Errorf("加速地址必须为不带账户、查询参数或片段的 HTTPS 前缀")
-	}
-	return strings.TrimRight(mirror, "/") + "/" + address, nil
+	return netdl.ValidateMirrorURL(options.Source, options.Mirror, DefaultModelMirror, address)
 }
 
 func downloadResource(ctx context.Context, client *http.Client, target string, resource pinnedResource, options DownloadOptions, progress func(int64, int64)) error {
@@ -93,56 +81,14 @@ func downloadResource(ctx context.Context, client *http.Client, target string, r
 	if err != nil {
 		return err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	sum, err := netdl.FetchToFile(ctx, client, address, "ImageFlow-component-downloader", target, maxModelBundleBytes, progress)
 	if err != nil {
 		return err
 	}
-	request.Header.Set("User-Agent", "ImageFlow-component-downloader")
-	response, err := client.Do(request)
-	if err != nil {
-		return fmt.Errorf("组件下载失败（未绕过代理）：%w", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK || response.ContentLength > maxModelBundleBytes {
-		return fmt.Errorf("组件下载响应无效：HTTP %d", response.StatusCode)
-	}
-	file, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
-	if err != nil {
+	if err := os.Chmod(target, 0o700); err != nil {
 		return err
 	}
-	hash := sha256.New()
-	buffer := make([]byte, 64<<10)
-	var received int64
-	reader := io.LimitReader(contextReader{ctx, response.Body}, maxModelBundleBytes+1)
-	for {
-		count, readErr := reader.Read(buffer)
-		if count > 0 {
-			received += int64(count)
-			if received > maxModelBundleBytes {
-				file.Close()
-				return fmt.Errorf("组件文件超过 128 MiB")
-			}
-			if _, err := file.Write(buffer[:count]); err != nil {
-				file.Close()
-				return err
-			}
-			hash.Write(buffer[:count])
-			if progress != nil {
-				progress(received, response.ContentLength)
-			}
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			file.Close()
-			return readErr
-		}
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	if resource.hash != "" && hex.EncodeToString(hash.Sum(nil)) != resource.hash {
+	if resource.hash != "" && !strings.EqualFold(sum, resource.hash) {
 		return fmt.Errorf("组件 SHA256 不匹配：%s", resource.path)
 	}
 	return ctx.Err()

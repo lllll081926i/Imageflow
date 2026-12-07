@@ -7,7 +7,9 @@ import (
 	"image/draw"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/disintegration/imaging"
 
@@ -113,102 +115,132 @@ func StitchContext(ctx context.Context, req StitchRequest) Result {
 		w   int
 		h   int
 	}
-	items := make([]item, 0, len(paths))
-	for _, p := range paths {
-		if ctx.Err() != nil {
-			return Fail("CANCELLED", "已取消")
-		}
-		if _, err := os.Stat(p); err != nil {
-			return Fail("STITCH_INPUT_NOT_FOUND", "输入不存在: "+p)
-		}
-		opened, err := codec.OpenSRGB(p)
-		if err != nil {
-			return Fail("READ_FAILED", err.Error())
-		}
-		b := opened.Image.Bounds()
-		items = append(items, item{img: opened.Image, w: b.Dx(), h: b.Dy()})
+	items := make([]item, len(paths))
+	workers := min(len(paths), runtime.GOMAXPROCS(0))
+	var (
+		mu      sync.Mutex
+		nextIdx int
+		failRes Result
+		wg      sync.WaitGroup
+	)
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				if ctx.Err() != nil || failRes.Error != "" || nextIdx >= len(paths) {
+					mu.Unlock()
+					return
+				}
+				i := nextIdx
+				nextIdx++
+				mu.Unlock()
+				p := paths[i]
+				if _, err := os.Stat(p); err != nil {
+					mu.Lock()
+					if failRes.Error == "" {
+						failRes = Fail("STITCH_INPUT_NOT_FOUND", "输入不存在: "+p)
+					}
+					mu.Unlock()
+					return
+				}
+				opened, err := codec.OpenSRGB(p)
+				if err != nil {
+					mu.Lock()
+					if failRes.Error == "" {
+						failRes = Fail("READ_FAILED", err.Error())
+					}
+					mu.Unlock()
+					return
+				}
+				b := opened.Image.Bounds()
+				items[i] = item{img: opened.Image, w: b.Dx(), h: b.Dy()}
+			}
+		}()
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return Fail("CANCELLED", "已取消")
+	}
+	if failRes.Error != "" {
+		return failRes
 	}
 
-	// The target length defaults to the median of the inputs so nothing is
-	// upscaled harder than necessary.
 	targetLen := req.TargetHeight
 	if direction == "vertical" {
 		targetLen = req.TargetWidth
 	}
 	if targetLen <= 0 {
-		lengths := make([]int, 0, len(items))
-		for _, it := range items {
+		lengths := make([]int, len(items))
+		for i, it := range items {
 			if direction == "vertical" {
-				lengths = append(lengths, it.w)
+				lengths[i] = it.w
 			} else {
-				lengths = append(lengths, it.h)
+				lengths[i] = it.h
 			}
 		}
 		targetLen = median(lengths)
 	}
-	targetLen = clampInt(targetLen, 1, output.MaxOutputSide)
+	targetLen = clamp(targetLen, 1, output.MaxOutputSide)
 
 	type scaled struct {
-		img image.Image
-		w   int
-		h   int
+		img   image.Image
+		w     int
+		h     int
+		origW int
+		origH int
 	}
-	sized := make([]scaled, 0, len(items))
+	sized := make([]scaled, len(items))
 	total := 0
 	maxCross := 0
-	for _, it := range items {
+	for i, it := range items {
 		var sw, sh int
 		if direction == "vertical" {
-			scale := float64(targetLen) / float64(it.w)
 			sw = targetLen
-			sh = maxInt(1, int(float64(it.h)*scale))
+			sh = max(1, int(float64(it.h)*float64(targetLen)/float64(it.w)))
+			total += sh
+			maxCross = max(maxCross, sw)
 		} else {
-			scale := float64(targetLen) / float64(it.h)
 			sh = targetLen
-			sw = maxInt(1, int(float64(it.w)*scale))
+			sw = max(1, int(float64(it.w)*float64(targetLen)/float64(it.h)))
+			total += sw
+			maxCross = max(maxCross, sh)
 		}
-		total += map[bool]int{true: sh, false: sw}[direction == "vertical"]
-		if direction == "vertical" {
-			if sw > maxCross {
-				maxCross = sw
-			}
-		} else {
-			if sh > maxCross {
-				maxCross = sh
-			}
-		}
-		sized = append(sized, scaled{img: it.img, w: sw, h: sh})
+		sized[i] = scaled{img: it.img, w: sw, h: sh, origW: it.w, origH: it.h}
 	}
 	along := total + gap*(len(sized)-1)
 
-	var canvasW, canvasH int
+	canvasW, canvasH := along, maxCross
 	if direction == "vertical" {
 		canvasW, canvasH = maxCross, along
-	} else {
-		canvasW, canvasH = along, maxCross
 	}
 	if err := output.CheckSize(canvasW, canvasH); err != nil {
 		return Fail("STITCH_TOO_LARGE", err.Error())
 	}
-	for i := range sized {
+	parallelFrames(len(sized), func(i int) {
 		if ctx.Err() != nil {
-			return Fail("CANCELLED", "已取消")
+			return
 		}
-		sized[i].img = imaging.Resize(sized[i].img, sized[i].w, sized[i].h, imaging.Lanczos)
+		if sized[i].w != sized[i].origW || sized[i].h != sized[i].origH {
+			sized[i].img = imaging.Resize(sized[i].img, sized[i].w, sized[i].h, imaging.Lanczos)
+		}
+	})
+	if ctx.Err() != nil {
+		return Fail("CANCELLED", "已取消")
 	}
 	final := image.NewNRGBA(image.Rect(0, 0, canvasW, canvasH))
 	draw.Draw(final, final.Bounds(), &image.Uniform{bg}, image.Point{}, draw.Src)
 
 	cursor := 0
 	for _, s := range sized {
-		var dst image.Rectangle
 		if direction == "vertical" {
-			dst = image.Rect(0, cursor, s.w, cursor+s.h)
+			draw.Draw(final, image.Rect(0, cursor, s.w, cursor+s.h), s.img, s.img.Bounds().Min, draw.Over)
+			cursor += s.h + gap
 		} else {
-			dst = image.Rect(cursor, 0, cursor+s.w, s.h)
+			draw.Draw(final, image.Rect(cursor, 0, cursor+s.w, s.h), s.img, s.img.Bounds().Min, draw.Over)
+			cursor += s.w + gap
 		}
-		draw.Draw(final, dst, s.img, s.img.Bounds().Min, draw.Over)
-		cursor += map[bool]int{true: s.h, false: s.w}[direction == "vertical"] + gap
 	}
 	if err := codec.SaveContext(ctx, final, target, codec.SaveOptions{Quality: quality, SRGB: true}); err != nil {
 		if ctx.Err() != nil {

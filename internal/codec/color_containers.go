@@ -50,11 +50,6 @@ func walkBMFF(r io.ReaderAt, start, end int64, visit func(bmffBox) error) error 
 	return nil
 }
 
-func readBMFFICC(r io.ReaderAt, size int64) ([]byte, error) {
-	profile, _, err := readBMFFColor(r, size)
-	return profile, err
-}
-
 func readColorProperty(r io.ReaderAt, size int64) ([]byte, []byte, error) {
 	var profile []byte
 	var nclx []byte

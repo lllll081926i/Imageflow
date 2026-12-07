@@ -56,8 +56,6 @@ type Size struct {
 	H int
 }
 
-// readSafe reads the document under the customisation-point security budget and
-// rejects active content, external references and entities.
 func readSafe(path string) ([]byte, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -66,92 +64,79 @@ func readSafe(path string) ([]byte, error) {
 	if info.Size() > MaxSourceBytes {
 		return nil, fmt.Errorf("SVG 源文件超过 %d MiB 限制", MaxSourceBytes>>20)
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	if err := Validate(raw); err != nil {
-		return nil, err
-	}
-	return raw, nil
+	return os.ReadFile(path)
 }
 
-// Validate rejects a document that may read local files, run code or expand
-// entities. It runs on the raw bytes before the renderer parses them.
 func Validate(raw []byte) error {
-	text := string(raw)
+	_, err := validateAndSize(raw)
+	return err
+}
+
+func validateAndSize(raw []byte) (Size, error) {
 	if len(raw) > MaxSourceBytes {
-		return fmt.Errorf("SVG 源文件超过 %d MiB 限制", MaxSourceBytes>>20)
+		return Size{}, fmt.Errorf("SVG 源文件超过 %d MiB 限制", MaxSourceBytes>>20)
 	}
+	text := string(raw)
 	switch {
 	case reUnsafe.MatchString(text):
-		return fmt.Errorf("%w: DOCTYPE/ENTITY 声明", ErrUnsafe)
+		return Size{}, fmt.Errorf("%w: DOCTYPE/ENTITY 声明", ErrUnsafe)
 	case reScript.MatchString(text):
-		return fmt.Errorf("%w: script/foreignObject/iframe", ErrUnsafe)
+		return Size{}, fmt.Errorf("%w: script/foreignObject/iframe", ErrUnsafe)
 	case rePI.MatchString(stripXMLDecl(text)):
-		return fmt.Errorf("%w: 处理指令", ErrUnsafe)
+		return Size{}, fmt.Errorf("%w: 处理指令", ErrUnsafe)
 	case reExternal.MatchString(text):
-		return fmt.Errorf("%w: 外部资源引用", ErrUnsafe)
+		return Size{}, fmt.Errorf("%w: 外部资源引用", ErrUnsafe)
 	case reEvent.MatchString(text):
-		return fmt.Errorf("%w: 事件处理属性", ErrUnsafe)
+		return Size{}, fmt.Errorf("%w: 事件处理属性", ErrUnsafe)
 	}
-	if err := checkHrefAttributes(raw); err != nil {
-		return err
-	}
-	root, err := rootElement(raw)
-	if err != nil {
-		return err
-	}
-	if !strings.EqualFold(localName(root.Name.Local), "svg") {
-		return errors.New("SVG 缺少 svg 根元素")
-	}
-	if _, err := resolveIntrinsicSize(root); err != nil {
-		return err
-	}
-	return nil
-}
-
-// stripXMLDecl removes the XML declaration so the processing-instruction
-// check does not flag it: Go's regexp has no lookahead.
-func stripXMLDecl(text string) string {
-	if loc := reXMLDecl.FindStringIndex(text); loc != nil && loc[0] == 0 {
-		return text[loc[1]:]
-	}
-	return text
-}
-
-// checkHrefAttributes walks the parsed tree so encoded and namespaced hrefs are
-// checked after decoding, which the raw regex cannot do.
-func checkHrefAttributes(raw []byte) error {
 	decoder := xml.NewDecoder(bytes.NewReader(raw))
 	decoder.Strict = false
+	var root *xml.StartElement
 	for {
 		tok, err := decoder.Token()
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed) {
-				return nil
+				break
 			}
-			// A parse error is not a clean end of document. Returning nil here
-			// used to skip the rest of the attribute walk, so a malformed SVG
-			// with a file:// href after the bad markup passed validation.
-			return err
+			if root == nil {
+				return Size{}, fmt.Errorf("SVG XML 无效: %w", err)
+			}
+			return Size{}, err
 		}
 		start, ok := tok.(xml.StartElement)
 		if !ok {
 			continue
 		}
+		if root == nil {
+			copied := start
+			root = &copied
+		}
 		for _, attr := range start.Attr {
 			name := strings.ToLower(localName(attr.Name.Local))
 			if name == "href" || name == "src" || name == "base" || name == "absref" {
 				if err := checkReference(attr.Value); err != nil {
-					return err
+					return Size{}, err
 				}
 			}
 			if strings.HasPrefix(name, "on") {
-				return fmt.Errorf("%w: 事件处理属性 %s", ErrUnsafe, name)
+				return Size{}, fmt.Errorf("%w: 事件处理属性 %s", ErrUnsafe, name)
 			}
 		}
 	}
+	if root == nil {
+		return Size{}, fmt.Errorf("SVG XML 无效: 缺少根元素")
+	}
+	if !strings.EqualFold(localName(root.Name.Local), "svg") {
+		return Size{}, errors.New("SVG 缺少 svg 根元素")
+	}
+	return resolveIntrinsicSize(*root)
+}
+
+func stripXMLDecl(text string) string {
+	if loc := reXMLDecl.FindStringIndex(text); loc != nil && loc[0] == 0 {
+		return text[loc[1]:]
+	}
+	return text
 }
 
 func checkReference(value string) error {
@@ -168,20 +153,6 @@ func checkReference(value string) error {
 		return nil
 	}
 	return fmt.Errorf("%w: 引用 %q", ErrUnsafe, v)
-}
-
-func rootElement(raw []byte) (xml.StartElement, error) {
-	decoder := xml.NewDecoder(bytes.NewReader(raw))
-	decoder.Strict = false
-	for {
-		tok, err := decoder.Token()
-		if err != nil {
-			return xml.StartElement{}, fmt.Errorf("SVG XML 无效: %w", err)
-		}
-		if start, ok := tok.(xml.StartElement); ok {
-			return start, nil
-		}
-	}
 }
 
 func localName(name string) string {
@@ -306,31 +277,16 @@ func parseAbsolute(value string) (float64, bool) {
 	return n, true
 }
 
-// SizeOf returns the intrinsic size of the SVG at path.
 func SizeOf(path string) (Size, error) {
 	raw, err := readSafe(path)
 	if err != nil {
 		return Size{}, err
 	}
-	root, err := rootElement(raw)
-	if err != nil {
-		return Size{}, err
-	}
-	return resolveIntrinsicSize(root)
+	return validateAndSize(raw)
 }
 
-// RenderBytes rasterises an in-memory SVG document. It is the path the app's own
-// logo takes: the mark is compiled in, so it is never read from disk and cannot
-// be replaced by a file next to the executable.
 func RenderBytes(raw []byte, width, height int) (image.Image, error) {
-	if err := Validate(raw); err != nil {
-		return nil, err
-	}
-	root, err := rootElement(raw)
-	if err != nil {
-		return nil, err
-	}
-	intrinsic, err := resolveIntrinsicSize(root)
+	intrinsic, err := validateAndSize(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -346,27 +302,12 @@ func RenderBytes(raw []byte, width, height int) (image.Image, error) {
 	return img, nil
 }
 
-// Render rasterises the SVG at path. A zero width or height keeps the
-// intrinsic size; a positive pair scales the result.
 func Render(path string, width, height int) (image.Image, error) {
 	raw, err := readSafe(path)
 	if err != nil {
 		return nil, err
 	}
-	intrinsic, err := SizeOf(path)
-	if err != nil {
-		return nil, err
-	}
-	target := fitTarget(intrinsic, width, height)
-	r, err := shared()
-	if err != nil {
-		return nil, err
-	}
-	img, err := r.Render(raw, resvg.RenderOptions{Width: target.W, Height: target.H})
-	if err != nil {
-		return nil, fmt.Errorf("SVG 光栅化失败: %w", err)
-	}
-	return img, nil
+	return RenderBytes(raw, width, height)
 }
 
 func fitTarget(intrinsic Size, width, height int) Size {

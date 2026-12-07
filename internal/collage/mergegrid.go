@@ -227,14 +227,12 @@ func (g *MergeGrid) Restore(cols, rows int, parents []int) {
 		g.reset()
 		return
 	}
-	seen := map[int]bool{}
 	maxID := -1
 	for _, p := range parents {
 		if p < 0 || p >= len(parents) {
 			g.reset()
 			return
 		}
-		seen[p] = true
 		if p > maxID {
 			maxID = p
 		}
@@ -282,20 +280,6 @@ func clamp(v, lo, hi int) int {
 		return hi
 	}
 	return v
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 // String renders the grid's blocks as a compact debug form.

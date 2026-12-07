@@ -23,6 +23,7 @@ import (
 	ico "github.com/sergeymakinen/go-ico"
 
 	"github.com/lllll081926i/imageflow-go/internal/iconkit"
+	"github.com/lllll081926i/imageflow-go/internal/output"
 )
 
 // run returns the process exit code. Keeping os.Exit in main only means every
@@ -121,13 +122,9 @@ func writePNG(target string, img image.Image) error {
 	if img == nil {
 		return fmt.Errorf("%s: 渲染失败", target)
 	}
-	return writeAtomic(target, func(f *os.File) error { return png.Encode(f, img) })
+	return output.Atomic(target, func(f *os.File) error { return png.Encode(f, img) })
 }
 
-// writeICO writes a multi-resolution icon. Each entry is rendered through the
-// same corrected render the PNG ladder and the in-app marks use, so a 16 px entry
-// and the 16x16.png beside it are the same picture rather than two independent
-// drawings. Entries above 256 are refused by the format and skipped.
 func writeICO(target string, src image.Image, sizes []int) error {
 	images := make([]image.Image, 0, len(sizes))
 	for _, size := range sizes {
@@ -143,30 +140,7 @@ func writeICO(target string, src image.Image, sizes []int) error {
 	if len(images) == 0 {
 		return fmt.Errorf("%s: 没有可写入的尺寸", target)
 	}
-	return writeAtomic(target, func(f *os.File) error { return ico.EncodeAll(f, images) })
-}
-
-// writeAtomic writes through a sibling temporary and renames it into place.
-func writeAtomic(target string, write func(*os.File) error) error {
-	dir := filepath.Dir(target)
-	tmp, err := os.CreateTemp(dir, ".icon-*"+filepath.Ext(target))
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	defer os.Remove(name)
-	if err := write(tmp); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(name, target)
+	return output.Atomic(target, func(f *os.File) error { return ico.EncodeAll(f, images) })
 }
 
 func main() {

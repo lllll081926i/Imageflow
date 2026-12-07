@@ -9,9 +9,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"runtime"
 	"strings"
 
+	"github.com/lllll081926i/imageflow-go/internal/batch"
 	"github.com/lllll081926i/imageflow-go/internal/collage"
 	"github.com/lllll081926i/imageflow-go/internal/engine"
 	"github.com/lllll081926i/imageflow-go/internal/paths"
@@ -67,15 +68,12 @@ func main() {
 	jsonOut := flag.Bool("json", false, "print the report as JSON")
 	flag.Parse()
 	if *tool == "compress" {
-		formatSet := false
+		var formatSet, qualitySet bool
 		flag.Visit(func(f *flag.Flag) {
-			if f.Name == "format" {
+			switch f.Name {
+			case "format":
 				formatSet = true
-			}
-		})
-		qualitySet := false
-		flag.Visit(func(f *flag.Flag) {
-			if f.Name == "quality" {
+			case "quality":
 				qualitySet = true
 			}
 		})
@@ -111,7 +109,6 @@ func main() {
 	for _, f := range expanded.Files {
 		files = append(files, f.Path)
 	}
-	sort.Strings(files)
 
 	dir := *outDir
 	if dir == "" {
@@ -131,9 +128,10 @@ func main() {
 	}
 
 	rep := report{Tool: *tool}
-	reserved := []string{}
+	var reservations paths.OutputReservations
 	reserve := func(name string) (string, error) {
-		return plan(filepath.Join(dir, name), &reserved)
+		resolved, _, err := reservations.Reserve(filepath.Join(dir, name), "rename")
+		return resolved, err
 	}
 
 	// Stitch, PDF and collage consume the whole list in one pass, so they run once
@@ -195,141 +193,116 @@ func main() {
 		files = nil
 	}
 
-	for _, in := range files {
-		base := strings.TrimSuffix(filepath.Base(in), filepath.Ext(in))
-		candidate, gifFormat := batchDestination(*tool, *format, *action, in, base)
-		var target string
-		if candidate != "" {
-			var err error
-			target, err = reserve(candidate)
-			if err != nil {
-				rep.Results = append(rep.Results, engine.Fail("OUTPUT_PATH", err.Error()))
-				rep.Failed++
-				continue
+	if len(files) > 0 {
+		perFileResults := make([]engine.Result, len(files))
+		jobs := make([]batch.Job, len(files))
+		for i, in := range files {
+			base := strings.TrimSuffix(filepath.Base(in), filepath.Ext(in))
+			candidate, gifFormat := batchDestination(*tool, *format, *action, in, base)
+			var target string
+			var reserveErr error
+			if candidate != "" {
+				target, reserveErr = reserve(candidate)
+			}
+			idx, inputPath := i, in
+			jobs[i] = func(_ *batch.Cancel) error {
+				if reserveErr != nil {
+					perFileResults[idx] = engine.Fail("OUTPUT_PATH", reserveErr.Error())
+					return reserveErr
+				}
+				var res engine.Result
+				switch *tool {
+				case "compress":
+					if target == "" {
+						res = engine.Fail("BAD_INPUT", "图片压缩支持 JPG、PNG、WebP、AVIF")
+						break
+					}
+					res = engine.Compress(engine.CompressRequest{
+						InputPath: inputPath, OutputPath: target,
+						Format: *format, Quality: *quality, Lossless: *lossless,
+					})
+				case "convert":
+					if engine.OutputExtension(*format) == "" {
+						res = engine.Fail("BAD_INPUT", "未知的输出格式")
+						break
+					}
+					res = engine.Convert(engine.ConvertRequest{
+						InputPath: inputPath, OutputPath: target,
+						Format: *format, Quality: *quality,
+					})
+				case "resize":
+					res = engine.Resize(engine.ResizeRequest{
+						InputPath: inputPath, OutputPath: target,
+						Mode: "long_edge", Value: 640,
+						OutputFormat: *format, Quality: *quality,
+					})
+				case "grid":
+					res = engine.CutGrid(engine.GridRequest{
+						InputPath: inputPath, OutputDir: target, GridSize: *grid,
+						OutputFormat: *format, Quality: *quality, BaseName: base,
+					})
+				case "layout":
+					res = engine.Split(engine.SplitRequest{
+						InputPath: inputPath, OutputDir: target, Rows: *rows, Cols: *cols,
+						Mode: "cover", OutputFormat: *format, Quality: *quality, BaseName: base,
+					})
+				case "watermark":
+					res = engine.Watermark(engine.WatermarkRequest{
+						InputPath: inputPath, OutputPath: target, Text: *text,
+						FontSize: 48, Color: "#FFFFFF", Opacity: 80, Position: "br", Quality: *quality,
+					})
+				case "palette":
+					var pr engine.PaletteResult
+					res, pr = engine.ExtractPalette(engine.PaletteRequest{
+						InputPath: inputPath, OutputPath: target, SwatchHeight: 96, IncludeText: true,
+					})
+					if res.Success {
+						res.Message = pr.ThemeColor
+					}
+				case "gif":
+					request := engine.GIFRequest{
+						Action: *action, InputPath: inputPath, SpeedFactor: *speed,
+						Quality: *quality, FrameStart: *frameStart, FrameEnd: *frameEnd,
+					}
+					if *action == "export_frames" {
+						request.OutputDir = target
+						request.OutputFormat = "png"
+					} else if *action != "probe" {
+						request.OutputPath = target
+						request.OutputFormat = gifFormat
+					}
+					res = engine.RunGIF(request)
+				case "richtext":
+					blocks := []engine.RichTextBlock{
+						{Type: "heading", Level: 1, Text: *text},
+						{Type: "paragraph", Text: "在 Go 与 Lobe 组件上重写的原生图像工作台。"},
+						{Type: "list", Items: []string{"格式转换", "批量水印", "转 PDF"}},
+					}
+					if *image != "" {
+						blocks = append(blocks, engine.RichTextBlock{
+							Type: "image", Path: *image, WidthPercent: 60,
+						})
+					}
+					res = engine.RenderRichText(engine.RichTextRequest{
+						Blocks: blocks, OutputPath: target, Width: 800, Padding: 48,
+						FontSize: 18, LineHeight: 1.6, Theme: *theme,
+					})
+				default:
+					fmt.Fprintf(os.Stderr, "tool %q has no per-file job\n", *tool)
+					os.Exit(2)
+				}
+				perFileResults[idx] = res
+				return nil
 			}
 		}
-		var res engine.Result
-		switch *tool {
-		case "compress":
-			if target == "" {
-				res = engine.Fail("BAD_INPUT", "图片压缩支持 JPG、PNG、WebP、AVIF")
-				break
-			}
-			res = engine.Compress(engine.CompressRequest{
-				InputPath:  in,
-				OutputPath: target,
-				Format:     *format, Quality: *quality, Lossless: *lossless,
-			})
-		case "convert":
-			if engine.OutputExtension(*format) == "" {
-				res = engine.Fail("BAD_INPUT", "未知的输出格式")
-				break
-			}
-			res = engine.Convert(engine.ConvertRequest{
-				InputPath:  in,
-				OutputPath: target,
-				Format:     *format,
-				Quality:    *quality,
-			})
-		case "resize":
-			res = engine.Resize(engine.ResizeRequest{
-				InputPath:    in,
-				OutputPath:   target,
-				Mode:         "long_edge",
-				Value:        640,
-				OutputFormat: *format,
-				Quality:      *quality,
-			})
-		case "grid":
-			res = engine.CutGrid(engine.GridRequest{
-				InputPath:    in,
-				OutputDir:    target,
-				GridSize:     *grid,
-				OutputFormat: *format,
-				Quality:      *quality,
-				BaseName:     base,
-			})
-		case "layout":
-			res = engine.Split(engine.SplitRequest{
-				InputPath:    in,
-				OutputDir:    target,
-				Rows:         *rows,
-				Cols:         *cols,
-				Mode:         "cover",
-				OutputFormat: *format,
-				Quality:      *quality,
-				BaseName:     base,
-			})
-		case "watermark":
-			res = engine.Watermark(engine.WatermarkRequest{
-				InputPath:  in,
-				OutputPath: target,
-				Text:       *text,
-				FontSize:   48,
-				Color:      "#FFFFFF",
-				Opacity:    80,
-				Position:   "br",
-				Quality:    *quality,
-			})
-		case "palette":
-			var pr engine.PaletteResult
-			res, pr = engine.ExtractPalette(engine.PaletteRequest{
-				InputPath:    in,
-				OutputPath:   target,
-				SwatchHeight: 96,
-				IncludeText:  true,
-			})
+		batch.Run(jobs, runtime.NumCPU(), nil, nil)
+		for _, res := range perFileResults {
+			rep.Results = append(rep.Results, res)
 			if res.Success {
-				res.Message = pr.ThemeColor
+				rep.OK++
+			} else {
+				rep.Failed++
 			}
-		case "gif":
-			request := engine.GIFRequest{
-				Action:      *action,
-				InputPath:   in,
-				SpeedFactor: *speed,
-				Quality:     *quality,
-				FrameStart:  *frameStart,
-				FrameEnd:    *frameEnd,
-			}
-			if *action == "export_frames" {
-				request.OutputDir = target
-				request.OutputFormat = "png"
-			} else if *action != "probe" {
-				request.OutputPath = target
-				request.OutputFormat = gifFormat
-			}
-			res = engine.RunGIF(request)
-		case "richtext":
-			blocks := []engine.RichTextBlock{
-				{Type: "heading", Level: 1, Text: *text},
-				{Type: "paragraph", Text: "在 Go 与 Lobe 组件上重写的原生图像工作台。"},
-				{Type: "list", Items: []string{"格式转换", "批量水印", "转 PDF"}},
-			}
-			if *image != "" {
-				blocks = append(blocks, engine.RichTextBlock{
-					Type: "image", Path: *image, WidthPercent: 60,
-				})
-			}
-			res = engine.RenderRichText(engine.RichTextRequest{
-				Blocks:     blocks,
-				OutputPath: target,
-				Width:      800,
-				Padding:    48,
-				FontSize:   18,
-				LineHeight: 1.6,
-				Theme:      *theme,
-			})
-		default:
-			// validTool already rejected this; keep the branch as a guard for
-			// a tool added to the whitelist but not implemented here.
-			fmt.Fprintf(os.Stderr, "tool %q has no per-file job\n", *tool)
-			os.Exit(2)
-		}
-		rep.Results = append(rep.Results, res)
-		if res.Success {
-			rep.OK++
-		} else {
-			rep.Failed++
 		}
 	}
 
@@ -446,17 +419,6 @@ func describe(r engine.Result) string {
 		parts = append(parts, r.Message)
 	}
 	return strings.Join(parts, "  ")
-}
-
-// plan resolves a candidate output path against the outputs already planned in
-// this run, so two inputs sharing a base name never write the same file.
-func plan(candidate string, reserved *[]string) (string, error) {
-	resolved, _, err := paths.ResolveOutput(candidate, *reserved, "rename")
-	if err != nil {
-		return "", err
-	}
-	*reserved = append(*reserved, resolved)
-	return resolved, nil
 }
 
 func staticExtension(format string) string {

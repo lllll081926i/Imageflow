@@ -13,6 +13,8 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/lllll081926i/imageflow-go/internal/codec"
@@ -55,7 +57,6 @@ type EmoteRequest struct {
 	ApplyLoop    bool   `json:"apply_loop"`
 }
 
-// RenderEmote draws the caption onto one already-decoded picture.
 func RenderEmote(img image.Image, req EmoteRequest) (image.Image, error) {
 	if img == nil {
 		return nil, fmt.Errorf("缺少输入图像")
@@ -63,21 +64,17 @@ func RenderEmote(img image.Image, req EmoteRequest) (image.Image, error) {
 	b := img.Bounds()
 	canvas := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
 	draw.Draw(canvas, canvas.Bounds(), img, b.Min, draw.Src)
+	return renderEmoteInto(canvas, req)
+}
 
+func renderEmoteInto(canvas *image.NRGBA, req EmoteRequest) (image.Image, error) {
+	b := canvas.Bounds()
 	size := req.FontSize
 	if size <= 0 {
-		// The caption scales with the picture so a 400 px meme and a 1600 px one
-		// both stay readable.
 		size = clampInt(b.Dy()/8, 14, 200)
 	}
-	col := markColor(req.Color)
-	if strings.TrimSpace(req.Color) == "" {
-		col = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
-	}
-	strokeCol := markColor(req.StrokeColor)
-	if strings.TrimSpace(req.StrokeColor) == "" {
-		strokeCol = color.NRGBA{A: 255}
-	}
+	col := colorOrDefault(req.Color, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+	strokeCol := colorOrDefault(req.StrokeColor, color.NRGBA{A: 255})
 	opts := TextOptions{
 		Family: req.Font, Size: size, Color: col, Bold: true,
 		Stroke: clampInt(req.Stroke, 0, 20), StrokeCol: strokeCol,
@@ -94,7 +91,7 @@ func RenderEmote(img image.Image, req EmoteRequest) (image.Image, error) {
 		if err := drawCenteredCaption(canvas, req.CenterText, opts, size); err != nil {
 			return nil, err
 		}
-	default: // top and bottom
+	default:
 		if err := drawCaption(canvas, req.TopText, opts, size, true); err != nil {
 			return nil, err
 		}
@@ -166,7 +163,7 @@ func drawCenteredCaption(canvas *image.NRGBA, text string, opts TextOptions, siz
 // drawBubble paints a rounded speech bubble with a tail and the caption inside.
 func drawBubble(canvas *image.NRGBA, req EmoteRequest) error {
 	b := canvas.Bounds()
-	pad := maxInt(16, b.Dy()/12)
+	pad := max(16, b.Dy()/12)
 	boxW := b.Dx() - pad*2
 	boxH := b.Dy()/3 + pad
 	if boxW < 16 || boxH < 16 {
@@ -177,7 +174,7 @@ func drawBubble(canvas *image.NRGBA, req EmoteRequest) error {
 		fill = color.NRGBA{R: 255, G: 255, B: 255, A: 245}
 	}
 	x0, y0 := pad, b.Dy()-boxH-pad
-	radius := minInt(boxH/3, boxW/4)
+	radius := min(boxH/3, boxW/4)
 	// The bubble body, then a triangular tail pointing down to its speaker.
 	for y := y0; y < y0+boxH; y++ {
 		for x := x0; x < x0+boxW; x++ {
@@ -188,7 +185,7 @@ func drawBubble(canvas *image.NRGBA, req EmoteRequest) error {
 		}
 	}
 	tailX := x0 + boxW/4
-	tailW := maxInt(12, boxH/3)
+	tailW := max(12, boxH/3)
 	fillTriangle(canvas, float64(tailX), float64(y0+boxH-2),
 		float64(tailX+tailW), float64(y0+boxH-2),
 		float64(tailX+tailW/2), float64(y0+boxH+tailW), fill)
@@ -239,9 +236,10 @@ func Emote(ctx context.Context, req EmoteRequest) Result {
 	if strings.TrimSpace(req.InputPath) == "" || strings.TrimSpace(req.OutputPath) == "" {
 		return Fail("BAD_INPUT", "缺少输入或输出路径")
 	}
-	// Animated sources go through the frame model; anything else is a still.
-	if anim, err := LoadAnimation(req.InputPath); err == nil && len(anim.Frames) > 1 {
-		return emoteAnimation(ctx, anim, req)
+	if isAnimatedContainer(req.InputPath) {
+		if anim, err := LoadAnimation(req.InputPath); err == nil && len(anim.Frames) > 1 {
+			return emoteAnimation(ctx, anim, req)
+		}
 	}
 	opened, err := codec.OpenSRGB(req.InputPath)
 	if err != nil {
@@ -253,15 +251,12 @@ func Emote(ctx context.Context, req EmoteRequest) Result {
 	}
 	format := normalizeFormat(req.OutputFormat)
 	if format == "" {
-		format = normalizeFormat(strings.TrimPrefix(extOfPath(req.OutputPath), "."))
+		format = normalizeFormat(strings.TrimPrefix(filepath.Ext(req.OutputPath), "."))
 	}
 	if format == "" {
 		format = "png"
 	}
-	quality := req.Quality
-	if quality <= 0 {
-		quality = 95
-	}
+	quality := defaultQuality(req.Quality, 95)
 	if ctx.Err() != nil {
 		return Fail("CANCELLED", "已取消")
 	}
@@ -297,60 +292,45 @@ func emoteAnimation(ctx context.Context, anim *Animation, req EmoteRequest) Resu
 	if start >= end {
 		return Fail("EMOTE_BAD_RANGE", fmt.Sprintf("帧范围无效：%d–%d（共 %d 帧）", start, end, len(anim.Frames)))
 	}
-	for i := range anim.Frames {
-		if ctx != nil && ctx.Err() != nil {
-			return Fail("CANCELLED", "已取消")
+	// Render the static caption overlay once and composite it across [start, end) in parallel.
+	overlay := image.NewNRGBA(image.Rect(0, 0, anim.Width, anim.Height))
+	if _, err := renderEmoteInto(overlay, req); err != nil {
+		return Fail("EMOTE_FAILED", err.Error())
+	}
+	parallelFrames(end-start, func(idx int) {
+		if ctx.Err() != nil {
+			return
 		}
-		if i < start || i >= end {
-			continue
-		}
-		captioned, err := RenderEmote(anim.Frames[i].Image, req)
-		if err != nil {
-			return Fail("EMOTE_FAILED", fmt.Sprintf("第 %d 帧：%v", i+1, err))
-		}
-		anim.Frames[i].Image = captioned
+		i := start + idx
+		frameCanvas := cloneNRGBA(anim.Frames[i].Image)
+		draw.Draw(frameCanvas, frameCanvas.Bounds(), overlay, image.Point{}, draw.Over)
+		anim.Frames[i].Image = frameCanvas
+	})
+	if ctx.Err() != nil {
+		return Fail("CANCELLED", "已取消")
 	}
 	if req.ApplyLoop {
 		anim.Loop = req.Loop
 	}
 	format := normalizeFormat(req.OutputFormat)
 	if format == "" {
-		format = normalizeFormat(strings.TrimPrefix(extOfPath(req.OutputPath), "."))
+		format = normalizeFormat(strings.TrimPrefix(filepath.Ext(req.OutputPath), "."))
 	}
 	if format == "" {
 		format = "gif"
 	}
-	quality := req.Quality
-	if quality <= 0 {
-		quality = 90
-	}
+	quality := defaultQuality(req.Quality, 90)
 	if err := animationSize(anim.Width, anim.Height, len(anim.Frames)); err != nil {
 		return Fail("OUTPUT_TOO_LARGE", err.Error())
 	}
-	switch format {
-	case "gif":
-		if err := writeGIFContext(ctx, anim, req.OutputPath, quality); err != nil {
-			if ctx.Err() != nil {
-				return Fail("CANCELLED", "已取消")
-			}
-			return Fail("WRITE_FAILED", err.Error())
+	if err := writeAnimationContext(ctx, anim, req.OutputPath, format, quality); err != nil {
+		if ctx.Err() != nil {
+			return Fail("CANCELLED", "已取消")
 		}
-	case "apng", "png":
-		if err := writeAPNGContext(ctx, anim, req.OutputPath); err != nil {
-			if ctx.Err() != nil {
-				return Fail("CANCELLED", "已取消")
-			}
-			return Fail("WRITE_FAILED", err.Error())
+		if strings.HasPrefix(err.Error(), "不支持") {
+			return Fail("EMOTE_BAD_FORMAT", "不支持的动图输出格式："+format)
 		}
-	case "webp":
-		if err := writeAnimatedWebPContext(ctx, anim, req.OutputPath, quality); err != nil {
-			if ctx.Err() != nil {
-				return Fail("CANCELLED", "已取消")
-			}
-			return Fail("WRITE_FAILED", err.Error())
-		}
-	default:
-		return Fail("EMOTE_BAD_FORMAT", "不支持的动图输出格式："+format)
+		return Fail("WRITE_FAILED", err.Error())
 	}
 	res := OK()
 	res.OutputPath = req.OutputPath
@@ -361,15 +341,18 @@ func emoteAnimation(ctx context.Context, anim *Animation, req EmoteRequest) Resu
 	return res
 }
 
-// extOfPath returns the extension of a path including the dot.
-func extOfPath(path string) string {
-	for i := len(path) - 1; i >= 0; i-- {
-		if path[i] == '.' {
-			return path[i:]
-		}
-		if path[i] == '/' || path[i] == '\\' {
-			return ""
-		}
+func isAnimatedContainer(path string) bool {
+	if isMP4Path(path) {
+		return true
 	}
-	return ""
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var head [16]byte
+	n, _ := f.Read(head[:])
+	return (n >= 6 && (string(head[:6]) == "GIF87a" || string(head[:6]) == "GIF89a")) ||
+		(n >= 3 && head[0] == 0x89 && string(head[1:3]) == "PN") ||
+		(n >= 12 && string(head[:4]) == "RIFF" && string(head[8:12]) == "WEBP")
 }

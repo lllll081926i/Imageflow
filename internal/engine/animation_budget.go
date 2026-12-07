@@ -41,8 +41,12 @@ func animationSize(width, height, frames int) error {
 }
 
 func checkAnimation(raw []byte) error {
+	_, _, _, _, err := probeAnimationBytes(raw)
+	return err
+}
+
+func probeAnimationBytes(raw []byte) (frames, width, height int, format string, err error) {
 	bad := fmt.Errorf("无效或截断的动图容器")
-	width, height, frames := 0, 0, 0
 	add := func(w, h int) error {
 		if w < 1 || h < 1 || w > width || h > height {
 			return bad
@@ -52,9 +56,10 @@ func checkAnimation(raw []byte) error {
 	}
 	switch {
 	case len(raw) >= 13 && (string(raw[:6]) == "GIF89a" || string(raw[:6]) == "GIF87a"):
+		format = "GIF"
 		width, height = int(binary.LittleEndian.Uint16(raw[6:8])), int(binary.LittleEndian.Uint16(raw[8:10]))
 		if err := animationSize(width, height, 1); err != nil {
-			return err
+			return 0, 0, 0, "", err
 		}
 		pos := 13
 		if raw[10]&128 != 0 {
@@ -79,26 +84,29 @@ func checkAnimation(raw []byte) error {
 			pos++
 			switch kind {
 			case 0x3b:
-				return animationSize(width, height, frames)
+				if err := animationSize(width, height, frames); err != nil {
+					return 0, 0, 0, "", err
+				}
+				return frames, width, height, format, nil
 			case 0x21:
 				if pos >= len(raw) {
-					return bad
+					return 0, 0, 0, "", bad
 				}
 				pos++
 				if !skipBlocks() {
-					return bad
+					return 0, 0, 0, "", bad
 				}
 			case 0x2c:
 				if pos+9 > len(raw) {
-					return bad
+					return 0, 0, 0, "", bad
 				}
 				x, y := int(binary.LittleEndian.Uint16(raw[pos:pos+2])), int(binary.LittleEndian.Uint16(raw[pos+2:pos+4]))
 				w, h := int(binary.LittleEndian.Uint16(raw[pos+4:pos+6])), int(binary.LittleEndian.Uint16(raw[pos+6:pos+8]))
 				if x+w > width || y+h > height {
-					return bad
+					return 0, 0, 0, "", bad
 				}
 				if err := add(w, h); err != nil {
-					return err
+					return 0, 0, 0, "", err
 				}
 				flags := raw[pos+8]
 				pos += 9
@@ -106,102 +114,107 @@ func checkAnimation(raw []byte) error {
 					pos += 3 * (1 << ((flags & 7) + 1))
 				}
 				if pos >= len(raw) {
-					return bad
+					return 0, 0, 0, "", bad
 				}
 				pos++
 				if !skipBlocks() {
-					return bad
+					return 0, 0, 0, "", bad
 				}
 			default:
-				return bad
+				return 0, 0, 0, "", bad
 			}
 		}
-		return bad
+		return 0, 0, 0, "", bad
 	case len(raw) >= 8 && bytes.Equal(raw[:8], []byte("\x89PNG\r\n\x1a\n")):
+		format = "APNG"
 		declared := 0
 		for pos := 8; pos+12 <= len(raw); {
 			n := int64(binary.BigEndian.Uint32(raw[pos : pos+4]))
 			if n > int64(len(raw)-pos-12) {
-				return bad
+				return 0, 0, 0, "", bad
 			}
 			kind := string(raw[pos+4 : pos+8])
 			data := raw[pos+8 : pos+8+int(n)]
 			switch kind {
 			case "IHDR":
 				if len(data) != 13 {
-					return bad
+					return 0, 0, 0, "", bad
 				}
 				width, height = int(binary.BigEndian.Uint32(data)), int(binary.BigEndian.Uint32(data[4:]))
 				if err := animationSize(width, height, 1); err != nil {
-					return err
+					return 0, 0, 0, "", err
 				}
 			case "acTL":
 				if len(data) != 8 {
-					return bad
+					return 0, 0, 0, "", bad
 				}
 				declared = int(binary.BigEndian.Uint32(data))
 				if err := animationSize(width, height, declared); err != nil {
-					return err
+					return 0, 0, 0, "", err
 				}
 			case "fcTL":
 				if len(data) != 26 {
-					return bad
+					return 0, 0, 0, "", bad
 				}
 				w, h := int(binary.BigEndian.Uint32(data[4:])), int(binary.BigEndian.Uint32(data[8:]))
 				x, y := int64(binary.BigEndian.Uint32(data[12:])), int64(binary.BigEndian.Uint32(data[16:]))
 				if x+int64(w) > int64(width) || y+int64(h) > int64(height) {
-					return bad
+					return 0, 0, 0, "", bad
 				}
 				if err := add(w, h); err != nil {
-					return err
+					return 0, 0, 0, "", err
 				}
 			case "IEND":
 				if declared == 0 {
-					return fmt.Errorf("不是动图: PNG 缺少 acTL 块")
+					return 0, 0, 0, "", fmt.Errorf("不是动图: PNG 缺少 acTL 块")
 				}
 				if declared != frames {
-					return bad
+					return 0, 0, 0, "", bad
 				}
-				return nil
+				return frames, width, height, format, nil
 			}
 			pos += int(n) + 12
 		}
-		return bad
+		return 0, 0, 0, "", bad
 	case len(raw) >= 12 && string(raw[:4]) == "RIFF" && string(raw[8:12]) == "WEBP":
+		format = "WEBP"
 		u24 := func(b []byte) int { return int(b[0]) | int(b[1])<<8 | int(b[2])<<16 }
 		for pos := 12; pos+8 <= len(raw); {
 			n := int64(binary.LittleEndian.Uint32(raw[pos+4 : pos+8]))
 			if n > int64(len(raw)-pos-8) {
-				return bad
+				return 0, 0, 0, "", bad
 			}
 			data := raw[pos+8 : pos+8+int(n)]
 			switch string(raw[pos : pos+4]) {
 			case "VP8X":
 				if len(data) != 10 {
-					return bad
+					return 0, 0, 0, "", bad
 				}
 				width, height = u24(data[4:])+1, u24(data[7:])+1
 				if err := animationSize(width, height, 1); err != nil {
-					return err
+					return 0, 0, 0, "", err
 				}
 			case "ANMF":
 				if len(data) < 16 {
-					return bad
+					return 0, 0, 0, "", bad
 				}
 				w, h := u24(data[6:])+1, u24(data[9:])+1
 				if u24(data)*2+w > width || u24(data[3:])*2+h > height {
-					return bad
+					return 0, 0, 0, "", bad
 				}
 				if err := add(w, h); err != nil {
-					return err
+					return 0, 0, 0, "", err
 				}
 			}
 			pos += 8 + int(n) + int(n%2)
 		}
 		if frames == 0 {
-			return fmt.Errorf("不是动图: WebP 缺少动画帧")
+			return 0, 0, 0, "", fmt.Errorf("不是动图: WebP 缺少动画帧")
 		}
-		return animationSize(width, height, frames)
+		if err := animationSize(width, height, frames); err != nil {
+			return 0, 0, 0, "", err
+		}
+		return frames, width, height, format, nil
 	}
-	return fmt.Errorf("不是支持的动图格式")
+	return 0, 0, 0, "", fmt.Errorf("不是支持的动图格式")
 }

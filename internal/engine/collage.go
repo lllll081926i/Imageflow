@@ -15,7 +15,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/disintegration/imaging"
 
@@ -218,7 +220,7 @@ func RenderCollage(ctx context.Context, req CollageRequest) (image.Image, Result
 	px := collage.Layout(rects, cw, ch, margins, gap)
 
 	canvas := image.NewNRGBA(image.Rect(0, 0, cw, ch))
-	if err := paintBackground(canvas, req.Background, req.BackgroundPath, req.BackgroundDim); err != nil {
+	if err := fillBackground(canvas, req.Background, color.NRGBA{R: 255, G: 255, B: 255, A: 255}, req.BackgroundPath, req.BackgroundDim); err != nil {
 		return nil, Fail("BACKGROUND_FAILED", err.Error())
 	}
 
@@ -227,32 +229,75 @@ func RenderCollage(ctx context.Context, req CollageRequest) (image.Image, Result
 		fit = CollageCover
 	}
 
-	for i, cell := range px {
-		if ctx.Err() != nil {
-			return nil, Fail("CANCELLED", "已取消")
-		}
-		var slot CollageCell
-		if i < len(req.Cells) {
-			slot = req.Cells[i]
-		}
-		path := strings.TrimSpace(slot.Path)
-		if path == "" {
+	placedCells := make([]image.Image, len(px))
+	workers := min(len(px), runtime.GOMAXPROCS(0))
+	if workers < 1 {
+		workers = 1
+	}
+	var (
+		mu       sync.Mutex
+		firstRes Result
+		nextIdx  int
+		wg       sync.WaitGroup
+	)
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				if ctx.Err() != nil || firstRes.Error != "" || nextIdx >= len(px) {
+					mu.Unlock()
+					return
+				}
+				i := nextIdx
+				nextIdx++
+				mu.Unlock()
+
+				cell := px[i]
+				var slot CollageCell
+				if i < len(req.Cells) {
+					slot = req.Cells[i]
+				}
+				path := strings.TrimSpace(slot.Path)
+				if path == "" {
+					continue
+				}
+				opened, err := codec.OpenSRGB(path)
+				if err != nil {
+					mu.Lock()
+					if firstRes.Error == "" {
+						firstRes = Fail("READ_FAILED", fmt.Sprintf("第 %d 格：%v", i+1, err))
+					}
+					mu.Unlock()
+					return
+				}
+				cellFit := fit
+				if f := strings.ToLower(strings.TrimSpace(slot.Fit)); f == CollageCover || f == CollageContain || f == CollageStretch {
+					cellFit = f
+				}
+				placed := placePicture(opened.Image, cell.W, cell.H, cellFit, slot)
+				if radius > 0 {
+					placed = roundImage(placed, radius)
+				}
+				placedCells[i] = placed
+			}
+		}()
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return nil, Fail("CANCELLED", "已取消")
+	}
+	if firstRes.Error != "" {
+		return nil, firstRes
+	}
+	for i, placed := range placedCells {
+		if placed == nil {
 			continue
 		}
-		opened, err := codec.OpenSRGB(path)
-		if err != nil {
-			return nil, Fail("READ_FAILED", fmt.Sprintf("第 %d 格：%v", i+1, err))
-		}
-		cellFit := fit
-		if f := strings.ToLower(strings.TrimSpace(slot.Fit)); f == CollageCover || f == CollageContain || f == CollageStretch {
-			cellFit = f
-		}
-		placed := placePicture(opened.Image, cell.W, cell.H, cellFit, slot)
-		if radius > 0 {
-			placed = roundImage(placed, radius)
-		}
+		cell := px[i]
 		draw.Draw(canvas, image.Rect(cell.X, cell.Y, cell.Right(), cell.Bottom()),
-			placed, image.Point{}, draw.Over)
+			placed, placed.Bounds().Min, draw.Over)
 	}
 
 	if err := paintMarks(canvas, req.Marks, 1600); err != nil {
@@ -326,8 +371,8 @@ func placePicture(src image.Image, w, h int, fit string, slot CollageCell) image
 	if scale > 8 {
 		scale = 8
 	}
-	offX := clampFloat(slot.OffsetX, -1, 1)
-	offY := clampFloat(slot.OffsetY, -1, 1)
+	offX := clamp(slot.OffsetX, -1, 1)
+	offY := clamp(slot.OffsetY, -1, 1)
 	switch fit {
 	case CollageContain:
 		// Contain keeps the whole picture; the cell is filled with transparency
@@ -370,27 +415,18 @@ func placePicture(src image.Image, w, h int, fit string, slot CollageCell) image
 	return imaging.Resize(cropped, w, h, imaging.Lanczos)
 }
 
-// roundImage masks the four corners of a cell.
 func roundImage(src image.Image, radius int) image.Image {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
-	r := float64(clampInt(radius, 0, minInt(w, h)/2))
+	r := float64(clamp(radius, 0, min(w, h)/2))
 	if r <= 0 {
 		return src
 	}
-	out := image.NewNRGBA(image.Rect(0, 0, w, h))
-	draw.Draw(out, out.Bounds(), src, b.Min, draw.Src)
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			if !insideRounded(x, y, w, h, r) {
-				out.SetNRGBA(x, y, color.NRGBA{})
-			}
-		}
-	}
+	out := cloneNRGBA(src)
+	maskRoundedCorners(out, r, color.NRGBA{})
 	return out
 }
 
-// insideRounded reports whether a pixel lies inside a rounded rectangle.
 func insideRounded(x, y, w, h int, r float64) bool {
 	cx, cy := float64(x)+0.5, float64(y)+0.5
 	lx, ly := float64(w)-r, float64(h)-r
@@ -408,35 +444,6 @@ func insideRounded(x, y, w, h int, r float64) bool {
 		return true
 	}
 	return ox*ox+oy*oy <= r*r
-}
-
-// paintBackground fills the canvas with a colour or a picture.
-func paintBackground(canvas *image.NRGBA, hex, path string, dim float64) error {
-	base := hexToColor(hex, 255)
-	if strings.TrimSpace(hex) == "" {
-		base = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
-	}
-	draw.Draw(canvas, canvas.Bounds(), &image.Uniform{base}, image.Point{}, draw.Src)
-	if strings.TrimSpace(path) == "" {
-		return nil
-	}
-	opened, err := codec.OpenSRGB(path)
-	if err != nil {
-		return fmt.Errorf("背景图读取失败：%w", err)
-	}
-	b := canvas.Bounds()
-	// Cover the canvas, then darken if asked: a background picture must never
-	// letterbox, or the colour behind it would show as bars.
-	filled := imaging.Fill(opened.Image, b.Dx(), b.Dy(), imaging.Center, imaging.Lanczos)
-	mask := clampFloat(dim, 0, 100) / 100
-	if mask > 0 {
-		ink := image.NewUniform(color.NRGBA{R: 0, G: 0, B: 0, A: uint8(mask * 255)})
-		draw.Draw(canvas, b, filled, b.Min, draw.Src)
-		draw.Draw(canvas, b, ink, image.Point{}, draw.Over)
-		return nil
-	}
-	draw.Draw(canvas, b, filled, b.Min, draw.Src)
-	return nil
 }
 
 // paintMarks draws the annotations over the finished collage.
@@ -479,7 +486,7 @@ func paintMarks(canvas *image.NRGBA, marks []CollageMark, refWidth int) error {
 			}
 			size = clampInt(size, 8, 400)
 			opts := TextOptions{Family: "", Size: size, Color: col, Bold: true,
-				Stroke: maxInt(1, int(2*k)), StrokeCol: color.NRGBA{R: 0, G: 0, B: 0, A: 120}}
+				Stroke: max(1, int(2*k)), StrokeCol: color.NRGBA{R: 0, G: 0, B: 0, A: 120}}
 			// The mark's Y is the text's top; DrawText wants the baseline.
 			if _, err := DrawText(canvas, text, float32(x1), float32(y1)+float32(size), opts); err != nil {
 				return fmt.Errorf("第 %d 个标注：%w", i+1, err)
@@ -513,47 +520,63 @@ func drawArrow(canvas *image.NRGBA, x1, y1, x2, y2 int, width float64, col color
 	fillTriangle(canvas, float64(x2), float64(y2), ax, ay, bx, by, col)
 }
 
-// drawThickLine paints a line as a run of discs, which keeps the ends round and
-// the width even without a line rasteriser.
+// drawThickLine paints a capsule-SDF anti-aliased line segment in a single pass.
 func drawThickLine(canvas *image.NRGBA, x1, y1, x2, y2, width float64, col color.NRGBA) {
-	steps := int(math.Max(math.Abs(x2-x1), math.Abs(y2-y1)))
-	if steps < 1 {
-		steps = 1
-	}
-	for i := 0; i <= steps; i++ {
-		t := float64(i) / float64(steps)
-		fillDisc(canvas, x1+(x2-x1)*t, y1+(y2-y1)*t, width/2, col)
-	}
-}
-
-// fillDisc paints a filled circle of radius r at cx,cy.
-func fillDisc(canvas *image.NRGBA, cx, cy, r float64, col color.NRGBA) {
-	x0, y0 := int(cx-r)-1, int(cy-r)-1
-	x1, y1 := int(cx+r)+1, int(cy+r)+1
+	r := max(0.5, width/2)
 	b := canvas.Bounds()
-	for y := y0; y <= y1; y++ {
-		if y < b.Min.Y || y >= b.Max.Y {
-			continue
-		}
-		for x := x0; x <= x1; x++ {
-			if x < b.Min.X || x >= b.Max.X {
+	minX := max(b.Min.X, int(math.Floor(min(x1, x2)-r-1)))
+	maxX := min(b.Max.X-1, int(math.Ceil(max(x1, x2)+r+1)))
+	minY := max(b.Min.Y, int(math.Floor(min(y1, y2)-r-1)))
+	maxY := min(b.Max.Y-1, int(math.Ceil(max(y1, y2)+r+1)))
+	dx, dy := x2-x1, y2-y1
+	lenSq := dx*dx + dy*dy
+	for y := minY; y <= maxY; y++ {
+		py := float64(y) + 0.5
+		for x := minX; x <= maxX; x++ {
+			px := float64(x) + 0.5
+			var dist float64
+			if lenSq == 0 {
+				dist = math.Hypot(px-x1, py-y1)
+			} else {
+				t := clamp(((px-x1)*dx+(py-y1)*dy)/lenSq, 0, 1)
+				dist = math.Hypot(px-(x1+t*dx), py-(y1+t*dy))
+			}
+			aa := r + 0.5 - dist
+			if aa <= 0 {
 				continue
 			}
-			dx, dy := float64(x)+0.5-cx, float64(y)+0.5-cy
-			d := math.Sqrt(dx*dx + dy*dy)
-			if d > r {
-				continue
+			cov := uint8(255)
+			if aa < 1 {
+				cov = uint8(255 * aa)
 			}
-			coverage := uint8(255)
-			if d > r-1 {
-				coverage = uint8(255 * (r - d))
-			}
-			blendPixel(canvas, x, y, col, coverage)
+			blendPixel(canvas, x, y, col, cov)
 		}
 	}
 }
 
-// drawRectOutline paints an axis-aligned outline of a rectangle.
+func fillDisc(canvas *image.NRGBA, cx, cy, r float64, col color.NRGBA) {
+	b := canvas.Bounds()
+	x0, y0 := max(b.Min.X, int(cx-r)-1), max(b.Min.Y, int(cy-r)-1)
+	x1, y1 := min(b.Max.X-1, int(cx+r)+1), min(b.Max.Y-1, int(cy+r)+1)
+	for y := y0; y <= y1; y++ {
+		dy := float64(y) + 0.5 - cy
+		dy2 := dy * dy
+		for x := x0; x <= x1; x++ {
+			dx := float64(x) + 0.5 - cx
+			d2 := dx*dx + dy2
+			if d2 > r*r {
+				continue
+			}
+			cov := uint8(255)
+			if r > 1 && d2 > (r-1)*(r-1) {
+				d := math.Sqrt(d2)
+				cov = uint8(255 * (r - d))
+			}
+			blendPixel(canvas, x, y, col, cov)
+		}
+	}
+}
+
 func drawRectOutline(canvas *image.NRGBA, x1, y1, x2, y2 int, width float64, col color.NRGBA) {
 	if x1 > x2 {
 		x1, x2 = x2, x1
@@ -567,7 +590,7 @@ func drawRectOutline(canvas *image.NRGBA, x1, y1, x2, y2 int, width float64, col
 	drawThickLine(canvas, float64(x1), float64(y2), float64(x1), float64(y1), width, col)
 }
 
-// drawEllipseOutline paints an ellipse inscribed in the two corners.
+// drawEllipseOutline rasterizes an anti-aliased ellipse outline in a single pass.
 func drawEllipseOutline(canvas *image.NRGBA, x1, y1, x2, y2 int, width float64, col color.NRGBA) {
 	if x1 > x2 {
 		x1, x2 = x2, x1
@@ -575,25 +598,43 @@ func drawEllipseOutline(canvas *image.NRGBA, x1, y1, x2, y2 int, width float64, 
 	if y1 > y2 {
 		y1, y2 = y2, y1
 	}
-	cx := float64(x1+x2) / 2
-	cy := float64(y1+y2) / 2
-	rx := math.Abs(float64(x2-x1)) / 2
-	ry := math.Abs(float64(y2-y1)) / 2
+	cx, cy := float64(x1+x2)/2, float64(y1+y2)/2
+	rx, ry := math.Abs(float64(x2-x1))/2, math.Abs(float64(y2-y1))/2
 	if rx < 1 || ry < 1 {
 		return
 	}
-	steps := int(math.Max(rx, ry) * 6)
-	if steps < 32 {
-		steps = 32
-	}
-	prevX := cx + rx
-	prevY := cy
-	for i := 1; i <= steps; i++ {
-		a := 2 * math.Pi * float64(i) / float64(steps)
-		nx := cx + rx*math.Cos(a)
-		ny := cy + ry*math.Sin(a)
-		drawThickLine(canvas, prevX, prevY, nx, ny, width, col)
-		prevX, prevY = nx, ny
+	halfW := max(0.5, width/2)
+	b := canvas.Bounds()
+	minX := max(b.Min.X, int(math.Floor(cx-rx-halfW-1)))
+	maxX := min(b.Max.X-1, int(math.Ceil(cx+rx+halfW+1)))
+	minY := max(b.Min.Y, int(math.Floor(cy-ry-halfW-1)))
+	maxY := min(b.Max.Y-1, int(math.Ceil(cy+ry+halfW+1)))
+	invRx, invRy := 1/rx, 1/ry
+	invRx2, invRy2 := invRx*invRx, invRy*invRy
+	for y := minY; y <= maxY; y++ {
+		dy := float64(y) + 0.5 - cy
+		dyNorm := dy * invRy
+		dyGrad := dy * invRy2
+		for x := minX; x <= maxX; x++ {
+			dx := float64(x) + 0.5 - cx
+			dxNorm := dx * invRx
+			f := dxNorm*dxNorm + dyNorm*dyNorm - 1
+			dxGrad := dx * invRx2
+			grad := 2 * math.Sqrt(dxGrad*dxGrad+dyGrad*dyGrad)
+			if grad == 0 {
+				continue
+			}
+			dist := math.Abs(f) / grad
+			aa := halfW + 0.5 - dist
+			if aa <= 0 {
+				continue
+			}
+			cov := uint8(255)
+			if aa < 1 {
+				cov = uint8(255 * aa)
+			}
+			blendPixel(canvas, x, y, col, cov)
+		}
 	}
 }
 
@@ -649,41 +690,15 @@ func fillTriangle(canvas *image.NRGBA, ax, ay, bx, by, cx, cy float64, col color
 	}
 }
 
-// blendPixel mixes one colour into the canvas with an extra coverage.
 func blendPixel(canvas *image.NRGBA, x, y int, col color.NRGBA, coverage uint8) {
-	a := uint32(col.A) * uint32(coverage) / 255
-	if a == 0 {
+	sa := uint8(uint32(col.A) * uint32(coverage) / 255)
+	if sa == 0 {
 		return
 	}
-	dst := canvas.NRGBAAt(x, y)
-	if dst.A == 0 {
-		canvas.SetNRGBA(x, y, color.NRGBA{R: col.R, G: col.G, B: col.B, A: uint8(a)})
-		return
-	}
-	// Straight-alpha source-over, matching how the rest of the engine composes.
-	sa := float64(a) / 255
-	da := float64(dst.A) / 255
-	outA := sa + da*(1-sa)
-	if outA <= 0 {
-		return
-	}
-	mix := func(s, d uint8) uint8 {
-		v := (float64(s)*sa + float64(d)*da*(1-sa)) / outA
-		if v < 0 {
-			v = 0
-		}
-		if v > 255 {
-			v = 255
-		}
-		return uint8(v + 0.5)
-	}
-	canvas.SetNRGBA(x, y, color.NRGBA{
-		R: mix(col.R, dst.R), G: mix(col.G, dst.G), B: mix(col.B, dst.B),
-		A: uint8(outA*255 + 0.5),
-	})
+	off := canvas.PixOffset(x, y)
+	blendOver(canvas.Pix, off, col.R, col.G, col.B, sa)
 }
 
-// paintWatermark tiles a text label across the whole collage.
 func paintWatermark(canvas *image.NRGBA, wm CollageWatermark) error {
 	text := strings.TrimSpace(wm.Text)
 	if text == "" {
@@ -693,19 +708,17 @@ func paintWatermark(canvas *image.NRGBA, wm CollageWatermark) error {
 	if size <= 0 {
 		size = 28
 	}
-	// The size is authored against a 1600 px canvas so the label keeps its
-	// relative weight at every export size.
 	b := canvas.Bounds()
 	scale := float64(b.Dx()) / 1600
 	if scale <= 0 {
 		scale = 1
 	}
-	size = clampInt(int(float64(size)*scale), 8, 400)
+	size = clamp(int(float64(size)*scale), 8, 400)
 	opacity := wm.Opacity
 	if opacity <= 0 {
 		opacity = 0.25
 	}
-	opacity = clampFloat(opacity, 0.02, 1)
+	opacity = clamp(opacity, 0.02, 1)
 	alpha := uint8(opacity * 255)
 
 	face, err := FontFace("", size, 72, false)
@@ -713,11 +726,8 @@ func paintWatermark(canvas *image.NRGBA, wm CollageWatermark) error {
 		return err
 	}
 	col := color.NRGBA{R: 255, G: 255, B: 255, A: alpha}
-	tw := int(MeasureText(text, face))
+	tw := max(1, int(MeasureText(text, face)))
 	th := size + size/3
-	if tw < 1 {
-		tw = 1
-	}
 	stampW, stampH := tw+size*2, th+size*2
 	stamp := image.NewNRGBA(image.Rect(0, 0, stampW, stampH))
 	if _, err := DrawText(stamp, text, float32(size), float32(size+th*3/4), TextOptions{
@@ -730,43 +740,29 @@ func paintWatermark(canvas *image.NRGBA, wm CollageWatermark) error {
 		angle = -30
 	}
 	rotated := imaging.Rotate(stamp, angle, color.NRGBA{})
-	stepX := stampW
-	stepY := stampH
+	stepX, stepY := stampW*4/3, stampH*3/2
 	switch wm.Density {
-	case 0: // sparse
+	case 0:
 		stepX, stepY = stampW*2, stampH*3
-	case 2: // dense
+	case 2:
 		stepX, stepY = stampW*7/10, stampH*2/3
-	default:
-		stepX, stepY = stampW*4/3, stampH*3/2
 	}
-	if stepX < 40 {
-		stepX = 40
-	}
-	if stepY < 40 {
-		stepY = 40
-	}
-	rb := rotated.Bounds()
+	tileStamp(canvas, rotated, max(40, stepX), max(40, stepY))
+	return nil
+}
+
+func tileStamp(canvas *image.NRGBA, stamp image.Image, stepX, stepY int) {
+	b := canvas.Bounds()
+	sb := stamp.Bounds()
 	row := 0
-	for y := -rb.Dy(); y < b.Dy()+rb.Dy(); y += stepY {
+	for y := -sb.Dy(); y < b.Dy()+sb.Dy(); y += stepY {
 		offset := 0
 		if row%2 == 1 {
 			offset = stepX / 2
 		}
-		for x := -rb.Dx() + offset; x < b.Dx()+rb.Dx(); x += stepX {
-			draw.Draw(canvas, image.Rect(x, y, x+rb.Dx(), y+rb.Dy()), rotated, rb.Min, draw.Over)
+		for x := -sb.Dx() + offset; x < b.Dx()+sb.Dx(); x += stepX {
+			draw.Draw(canvas, image.Rect(x, y, x+sb.Dx(), y+sb.Dy()), stamp, sb.Min, draw.Over)
 		}
 		row++
 	}
-	return nil
-}
-
-func clampFloat(v, lo, hi float64) float64 {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
 }

@@ -28,7 +28,7 @@ func TestRealGPUReleaseAcceptance(t *testing.T) {
 	}
 	root := filepath.Join(directory, "models")
 	engine := prepareUpscaylLive(t, root)
-	fixtures := filepath.Join("..", "..", "docs", "Go_Image_Toolbox_Full_Delivery_v2.0", "assets", "fixtures")
+	fixtures := filepath.Join("testdata", "fixtures")
 	scenarios := []struct {
 		name, input  string
 		model, scale int

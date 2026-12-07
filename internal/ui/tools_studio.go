@@ -192,42 +192,26 @@ func (t *EditTool) Panel(c *myui.Context, a *App) {
 		segmented(c, &selected, labels)
 		t.rotation = selected * 90
 		grid2(c, func() {
-			flipH, flipV := t.flipH, t.flipV
-			switchField(c, &flipH, "左右镜像")
-			switchField(c, &flipV, "上下翻转")
-			t.flipH, t.flipV = flipH, flipV
+			switchField(c, &t.flipH, "左右镜像")
+			switchField(c, &t.flipV, "上下翻转")
 		})
 		sliderRow(c, "任意角度", &t.angle, -180, 180, 1, "%.0f°")
-		modeLabels := []string{"扩展画布", "裁去空白"}
-		segmented(c, &t.angleMode, modeLabels)
+		segmented(c, &t.angleMode, []string{"扩展画布", "裁去空白"})
 		t.record()
 	})
 
 	sectionCard(c, "画布", func() {
-		grid2(c, func() {
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "画布宽度（0 = 原尺寸）")
-				numberField(c, &t.canvasW, 0, 16000, 8, "0")
-			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "画布高度（0 = 原尺寸）")
-				numberField(c, &t.canvasH, 0, 16000, 8, "0")
-			})
-		})
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "图片位置")
+		numberPair(c, "画布宽度（0 = 原尺寸）", &t.canvasW, 0, 16000, 8, "画布高度（0 = 原尺寸）", &t.canvasH, 0, 16000, 8)
+		labeledField(c, "图片位置", func() {
 			anchorSectionRow(c, st, anchorPosition(t.anchor), func(position string) {
 				t.anchor = indexOf(engine.CropAnchors, position)
 			})
 		})
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "空白填充色")
-			before := t.bg
-			colorField(c, &t.bg)
-			if t.bg != before {
-				t.bgHex = hexOf(t.bg)
-			}
-		})
+		before := t.bg
+		hexColorField(c, "空白填充色", &t.bg)
+		if t.bg != before {
+			t.bgHex = hexOf(t.bg)
+		}
 		t.record()
 	})
 
@@ -235,14 +219,11 @@ func (t *EditTool) Panel(c *myui.Context, a *App) {
 		sliderRow(c, "边框宽度", &t.border, 0, 200, 1, "%.0f px")
 		if t.border > 0 {
 			revealBlock(c, "edit-border-color", func() {
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "边框颜色")
-					before := t.borderCol
-					colorField(c, &t.borderCol)
-					if t.borderCol != before {
-						t.borderHex = hexOf(t.borderCol)
-					}
-				})
+				before := t.borderCol
+				hexColorField(c, "边框颜色", &t.borderCol)
+				if t.borderCol != before {
+					t.borderHex = hexOf(t.borderCol)
+				}
 			})
 		}
 		sliderRow(c, "圆角（占短边 %）", &t.radius, 0, 50, 1, "%.0f%%")
@@ -378,15 +359,12 @@ func (t *CollageStudioTool) Panel(c *myui.Context, a *App) {
 				numberField(c, &t.height, 64, 6000, 10, "1200")
 			})
 		})
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "背景色")
-			before := t.bg
-			colorField(c, &t.bg)
-			if t.bg != before {
-				t.bgHex = hexOf(t.bg)
-				t.previewKey = ""
-			}
-		})
+		before := t.bg
+		hexColorField(c, "背景色", &t.bg)
+		if t.bg != before {
+			t.bgHex = hexOf(t.bg)
+			t.previewKey = ""
+		}
 		labels := make([]string, 0, len(engine.CanvasPresets)+1)
 		keys := make([]string, 0, len(engine.CanvasPresets)+1)
 		labels = append(labels, "自定义")
@@ -396,7 +374,7 @@ func (t *CollageStudioTool) Panel(c *myui.Context, a *App) {
 			keys = append(keys, p.Key)
 		}
 		idx := indexOf(keys, t.preset)
-		segmented(c, &idx, labels)
+		choiceGrid(c, &idx, labels, 3)
 		if idx > 0 && idx < len(keys) && keys[idx] != t.preset {
 			t.preset = keys[idx]
 			t.applyPreset(keys[idx])
@@ -1020,7 +998,7 @@ func (t *AnnotateTool) PreviewPanel(c *myui.Context, a *App) {
 		return
 	}
 	box := myui.Column(c).Fill().Padding(12).Gap(8).Radius(st.RadiusPanel).
-		MinHeight(0).Clip().Background(st.Recessed).Label("标注预览区")
+		MinHeight(0).Clip().Background(st.Section).Border(1, st.DividerTop).Label("标注预览区")
 	box.Children(func() {
 		myui.Row(c).FillWidth().AlignItems(myui.Center).Gap(6).Children(func() {
 			myui.Icon(c, lucide.PenTool()).Width(13).Height(13).TextColor(st.TextDim)
@@ -1035,6 +1013,9 @@ func (t *AnnotateTool) PreviewPanel(c *myui.Context, a *App) {
 				Radius(st.RadiusControl).Background(st.Shell).Border(1, st.Divider).Clip().
 				Focusable().FocusRingColor(st.Brand).FocusRingOffset(2).
 				Cursor(myui.CursorCrosshair).Label("标注画布").Bind(&t.canvasHandle)
+			canvas.Draw(func(p *myui.Painter, r myui.Rect) {
+				drawCheckerboard(p, r, st.Dark)
+			})
 			canvas.HandleInput(func(ev myui.InputEvent) bool {
 				return t.pointer(c, a, ev, img)
 			})
@@ -1198,29 +1179,23 @@ func (t *ScreenshotTool) Panel(c *myui.Context, a *App) {
 		for _, aspect := range screenshotAspects {
 			labels = append(labels, aspect.Label)
 		}
-		segmented(c, &t.aspect, labels)
+		choiceGrid(c, &t.aspect, labels, 3)
 	})
 
 	sectionCard(c, "背景", func() {
 		switchField(c, &t.useGrad, "使用渐变")
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "起始色")
-			before := t.bg1
-			colorField(c, &t.bg1)
-			if t.bg1 != before {
-				t.bg1Hex = hexOf(t.bg1)
-			}
-		})
+		before1 := t.bg1
+		hexColorField(c, "起始色", &t.bg1)
+		if t.bg1 != before1 {
+			t.bg1Hex = hexOf(t.bg1)
+		}
 		if t.useGrad {
 			revealBlock(c, "screenshot-grad", func() {
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "结束色")
-					before := t.bg2
-					colorField(c, &t.bg2)
-					if t.bg2 != before {
-						t.bg2Hex = hexOf(t.bg2)
-					}
-				})
+				before2 := t.bg2
+				hexColorField(c, "结束色", &t.bg2)
+				if t.bg2 != before2 {
+					t.bg2Hex = hexOf(t.bg2)
+				}
 				sliderRow(c, "渐变角度", &t.gradient, 0, 360, 5, "%.0f°")
 			})
 		}
@@ -1230,15 +1205,12 @@ func (t *ScreenshotTool) Panel(c *myui.Context, a *App) {
 		sliderRow(c, "宽度", &t.border, 0, 20, 1, "%.0f px")
 		if t.border > 0 {
 			revealBlock(c, "screenshot-border-color", func() {
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "颜色")
-					col := colorOf(t.borderHex)
-					before := col
-					colorField(c, &col)
-					if col != before {
-						t.borderHex = hexOf(col)
-					}
-				})
+				col := colorOf(t.borderHex)
+				before := col
+				hexColorField(c, "颜色", &col)
+				if col != before {
+					t.borderHex = hexOf(col)
+				}
 			})
 		}
 	})
@@ -2075,13 +2047,13 @@ func (t *CompareTool) Run(a *App) {
 // 图像分析
 // ---------------------------------------------------------------------------
 
-// AnalysisTool shows the histograms and the sampled statistics.
 type AnalysisTool struct {
 	sample      image.Image
 	result      engine.AnalysisResult
 	path        string
 	logY        bool
 	showRGB     bool
+	channelMask uint8
 	probeX      float64
 	probeY      float64
 	busy        bool
@@ -2094,10 +2066,9 @@ func (t *AnalysisTool) Name() string    { return "图像分析" }
 func (t *AnalysisTool) Icon() *myui.SVG { return lucide.ChartNoAxesColumn() }
 
 func (t *AnalysisTool) ensure() {
-	// The RGB channels are on by default: a histogram with only luminance hides the
-	// colour cast a user is actually looking for.
 	if !t.initialised {
 		t.showRGB = true
+		t.channelMask = 0x0F // Luma | R | G | B
 		t.initialised = true
 	}
 }
@@ -2117,7 +2088,6 @@ func (t *AnalysisTool) Panel(c *myui.Context, a *App) {
 			}},
 		})
 		switchField(c, &t.logY, "对数纵轴")
-		switchField(c, &t.showRGB, "显示 RGB 通道")
 	})
 
 	sectionCard(c, "直方图", func() {
@@ -2133,20 +2103,95 @@ func (t *AnalysisTool) Panel(c *myui.Context, a *App) {
 			warnAlert(c, "选择一张图片后分析")
 			return
 		}
-		label(c, "亮度")
-		histogramBars(c, st, t.result.Luma, st.Brand, t.logY)
-		if t.showRGB {
-			label(c, "红")
-			histogramBars(c, st, t.result.Red, myui.RGB(239, 68, 68), t.logY)
-			label(c, "绿")
-			histogramBars(c, st, t.result.Green, myui.RGB(34, 197, 94), t.logY)
-			label(c, "蓝")
-			histogramBars(c, st, t.result.Blue, myui.RGB(59, 130, 246), t.logY)
+		type channelEntry struct {
+			bit  uint8
+			name string
+			tint myui.Color
+			hist engine.Histogram
+		}
+		channels := []channelEntry{
+			{1 << 0, "亮度", st.Text, t.result.Luma},
+			{1 << 1, "R", myui.RGB(239, 68, 68), t.result.Red},
+			{1 << 2, "G", myui.RGB(34, 197, 94), t.result.Green},
+			{1 << 3, "B", myui.RGB(59, 130, 246), t.result.Blue},
 		}
 		if t.result.HasAlpha {
-			label(c, "Alpha")
-			histogramBars(c, st, t.result.Alpha, st.TextSub, t.logY)
+			channels = append(channels, channelEntry{1 << 4, "A", st.TextSub, t.result.Alpha})
 		}
+		myui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+			for _, ch := range channels {
+				c.Key("hist-ch-" + ch.name)
+				active := t.channelMask&ch.bit != 0
+				btn := myui.ButtonBase(c).Height(26).PaddingX(10).Radius(999).
+					AlignItems(myui.Center).Gap(5).Cursor(myui.CursorPointer).
+					Label(ch.name).Transition(motion(springTap))
+				if active {
+					btn.Background(Tint(ch.tint, 0.16)).Border(1, ch.tint)
+				} else {
+					btn.Background(st.Recessed).Border(1, st.Divider)
+				}
+				bit := ch.bit
+				btn.OnClick(func() { t.channelMask ^= bit })
+				btn.Children(func() {
+					dot := myui.Row(c).Size(7, 7).Radius(4).Background(ch.tint)
+					if !active {
+						dot.Opacity(0.35)
+					}
+					txtColor := st.TextSub
+					if active {
+						txtColor = st.Text
+					}
+					myui.Text(c, ch.name).FontSize(11).FontWeight(500).TextColor(txtColor)
+				})
+			}
+		})
+
+		type series struct {
+			data engine.Histogram
+			tint myui.Color
+			peak int
+		}
+		var activeSeries []series
+		globalPeak := 0
+		for _, ch := range channels {
+			if t.channelMask&ch.bit == 0 {
+				continue
+			}
+			d := ch.hist
+			if t.logY {
+				d = d.LogScaled()
+			}
+			pk := d.HistogramPeak()
+			if pk > globalPeak {
+				globalPeak = pk
+			}
+			activeSeries = append(activeSeries, series{data: d, tint: ch.tint, peak: pk})
+		}
+		myui.Box(c).FillWidth().Height(120).Radius(st.RadiusControl).
+			Background(st.Recessed).Border(1, st.DividerTop).Clip().
+			Draw(func(p *myui.Painter, r myui.Rect) {
+				if globalPeak <= 0 || len(activeSeries) == 0 || r.W <= 0 || r.H <= 0 {
+					return
+				}
+				padY := float32(4)
+				availH := r.H - padY
+				binW := r.W / 256
+				for _, s := range activeSeries {
+					fill := Tint(s.tint, 0.28)
+					capTint := Tint(s.tint, 0.85)
+					for bin := 0; bin < 256; bin++ {
+						h := float32(s.data[bin]) / float32(globalPeak) * availH
+						if h <= 0.4 {
+							continue
+						}
+						x := r.X + float32(bin)*binW
+						y := r.Y + r.H - h
+						w := max(binW, float32(1))
+						p.Fill(myui.Rect{X: x, Y: y, W: w, H: h}, fill, 0)
+						p.Fill(myui.Rect{X: x, Y: y, W: w, H: 1.5}, capTint, 0)
+					}
+				}
+			})
 	})
 
 	sectionCard(c, "像素取样", func() {
@@ -2204,40 +2249,6 @@ func (t *AnalysisTool) Panel(c *myui.Context, a *App) {
 			unique = "100 万+"
 		}
 		metricRow(c, st, "不同颜色数", unique)
-	})
-}
-
-// histogramBars draws one 256-bin histogram as a row of bars.
-func histogramBars(c *myui.Context, st style, hist engine.Histogram, tint myui.Color, logY bool) {
-	data := hist
-	if logY {
-		data = hist.LogScaled()
-	}
-	peak := data.HistogramPeak()
-	myui.Row(c).FillWidth().Height(60).Padding(4, 2, 0, 2).Radius(st.RadiusPill).
-		Background(st.Recessed).Border(1, st.DividerTop).Clip().Children(func() {
-		// The bars are painted, not built as 256 elements: a row of 256 boxes
-		// would cost a layout pass per frame for a picture that never changes.
-		for i := 0; i < 256; i += 4 {
-			start := i
-			myui.Box(c).Grow(1).FillHeight().Draw(func(p *myui.Painter, r myui.Rect) {
-				height := float32(0)
-				if peak > 0 {
-					// A block covers four bins; its height is the tallest of them.
-					best := 0
-					for k := start; k < start+4 && k < 256; k++ {
-						if data[k] > best {
-							best = data[k]
-						}
-					}
-					height = float32(best) / float32(peak) * r.H
-				}
-				if height < 0.5 {
-					height = 0.5
-				}
-				p.Fill(myui.Rect{X: r.X, Y: r.Y + r.H - height, W: r.W, H: height}, tint, 0)
-			})
-		}
 	})
 }
 

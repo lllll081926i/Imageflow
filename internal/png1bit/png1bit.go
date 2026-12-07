@@ -16,6 +16,8 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"runtime"
+	"sync"
 )
 
 // ColorType is the PNG colour type of the written file.
@@ -192,46 +194,148 @@ func FromImage(img image.Image, threshold int, invert bool, background color.NRG
 		return NewMask(1, 1)
 	}
 	b := img.Bounds()
-	m := NewMask(b.Dx(), b.Dy())
+	w, h := b.Dx(), b.Dy()
+	m := NewMask(w, h)
+	if w <= 0 || h <= 0 {
+		return m
+	}
 	if threshold < 0 {
 		threshold = 0
 	}
 	if threshold > 255 {
 		threshold = 255
 	}
-	for y := 0; y < b.Dy(); y++ {
-		for x := 0; x < b.Dx(); x++ {
-			c := color.NRGBAModel.Convert(img.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
-			if c.A < 255 {
-				c = composite(c, background)
-			}
-			lum := luminance(c)
-			white := lum >= float64(threshold)
-			if invert {
-				white = !white
-			}
-			m.Set(x, y, white)
-		}
-	}
-	return m
-}
-
-// composite lays a translucent pixel over an opaque background.
-func composite(c, bg color.NRGBA) color.NRGBA {
-	a := float64(c.A) / 255
-	mix := func(s, d uint8) uint8 {
-		return uint8(float64(s)*a + float64(d)*(1-a) + 0.5)
-	}
-	base := bg
+	base := background
 	if base.A == 0 {
 		base = color.NRGBA{A: 255}
 	}
-	return color.NRGBA{R: mix(c.R, base.R), G: mix(c.G, base.G), B: mix(c.B, base.B), A: 255}
-}
+	threshScaled := threshold * 1000
+	runRows := func(fn func(y0, y1 int)) {
+		workers := runtime.GOMAXPROCS(0)
+		if workers <= 1 || w*h < 65536 || h < 8 {
+			fn(0, h)
+			return
+		}
+		if workers > h {
+			workers = h
+		}
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for worker := range workers {
+			y0 := worker * h / workers
+			y1 := (worker + 1) * h / workers
+			go func() {
+				defer wg.Done()
+				fn(y0, y1)
+			}()
+		}
+		wg.Wait()
+	}
 
-// luminance is the perceptual weight used by every threshold in the app.
-func luminance(c color.NRGBA) float64 {
-	return 0.299*float64(c.R) + 0.587*float64(c.G) + 0.114*float64(c.B)
+	evalBit := func(r, g, bl, a uint8) bool {
+		if a < 255 {
+			if a == 0 {
+				r, g, bl = base.R, base.G, base.B
+			} else {
+				ia := uint32(a)
+				inv := 255 - ia
+				r = uint8((uint32(r)*ia + uint32(base.R)*inv + 127) / 255)
+				g = uint8((uint32(g)*ia + uint32(base.G)*inv + 127) / 255)
+				bl = uint8((uint32(bl)*ia + uint32(base.B)*inv + 127) / 255)
+			}
+		}
+		white := 299*int(r)+587*int(g)+114*int(bl) >= threshScaled
+		if invert {
+			white = !white
+		}
+		return white
+	}
+
+	stride := m.Stride()
+	switch s := img.(type) {
+	case *image.NRGBA:
+		runRows(func(y0, y1 int) {
+			for y := y0; y < y1; y++ {
+				sr := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
+				dr := m.Pix[y*stride:]
+				for xByte := 0; xByte < stride; xByte++ {
+					var packed uint8
+					xStart := xByte * 8
+					xEnd := min(w, xStart+8)
+					for x := xStart; x < xEnd; x++ {
+						o := x * 4
+						if evalBit(sr[o], sr[o+1], sr[o+2], sr[o+3]) {
+							packed |= 1 << (7 - uint(x-xStart))
+						}
+					}
+					dr[xByte] = packed
+				}
+			}
+		})
+	case *image.RGBA:
+		runRows(func(y0, y1 int) {
+			for y := y0; y < y1; y++ {
+				sr := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
+				dr := m.Pix[y*stride:]
+				for xByte := 0; xByte < stride; xByte++ {
+					var packed uint8
+					xStart := xByte * 8
+					xEnd := min(w, xStart+8)
+					for x := xStart; x < xEnd; x++ {
+						o := x * 4
+						r, g, bl, a := sr[o], sr[o+1], sr[o+2], sr[o+3]
+						if a > 0 && a < 255 {
+							ia := uint32(a)
+							r = uint8(min(255, (uint32(r)*255+ia/2)/ia))
+							g = uint8(min(255, (uint32(g)*255+ia/2)/ia))
+							bl = uint8(min(255, (uint32(bl)*255+ia/2)/ia))
+						}
+						if evalBit(r, g, bl, a) {
+							packed |= 1 << (7 - uint(x-xStart))
+						}
+					}
+					dr[xByte] = packed
+				}
+			}
+		})
+	case *image.YCbCr:
+		runRows(func(y0, y1 int) {
+			for y := y0; y < y1; y++ {
+				sy := b.Min.Y + y
+				dr := m.Pix[y*stride:]
+				for xByte := 0; xByte < stride; xByte++ {
+					var packed uint8
+					xStart := xByte * 8
+					xEnd := min(w, xStart+8)
+					for x := xStart; x < xEnd; x++ {
+						sx := b.Min.X + x
+						r, g, bl := color.YCbCrToRGB(s.Y[s.YOffset(sx, sy)], s.Cb[s.COffset(sx, sy)], s.Cr[s.COffset(sx, sy)])
+						if evalBit(r, g, bl, 255) {
+							packed |= 1 << (7 - uint(x-xStart))
+						}
+					}
+					dr[xByte] = packed
+				}
+			}
+		})
+	default:
+		for y := 0; y < h; y++ {
+			dr := m.Pix[y*stride:]
+			for xByte := 0; xByte < stride; xByte++ {
+				var packed uint8
+				xStart := xByte * 8
+				xEnd := min(w, xStart+8)
+				for x := xStart; x < xEnd; x++ {
+					c := color.NRGBAModel.Convert(img.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
+					if evalBit(c.R, c.G, c.B, c.A) {
+						packed |= 1 << (7 - uint(x-xStart))
+					}
+				}
+				dr[xByte] = packed
+			}
+		}
+	}
+	return m
 }
 
 func opaque(c color.NRGBA) bool { return c.A == 255 }

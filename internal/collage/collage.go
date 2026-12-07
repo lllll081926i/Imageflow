@@ -135,8 +135,8 @@ func buildPresets() []Preset {
 		Rect{0, 0.5, 0.25, 0.5}, Rect{0.25, 0.5, 0.25, 0.5}, Rect{0.5, 0.5, 0.25, 0.5}, Rect{0.75, 0.5, 0.25, 0.5})
 	add("5-l1r4", "左一右四", Rect{0, 0, 0.5, 1},
 		Rect{0.5, 0, 0.5, 0.25}, Rect{0.5, 0.25, 0.5, 0.25}, Rect{0.5, 0.5, 0.5, 0.25}, Rect{0.5, 0.75, 0.5, 0.25})
-	add("5-rows", "五行", rows(5)...)
-	add("5-cols", "五列", cols(5)...)
+	add("5-rows", "五行", grid(1, 5)...)
+	add("5-cols", "五列", grid(5, 1)...)
 
 	// 6 to 16 pictures: the two axis-aligned grids plus one feature layout.
 	add("6-grid2x3", "3×2 均分", grid(2, 3)...)
@@ -153,9 +153,7 @@ func buildPresets() []Preset {
 	add("12-grid", "4×3 均分", grid(3, 4)...)
 	add("16-grid", "4×4 均分", grid(4, 4)...)
 	for n := 6; n <= MaxPresetImages; n++ {
-		// Every count keeps a plain single-column split, so a batch with an
-		// unusual number of pictures always has a sane template.
-		add(strconv.Itoa(n)+"-rows", fmt.Sprintf("%d 行", n), rows(n)...)
+		add(strconv.Itoa(n)+"-rows", fmt.Sprintf("%d 行", n), grid(1, n)...)
 	}
 	return dedupeByID(out)
 }
@@ -182,34 +180,6 @@ func grid(cols, rowsCount int) []Rect {
 		for c := 0; c < cols; c++ {
 			out = append(out, Rect{X: float64(c) * cw, Y: float64(r) * ch, W: cw, H: ch})
 		}
-	}
-	return out
-}
-
-func rows(n int) []Rect {
-	out := make([]Rect, 0, n)
-	h := 1 / float64(n)
-	for i := 0; i < n; i++ {
-		out = append(out, Rect{X: 0, Y: float64(i) * h, W: 1, H: h})
-	}
-	return out
-}
-
-func cols(n int) []Rect {
-	out := make([]Rect, 0, n)
-	w := 1 / float64(n)
-	for i := 0; i < n; i++ {
-		out = append(out, Rect{X: float64(i) * w, Y: 0, W: w, H: 1})
-	}
-	return out
-}
-
-// rowOf splits the band at y..y+h into n equal cells across the full width.
-func rowOf(n int, y, h float64) []Rect {
-	out := make([]Rect, 0, n)
-	w := 1 / float64(n)
-	for i := 0; i < n; i++ {
-		out = append(out, Rect{X: float64(i) * w, Y: y, W: w, H: h})
 	}
 	return out
 }

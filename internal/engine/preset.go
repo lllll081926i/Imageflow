@@ -11,13 +11,13 @@ package engine
 
 import (
 	"fmt"
-	"image"
 	"image/color"
-	"image/draw"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/disintegration/imaging"
 
@@ -138,52 +138,66 @@ func ResizeToPresets(req PresetRequest) Result {
 	}
 
 	src := opened.Image
-	var written []string
-	var lastW, lastH int
-	for _, size := range sizes {
+	type job struct {
+		size   PresetSize
+		target string
+	}
+	jobs := make([]job, len(sizes))
+	written := make([]string, len(sizes))
+	for i, size := range sizes {
 		if err := output.CheckSize(size.Width, size.Height); err != nil {
 			return Fail("OUTPUT_TOO_LARGE", size.String()+": "+err.Error())
 		}
-		var canvas image.Image
-		switch mode {
-		case "stretch":
-			canvas = imaging.Resize(src, size.Width, size.Height, imaging.Lanczos)
-		case "cover":
-			canvas = imaging.Fill(src, size.Width, size.Height, imaging.Center, imaging.Lanczos)
-		default: // contain
-			canvas = fitOnCanvas(src, size, bg)
-		}
 		name := fmt.Sprintf("%s_%s.%s", base, size.String(), canonicalExt(format))
-		target := filepath.Join(req.OutputDir, name)
-		target, err = uniquePath(target)
+		target, err := uniquePath(filepath.Join(req.OutputDir, name))
 		if err != nil {
 			return Fail("WRITE_FAILED", err.Error())
 		}
-		if err := codec.Save(canvas, target, codec.SaveOptions{Quality: quality, MetadataSource: req.InputPath}); err != nil {
-			return Fail("WRITE_FAILED", err.Error())
-		}
-		written = append(written, target)
-		lastW, lastH = size.Width, size.Height
+		jobs[i] = job{size: size, target: target}
+		written[i] = target
 	}
+	workers := min(len(jobs), runtime.GOMAXPROCS(0))
+	var (
+		mu       sync.Mutex
+		firstErr error
+		nextIdx  int
+		wg       sync.WaitGroup
+	)
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				if firstErr != nil || nextIdx >= len(jobs) {
+					mu.Unlock()
+					return
+				}
+				j := jobs[nextIdx]
+				nextIdx++
+				mu.Unlock()
+				canvas := fitImage(src, j.size.Width, j.size.Height, mode, bg, imaging.Lanczos)
+				if err := codec.Save(canvas, j.target, codec.SaveOptions{Quality: quality, MetadataSource: req.InputPath}); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return Fail("WRITE_FAILED", firstErr.Error())
+	}
+	last := sizes[len(sizes)-1]
 	out := OK()
 	out.OutputDir = req.OutputDir
 	out.Outputs = written
 	out.Count = len(written)
-	out.Width = lastW
-	out.Height = lastH
+	out.Width = last.Width
+	out.Height = last.Height
 	return out
-}
-
-// fitOnCanvas scales src to sit inside size, then centres it on a canvas of that
-// exact size filled with bg. A source whose ratio already matches fills the box
-// with no margin.
-func fitOnCanvas(src image.Image, size PresetSize, bg color.NRGBA) image.Image {
-	canvas := image.NewNRGBA(image.Rect(0, 0, size.Width, size.Height))
-	draw.Draw(canvas, canvas.Bounds(), &image.Uniform{bg}, image.Point{}, draw.Src)
-	fitted := imaging.Fit(src, size.Width, size.Height, imaging.Lanczos)
-	b := fitted.Bounds()
-	dx := (size.Width - b.Dx()) / 2
-	dy := (size.Height - b.Dy()) / 2
-	draw.Draw(canvas, image.Rect(dx, dy, dx+b.Dx(), dy+b.Dy()), fitted, b.Min, draw.Over)
-	return canvas
 }

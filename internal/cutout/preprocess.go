@@ -4,164 +4,365 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"runtime"
+	"strconv"
+	"sync"
 )
 
 // Input 是喂给模型的一个张量：NCHW 的 float32 数据与形状。
 type Input struct {
-	Data  []float32
-	Dims  []int64
-	// Width 与 Height 是模型输入的方形边长，后处理按它把蒙版还原回原图。
+	Data   []float32
+	Dims   []int64
 	Width  int
 	Height int
 }
 
-// prepare 把一张图转成模型输入。
-//
-// 缩放用 Lanczos 重采样。这里必须显式指定目标尺寸而不是让 imaging 推算比例：
-// 抠图模型的输入是固定方形的，非方形原图会被拉伸，而蒙版随后要按原图尺寸反向
-// 映射回来，两边必须用同一组宽高比约定。
+var (
+	normMean = [3]float32{0.485, 0.456, 0.406}
+	normStd  = [3]float32{0.229, 0.224, 0.225}
+)
+
+func parallelRows(n int, fn func(start, end int)) {
+	if n <= 0 {
+		return
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > n {
+		workers = n
+	}
+	if workers <= 1 || n < 32 {
+		fn(0, n)
+		return
+	}
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		start := w * n / workers
+		end := (w + 1) * n / workers
+		go func() {
+			defer wg.Done()
+			fn(start, end)
+		}()
+	}
+	wg.Wait()
+}
+
+type sampleCoord struct {
+	i0, i1 int
+	f      float32
+}
+
+func buildCoords(dstLen, srcLen int) []sampleCoord {
+	coords := make([]sampleCoord, dstLen)
+	maxIdx := srcLen - 1
+	scale := float64(srcLen) / float64(dstLen)
+	for i := 0; i < dstLen; i++ {
+		pos := (float64(i)+0.5)*scale - 0.5
+		if pos < 0 {
+			pos = 0
+		} else if maxPos := float64(maxIdx); pos > maxPos {
+			pos = maxPos
+		}
+		i0 := int(pos)
+		i1 := i0 + 1
+		if i1 > maxIdx {
+			i1 = maxIdx
+		}
+		coords[i] = sampleCoord{i0: i0, i1: i1, f: float32(pos - float64(i0))}
+	}
+	return coords
+}
+
+// prepare 把一张图融合成模型输入：单次并行遍历完成双线性缩放、白底合成、NCHW 排布与标准化。
 func prepare(img image.Image, spec Spec, side int) Input {
-	resized := resizeSquare(img, side)
-	data := make([]float32, 3*side*side)
-	rBase, gBase, bBase := 0, side*side, 2*side*side
-	bounds := resized.Bounds()
-	for y := 0; y < side; y++ {
-		for x := 0; x < side; x++ {
-			r, g, b := pixelRGB(resized, bounds.Min.X+x, bounds.Min.Y+y)
-			index := y*side + x
-			data[rBase+index] = float32(r) / 255
-			data[gBase+index] = float32(g) / 255
-			data[bBase+index] = float32(b) / 255
+	plane := side * side
+	data := make([]float32, 3*plane)
+	bounds := img.Bounds()
+	srcW, srcH := bounds.Dx(), bounds.Dy()
+	if srcW <= 0 || srcH <= 0 || side <= 0 {
+		return Input{Data: data, Dims: []int64{1, 3, int64(side), int64(side)}, Width: side, Height: side}
+	}
+	xs := buildCoords(side, srcW)
+	ys := buildCoords(side, srcH)
+	rBase, gBase, bBase := 0, plane, 2*plane
+	ox, oy := bounds.Min.X, bounds.Min.Y
+
+	rowMax := make([]float32, side)
+	switch src := img.(type) {
+	case *image.NRGBA:
+		parallelRows(side, func(startY, endY int) {
+			for y := startY; y < endY; y++ {
+				cy := ys[y]
+				row0 := (oy+cy.i0-src.Rect.Min.Y)*src.Stride - src.Rect.Min.X*4
+				row1 := (oy+cy.i1-src.Rect.Min.Y)*src.Stride - src.Rect.Min.X*4
+				fy := cy.f
+				fy0 := 1 - fy
+				rowOff := y * side
+				var lmax float32
+				for x := 0; x < side; x++ {
+					cx := xs[x]
+					fx := cx.f
+					fx0 := 1 - fx
+					i00 := row0 + (ox+cx.i0)*4
+					i10 := row0 + (ox+cx.i1)*4
+					i01 := row1 + (ox+cx.i0)*4
+					i11 := row1 + (ox+cx.i1)*4
+					w00, w10, w01, w11 := fx0*fy0, fx*fy0, fx0*fy, fx*fy
+					a00, a10, a01, a11 := src.Pix[i00+3], src.Pix[i10+3], src.Pix[i01+3], src.Pix[i11+3]
+					var rf, gf, bf float32
+					if a00&a10&a01&a11 == 255 {
+						rf = (float32(src.Pix[i00])*w00 + float32(src.Pix[i10])*w10 + float32(src.Pix[i01])*w01 + float32(src.Pix[i11])*w11) * (1.0 / 255.0)
+						gf = (float32(src.Pix[i00+1])*w00 + float32(src.Pix[i10+1])*w10 + float32(src.Pix[i01+1])*w01 + float32(src.Pix[i11+1])*w11) * (1.0 / 255.0)
+						bf = (float32(src.Pix[i00+2])*w00 + float32(src.Pix[i10+2])*w10 + float32(src.Pix[i01+2])*w01 + float32(src.Pix[i11+2])*w11) * (1.0 / 255.0)
+					} else {
+						rf, gf, bf = blendBilinearNRGBA(
+							src.Pix[i00], src.Pix[i00+1], src.Pix[i00+2], a00,
+							src.Pix[i10], src.Pix[i10+1], src.Pix[i10+2], a10,
+							src.Pix[i01], src.Pix[i01+1], src.Pix[i01+2], a01,
+							src.Pix[i11], src.Pix[i11+1], src.Pix[i11+2], a11,
+							w00, w10, w01, w11,
+						)
+					}
+					idx := rowOff + x
+					data[rBase+idx] = rf
+					data[gBase+idx] = gf
+					data[bBase+idx] = bf
+					if m := max(rf, max(gf, bf)); m > lmax {
+						lmax = m
+					}
+				}
+				rowMax[y] = lmax
+			}
+		})
+	case *image.RGBA:
+		parallelRows(side, func(startY, endY int) {
+			for y := startY; y < endY; y++ {
+				cy := ys[y]
+				row0 := (oy+cy.i0-src.Rect.Min.Y)*src.Stride - src.Rect.Min.X*4
+				row1 := (oy+cy.i1-src.Rect.Min.Y)*src.Stride - src.Rect.Min.X*4
+				fy := cy.f
+				fy0 := 1 - fy
+				rowOff := y * side
+				var lmax float32
+				for x := 0; x < side; x++ {
+					cx := xs[x]
+					fx := cx.f
+					fx0 := 1 - fx
+					i00 := row0 + (ox+cx.i0)*4
+					i10 := row0 + (ox+cx.i1)*4
+					i01 := row1 + (ox+cx.i0)*4
+					i11 := row1 + (ox+cx.i1)*4
+					w00, w10, w01, w11 := fx0*fy0, fx*fy0, fx0*fy, fx*fy
+					a00, a10, a01, a11 := src.Pix[i00+3], src.Pix[i10+3], src.Pix[i01+3], src.Pix[i11+3]
+					var rf, gf, bf float32
+					if a00&a10&a01&a11 == 255 {
+						rf = (float32(src.Pix[i00])*w00 + float32(src.Pix[i10])*w10 + float32(src.Pix[i01])*w01 + float32(src.Pix[i11])*w11) * (1.0 / 255.0)
+						gf = (float32(src.Pix[i00+1])*w00 + float32(src.Pix[i10+1])*w10 + float32(src.Pix[i01+1])*w01 + float32(src.Pix[i11+1])*w11) * (1.0 / 255.0)
+						bf = (float32(src.Pix[i00+2])*w00 + float32(src.Pix[i10+2])*w10 + float32(src.Pix[i01+2])*w01 + float32(src.Pix[i11+2])*w11) * (1.0 / 255.0)
+					} else {
+						r0, g0, b0, a0 := unpremul8(src.Pix[i00], src.Pix[i00+1], src.Pix[i00+2], a00)
+						r1, g1, b1, a1 := unpremul8(src.Pix[i10], src.Pix[i10+1], src.Pix[i10+2], a10)
+						r2, g2, b2, a2 := unpremul8(src.Pix[i01], src.Pix[i01+1], src.Pix[i01+2], a01)
+						r3, g3, b3, a3 := unpremul8(src.Pix[i11], src.Pix[i11+1], src.Pix[i11+2], a11)
+						rf, gf, bf = blendBilinearNRGBA(r0, g0, b0, a0, r1, g1, b1, a1, r2, g2, b2, a2, r3, g3, b3, a3, w00, w10, w01, w11)
+					}
+					idx := rowOff + x
+					data[rBase+idx] = rf
+					data[gBase+idx] = gf
+					data[bBase+idx] = bf
+					if m := max(rf, max(gf, bf)); m > lmax {
+						lmax = m
+					}
+				}
+				rowMax[y] = lmax
+			}
+		})
+	case *image.YCbCr:
+		parallelRows(side, func(startY, endY int) {
+			for y := startY; y < endY; y++ {
+				cy := ys[y]
+				sy0, sy1 := oy+cy.i0, oy+cy.i1
+				fy := cy.f
+				fy0 := 1 - fy
+				rowOff := y * side
+				var lmax float32
+				for x := 0; x < side; x++ {
+					cx := xs[x]
+					sx0, sx1 := ox+cx.i0, ox+cx.i1
+					fx := cx.f
+					fx0 := 1 - fx
+					w00, w10, w01, w11 := fx0*fy0, fx*fy0, fx0*fy, fx*fy
+					yi := src.YOffset(sx0, sy0)
+					ci := src.COffset(sx0, sy0)
+					r0, g0, b0 := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
+					yi = src.YOffset(sx1, sy0)
+					ci = src.COffset(sx1, sy0)
+					r1, g1, b1 := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
+					yi = src.YOffset(sx0, sy1)
+					ci = src.COffset(sx0, sy1)
+					r2, g2, b2 := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
+					yi = src.YOffset(sx1, sy1)
+					ci = src.COffset(sx1, sy1)
+					r3, g3, b3 := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
+					rf := (float32(r0)*w00 + float32(r1)*w10 + float32(r2)*w01 + float32(r3)*w11) * (1.0 / 255.0)
+					gf := (float32(g0)*w00 + float32(g1)*w10 + float32(g2)*w01 + float32(g3)*w11) * (1.0 / 255.0)
+					bf := (float32(b0)*w00 + float32(b1)*w10 + float32(b2)*w01 + float32(b3)*w11) * (1.0 / 255.0)
+					idx := rowOff + x
+					data[rBase+idx] = rf
+					data[gBase+idx] = gf
+					data[bBase+idx] = bf
+					if m := max(rf, max(gf, bf)); m > lmax {
+						lmax = m
+					}
+				}
+				rowMax[y] = lmax
+			}
+		})
+	default:
+		parallelRows(side, func(startY, endY int) {
+			for y := startY; y < endY; y++ {
+				cy := ys[y]
+				sy0, sy1 := oy+cy.i0, oy+cy.i1
+				fy := cy.f
+				fy0 := 1 - fy
+				rowOff := y * side
+				var lmax float32
+				for x := 0; x < side; x++ {
+					cx := xs[x]
+					sx0, sx1 := ox+cx.i0, ox+cx.i1
+					fx := cx.f
+					fx0 := 1 - fx
+					w00, w10, w01, w11 := fx0*fy0, fx*fy0, fx0*fy, fx*fy
+					c00 := pixelNRGBA(img, sx0, sy0)
+					c10 := pixelNRGBA(img, sx1, sy0)
+					c01 := pixelNRGBA(img, sx0, sy1)
+					c11 := pixelNRGBA(img, sx1, sy1)
+					rf, gf, bf := blendBilinearNRGBA(
+						c00.R, c00.G, c00.B, c00.A,
+						c10.R, c10.G, c10.B, c10.A,
+						c01.R, c01.G, c01.B, c01.A,
+						c11.R, c11.G, c11.B, c11.A,
+						w00, w10, w01, w11,
+					)
+					idx := rowOff + x
+					data[rBase+idx] = rf
+					data[gBase+idx] = gf
+					data[bBase+idx] = bf
+					if m := max(rf, max(gf, bf)); m > lmax {
+						lmax = m
+					}
+				}
+				rowMax[y] = lmax
+			}
+		})
+	}
+
+	invMax := float32(1)
+	if spec.Normalization == NormalizeU2Net {
+		var maximum float32
+		for _, v := range rowMax {
+			if v > maximum {
+				maximum = v
+			}
+		}
+		if maximum > 0 {
+			invMax = 1 / maximum
 		}
 	}
-	normalize(data, side, spec.Normalization)
+	invStd := [3]float32{1 / normStd[0], 1 / normStd[1], 1 / normStd[2]}
+	for c := 0; c < 3; c++ {
+		base := c * plane
+		scale := invMax * invStd[c]
+		offset := -normMean[c] * invStd[c]
+		parallelRows(side, func(startY, endY int) {
+			start := base + startY*side
+			end := base + endY*side
+			planeSlice := data[start:end]
+			for i, v := range planeSlice {
+				planeSlice[i] = v*scale + offset
+			}
+		})
+	}
 	return Input{Data: data, Dims: []int64{1, 3, int64(side), int64(side)}, Width: side, Height: side}
 }
 
-// pixelRGB 读一个像素的 8 位 RGB。透明像素按白底合成，与 upscale 包对透明输入的
-// 处理口径一致：模型没见过预乘后的黑边，也不该在这里引入。
+func unpremul8(r, g, b, a uint8) (uint8, uint8, uint8, uint8) {
+	if a == 255 {
+		return r, g, b, 255
+	}
+	if a == 0 {
+		return 0, 0, 0, 0
+	}
+	aa := uint32(a)
+	return uint8(min(uint32(r)*255/aa, 255)), uint8(min(uint32(g)*255/aa, 255)), uint8(min(uint32(b)*255/aa, 255)), a
+}
+
+func normalize(data []float32, side int, mode Normalization) {
+	plane := side * side
+	invMax := float32(1)
+	if mode == NormalizeU2Net {
+		var maximum float32
+		for _, value := range data {
+			if value > maximum {
+				maximum = value
+			}
+		}
+		if maximum > 0 {
+			invMax = 1 / maximum
+		}
+	}
+	for c := 0; c < 3; c++ {
+		base := c * plane
+		scale := invMax / normStd[c]
+		offset := -normMean[c] / normStd[c]
+		for i := 0; i < plane; i++ {
+			data[base+i] = data[base+i]*scale + offset
+		}
+	}
+}
+
 func pixelRGB(img image.Image, x, y int) (uint8, uint8, uint8) {
 	switch source := img.(type) {
 	case *image.NRGBA:
 		index := source.PixOffset(x, y)
-		alpha := uint32(source.Pix[index+3])
-		if alpha == 0 {
+		a := uint32(source.Pix[index+3])
+		if a == 0 {
 			return 255, 255, 255
 		}
-		if alpha == 255 {
+		if a == 255 {
 			return source.Pix[index], source.Pix[index+1], source.Pix[index+2]
 		}
-		return blendWhite(source.Pix[index], alpha), blendWhite(source.Pix[index+1], alpha), blendWhite(source.Pix[index+2], alpha)
+		return uint8((uint32(source.Pix[index])*a + 255*(255-a)) / 255),
+			uint8((uint32(source.Pix[index+1])*a + 255*(255-a)) / 255),
+			uint8((uint32(source.Pix[index+2])*a + 255*(255-a)) / 255)
 	}
 	r, g, b, a := img.At(x, y).RGBA()
 	if a == 0 {
 		return 255, 255, 255
 	}
 	alpha := uint32(a >> 8)
-	return blendWhite(uint8(r>>8), alpha), blendWhite(uint8(g>>8), alpha), blendWhite(uint8(b>>8), alpha)
+	return uint8((uint32(uint8(r>>8))*alpha + 255*(255-alpha)) / 255),
+		uint8((uint32(uint8(g>>8))*alpha + 255*(255-alpha)) / 255),
+		uint8((uint32(uint8(b>>8))*alpha + 255*(255-alpha)) / 255)
 }
 
-// blendWhite 把 alpha 非不透明的通道合成到白底上。
-func blendWhite(value uint8, alpha uint32) uint8 {
-	blended := (uint32(value)*alpha + 255*(255-alpha)) / 255
-	return uint8(min(blended, 255))
-}
-
-// normalize 按规格做通道级标准化。数据布局是 NCHW，通道步长 side*side。
-func normalize(data []float32, side int, mode Normalization) {
-	plane := side * side
-	meant := [3]float32{0.485, 0.456, 0.406}
-	std := [3]float32{0.229, 0.224, 0.225}
-	switch mode {
-	case NormalizeU2Net:
-		// U²-Net 官方实现：先除以整图最大通道值，再按均值方差标准化。
-		maximum := float32(0)
-		for _, value := range data {
-			if value > maximum {
-				maximum = value
-			}
-		}
-		if maximum <= 0 {
-			maximum = 1
-		}
-		for c := 0; c < 3; c++ {
-			for i := 0; i < plane; i++ {
-				index := c*plane + i
-				data[index] = (data[index]/maximum - meant[c]) / std[c]
-			}
-		}
-	case NormalizeSimple:
-		for c := 0; c < 3; c++ {
-			for i := 0; i < plane; i++ {
-				index := c*plane + i
-				data[index] = (data[index] - meant[c]) / std[c]
-			}
-		}
+func blendBilinearNRGBA(
+	r0, g0, b0, a0, r1, g1, b1, a1, r2, g2, b2, a2, r3, g3, b3, a3 uint8,
+	w00, w10, w01, w11 float32,
+) (float32, float32, float32) {
+	a := float32(a0)*w00 + float32(a1)*w10 + float32(a2)*w01 + float32(a3)*w11
+	if a <= 0 {
+		return 1, 1, 1
 	}
-}
-
-// resizeSquare 把任意尺寸的图缩放到 side×side。拉伸是刻意的：模型只吃方形输入，
-// 蒙版随后按原图尺寸反向映射，两条路径用同一组比例。
-func resizeSquare(img image.Image, side int) *image.NRGBA {
-	bounds := img.Bounds()
-	sourceWidth, sourceHeight := bounds.Dx(), bounds.Dy()
-	target := image.NewNRGBA(image.Rect(0, 0, side, side))
-	if sourceWidth <= 0 || sourceHeight <= 0 {
-		return target
+	r := float32(r0)*w00 + float32(r1)*w10 + float32(r2)*w01 + float32(r3)*w11
+	g := float32(g0)*w00 + float32(g1)*w10 + float32(g2)*w01 + float32(g3)*w11
+	b := float32(b0)*w00 + float32(b1)*w10 + float32(b2)*w01 + float32(b3)*w11
+	if a >= 254.5 {
+		return min(r*(1.0/255.0), 1), min(g*(1.0/255.0), 1), min(b*(1.0/255.0), 1)
 	}
-	for y := 0; y < side; y++ {
-		// 用像素中心采样，避免把整条边压到同一个源像素上。
-		sourceY := (float64(y) + 0.5) * float64(sourceHeight) / float64(side)
-		for x := 0; x < side; x++ {
-			sourceX := (float64(x) + 0.5) * float64(sourceWidth) / float64(side)
-			target.SetNRGBA(x, y, bilinear(img, bounds.Min.X, bounds.Min.Y, sourceWidth, sourceHeight, sourceX-0.5, sourceY-0.5))
-		}
-	}
-	return target
-}
-
-// bilinear 在源图上做双线性采样。坐标以源图左上角为原点，越界处夹取边缘。
-func bilinear(img image.Image, originX, originY, width, height int, x, y float64) color.NRGBA {
-	if x < 0 {
-		x = 0
-	}
-	if y < 0 {
-		y = 0
-	}
-	maximumX := float64(width - 1)
-	maximumY := float64(height - 1)
-	if x > maximumX {
-		x = maximumX
-	}
-	if y > maximumY {
-		y = maximumY
-	}
-	x0, y0 := int(x), int(y)
-	x1, y1 := x0+1, y0+1
-	if x1 > width-1 {
-		x1 = width - 1
-	}
-	if y1 > height-1 {
-		y1 = height - 1
-	}
-	fx, fy := x-float64(x0), y-float64(y0)
-	c00 := pixelNRGBA(img, originX+x0, originY+y0)
-	c10 := pixelNRGBA(img, originX+x1, originY+y0)
-	c01 := pixelNRGBA(img, originX+x0, originY+y1)
-	c11 := pixelNRGBA(img, originX+x1, originY+y1)
-	return color.NRGBA{
-		R: lerp2(c00.R, c10.R, c01.R, c11.R, fx, fy),
-		G: lerp2(c00.G, c10.G, c01.G, c11.G, fx, fy),
-		B: lerp2(c00.B, c10.B, c01.B, c11.B, fx, fy),
-		A: lerp2(c00.A, c10.A, c01.A, c11.A, fx, fy),
-	}
-}
-
-func lerp2(a, b, c, d uint8, fx, fy float64) uint8 {
-	top := float64(a)*(1-fx) + float64(b)*fx
-	bottom := float64(c)*(1-fx) + float64(d)*fx
-	value := top*(1-fy) + bottom*fy
-	return uint8(min(math.Round(value), 255))
+	alpha := a * (1.0 / 255.0)
+	white := 1 - alpha
+	return min(r*(1.0/255.0)*alpha+white, 1), min(g*(1.0/255.0)*alpha+white, 1), min(b*(1.0/255.0)*alpha+white, 1)
 }
 
 // pixelNRGBA 以非预乘形式读一个像素。
@@ -174,7 +375,6 @@ func pixelNRGBA(img image.Image, x, y int) color.NRGBA {
 	if a == 0 {
 		return color.NRGBA{}
 	}
-	// RGBA() 返回预乘值，这里还原成非预乘，保证插值不在预乘空间里进行。
 	return color.NRGBA{
 		R: uint8(uint32(r) * 0xffff / a >> 8),
 		G: uint8(uint32(g) * 0xffff / a >> 8),
@@ -184,30 +384,29 @@ func pixelNRGBA(img image.Image, x, y int) color.NRGBA {
 }
 
 // maskFromOutput 把模型输出解成 0–255 的灰度蒙版，尺寸为 side×side。
-//
-// 取哪个平面、要不要激活，全部由规格的 Output 字段决定，而这个字段来自实测：
-// U²-Net 系列与 IsNet 系列输出已落在 [0,1]；BiRefNet-lite 输出是未激活 logits
-// （实测 [-23.3, 19.0]），必须过 sigmoid。判定错会让蒙版全黑或全白。
 func maskFromOutput(spec Spec, output []float32, side int) ([]uint8, error) {
 	plane := side * side
 	if len(output) < plane {
-		return nil, errShortOutput(len(output), plane)
+		return nil, &OutputError{Got: len(output), Want: plane}
 	}
 	mask := make([]uint8, plane)
-	switch spec.Output {
-	case OutputUnitRange:
-		for i := 0; i < plane; i++ {
-			mask[i] = unitToByte(float64(output[i]))
+	parallelRows(side, func(startY, endY int) {
+		start := startY * side
+		end := endY * side
+		switch spec.Output {
+		case OutputUnitRange:
+			for i := start; i < end; i++ {
+				mask[i] = unitToByte(float64(output[i]))
+			}
+		case OutputSigmoid:
+			for i := start; i < end; i++ {
+				mask[i] = unitToByte(1 / (1 + math.Exp(-float64(output[i]))))
+			}
 		}
-	case OutputSigmoid:
-		for i := 0; i < plane; i++ {
-			mask[i] = unitToByte(sigmoid(float64(output[i])))
-		}
-	}
+	})
 	return mask, nil
 }
 
-// unitToByte 把 0–1 的蒙版值映射到 0–255，并夹取区间。
 func unitToByte(value float64) uint8 {
 	if value <= 0 {
 		return 0
@@ -218,13 +417,6 @@ func unitToByte(value float64) uint8 {
 	return uint8(math.Round(value * 255))
 }
 
-func sigmoid(value float64) float64 { return 1 / (1 + math.Exp(-value)) }
-
-// errShortOutput 报告模型输出元素不足。
-func errShortOutput(got, want int) error {
-	return &OutputError{Got: got, Want: want}
-}
-
 // OutputError 表示模型输出与规格不符。
 type OutputError struct {
 	Got  int
@@ -232,27 +424,5 @@ type OutputError struct {
 }
 
 func (e *OutputError) Error() string {
-	return "模型输出元素数为 " + itoa(e.Got) + "，至少需要 " + itoa(e.Want)
-}
-
-func itoa(value int) string {
-	if value == 0 {
-		return "0"
-	}
-	negative := value < 0
-	if negative {
-		value = -value
-	}
-	var digits [20]byte
-	index := len(digits)
-	for value > 0 {
-		index--
-		digits[index] = byte('0' + value%10)
-		value /= 10
-	}
-	if negative {
-		index--
-		digits[index] = '-'
-	}
-	return string(digits[index:])
+	return "模型输出元素数为 " + strconv.Itoa(e.Got) + "，至少需要 " + strconv.Itoa(e.Want)
 }

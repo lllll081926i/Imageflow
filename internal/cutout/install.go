@@ -1,53 +1,20 @@
 package cutout
 
 import (
-	"archive/zip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/lllll081926i/imageflow-go/internal/netdl"
 	"github.com/lllll081926i/imageflow-go/internal/output"
 )
 
-// extractZipEntry 从压缩包里取出一个文件并原子安装到 target，返回该文件的 SHA256。
-//
-// 只按完整路径精确匹配一个条目：不解压目录、不跟随符号链接、不接受穿越路径。
-// 这是处理第三方压缩包时的最小攻击面。
 func extractZipEntry(ctx context.Context, archivePath, entryName, target string, limit int64) (string, error) {
-	archive, err := zip.OpenReader(archivePath)
-	if err != nil {
-		return "", newError(CodeEngineFailed, "压缩包无法打开：%v", err)
-	}
-	defer archive.Close()
-	var entry *zip.File
-	for _, candidate := range archive.File {
-		if candidate.Name != entryName {
-			continue
-		}
-		if entry != nil {
-			return "", newError(CodeEngineFailed, "压缩包内条目重复：%s", entryName)
-		}
-		entry = candidate
-	}
-	if entry == nil {
-		return "", newError(CodeEngineFailed, "压缩包里没有 %s", entryName)
-	}
-	if !entry.Mode().IsRegular() {
-		return "", newError(CodeEngineFailed, "压缩包条目不是普通文件：%s", entryName)
-	}
-	if entry.UncompressedSize64 == 0 || entry.UncompressedSize64 > uint64(limit) {
-		return "", newError(CodeEngineFailed, "压缩包条目大小异常：%s", entryName)
-	}
-	reader, err := entry.Open()
-	if err != nil {
-		return "", newError(CodeEngineFailed, "读取压缩包条目失败：%v", err)
-	}
-	defer reader.Close()
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return "", newError(CodeEngineMissing, "组件目录不可写：%v", err)
 	}
@@ -56,40 +23,17 @@ func extractZipEntry(ctx context.Context, archivePath, entryName, target string,
 		return "", newError(CodeEngineMissing, "组件目录不可写：%v", err)
 	}
 	stagingPath := staging.Name()
+	staging.Close()
 	defer os.Remove(stagingPath)
-	hash := sha256.New()
-	writer := io.MultiWriter(staging, hash)
-	written, copyErr := io.Copy(writer, io.LimitReader(contextReader{ctx, reader}, limit+1))
-	closeErr := staging.Close()
-	if copyErr != nil {
-		return "", newError(CodeEngineFailed, "解包失败：%v", copyErr)
+
+	written, entryHash, err := netdl.ExtractSingleZipEntry(ctx, archivePath, entryName, stagingPath, limit)
+	if err != nil {
+		return "", newError(CodeEngineFailed, "%v", err)
 	}
-	if closeErr != nil {
-		return "", newError(CodeEngineFailed, "写入失败：%v", closeErr)
-	}
-	if written > limit {
-		return "", newError(CodeEngineFailed, "压缩包条目超过 %d MiB 上限", limit>>20)
-	}
-	if written != int64(entry.UncompressedSize64) {
-		return "", newError(CodeEngineFailed, "压缩包条目大小与声明不符：%s", entryName)
-	}
-	if err := commitFile(stagingPath, target); err != nil {
+	if err := commitFile(stagingPath, target, written, entryHash); err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
-}
-
-// contextReader 在每次读取前检查取消。
-type contextReader struct {
-	ctx    context.Context
-	reader io.Reader
-}
-
-func (r contextReader) Read(buffer []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.reader.Read(buffer)
+	return entryHash, nil
 }
 
 // manifestPath 是安装清单的路径。
@@ -223,26 +167,9 @@ func Verify(modelsDir string, spec Spec) error {
 		return newError(CodeModelInvalid, "模型文件大小为 %d 字节，登记值为 %d 字节", written, limit)
 	}
 	actual := hex.EncodeToString(hash.Sum(nil))
-	if !equalFold(actual, spec.SHA256) {
+	if !strings.EqualFold(actual, spec.SHA256) {
 		return newError(CodeModelInvalid, "模型内容与登记的 SHA256 不符，拒绝运行")
 	}
 	return nil
 }
-
-// equalFold 是不引入 strings 包的最小等价实现。
-func equalFold(left, right string) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for i := 0; i < len(left); i++ {
-		a, b := left[i], right[i]
-		if a|0x20 != b|0x20 && a != b {
-			return false
-		}
-	}
-	return true
-}
-
-// 编译期确认 fmt 被引用（错误路径里用到的格式化在 newError 内）。
-var _ = fmt.Sprintf
 

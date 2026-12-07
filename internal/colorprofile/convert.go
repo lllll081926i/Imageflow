@@ -1,137 +1,271 @@
+// Package colorprofile 将 ICC、PNG 和 HDR 色彩转换到统一的 sRGB 工作空间。
 package colorprofile
 
 import (
-	"context"
+	"bytes"
+	"crypto/sha256"
+	_ "embed"
 	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
-
-	"github.com/tetratelabs/wazero/api"
 )
 
-func cmsCall(ctx context.Context, m api.Module, name string, args ...uint64) (uint64, error) {
-	f := m.ExportedFunction(name)
-	if f == nil {
-		return 0, fmt.Errorf("Little CMS 缺少函数 %s", name)
+//go:embed profiles/sRGB-v2-magic.icc
+var srgb []byte
+
+// SRGB 返回独立的标准 sRGB ICC 数据。
+func SRGB() []byte { return append([]byte(nil), srgb...) }
+
+// ToSRGB 通过 Little CMS 转换 RGB、CMYK 和灰度 ICC。
+func ToSRGB(img image.Image, profile []byte) (image.Image, error) {
+	if len(profile) == 0 {
+		return img, nil
 	}
-	result, err := f.Call(ctx, args...)
-	if err != nil {
-		return 0, fmt.Errorf("Little CMS %s：%w", name, err)
+	if len(profile) < 132 || len(profile) > 4<<20 || int(binary.BigEndian.Uint32(profile)) != len(profile) || string(profile[36:40]) != "acsp" {
+		return nil, fmt.Errorf("ICC 色彩配置无效")
 	}
-	if len(result) == 0 {
-		return 0, nil
+	switch string(profile[16:20]) {
+	case "RGB ", "CMYK", "GRAY":
+	default:
+		return nil, fmt.Errorf("无法解释 ICC 通道空间 %q", profile[16:20])
 	}
-	return result[0], nil
+	if bytes.Equal(profile, srgb) {
+		return img, nil
+	}
+	return convert(img, profile)
+}
+
+const lcmsBatchPixels = 65536
+
+func is8BitImage(img image.Image) bool {
+	switch img.(type) {
+	case *image.NRGBA, *image.RGBA, *image.YCbCr, *image.Gray, *image.CMYK:
+		return true
+	}
+	return false
 }
 
 func convert(img image.Image, profile []byte) (image.Image, error) {
-	ctx, m, cleanup, err := newLCMS()
-	if err != nil {
-		return nil, err
-	}
-	defer cleanup()
-	alloc := func(n int) (uint64, error) {
-		p, err := cmsCall(ctx, m, "malloc", uint64(n))
-		if err == nil && p == 0 {
-			err = fmt.Errorf("Little CMS 内存不足")
-		}
-		return p, err
-	}
-	ptr, err := alloc(len(profile))
-	if err != nil {
-		return nil, err
-	}
-	if !m.Memory().Write(uint32(ptr), profile) {
-		return nil, fmt.Errorf("ICC 写入超出 WASM 内存")
-	}
-	src, err := cmsCall(ctx, m, "cmsOpenProfileFromMem", ptr, uint64(len(profile)))
-	if err != nil {
-		return nil, err
-	}
-	if src == 0 {
-		return nil, fmt.Errorf("Little CMS 无法读取源 ICC")
-	}
-	dst, err := cmsCall(ctx, m, "cmsCreate_sRGBProfile")
-	if err != nil {
-		return nil, err
-	}
-	if dst == 0 {
-		return nil, fmt.Errorf("无法创建 sRGB 配置")
-	}
-	// TYPE_RGB_16 / TYPE_GRAY_16 / TYPE_CMYK_16；使用非预乘的原始通道。
-	channels, pixelType := 3, uint64(4<<16|3<<3|2)
-	switch string(profile[16:20]) {
-	case "CMYK":
-		channels, pixelType = 4, 6<<16|4<<3|2
-	case "GRAY":
-		channels, pixelType = 1, 3<<16|1<<3|2
-	}
-	if channels == 4 {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	eightBit := is8BitImage(img)
+
+	var channels int
+	var inType, outType, intent uint64
+	space := string(profile[16:20])
+	if space == "CMYK" {
 		if _, ok := img.(*image.CMYK); !ok {
 			return nil, fmt.Errorf("CMYK ICC 必须与原始 CMYK 像素匹配")
 		}
 	}
-	// 感知意图可使用只有 A2B0 的印刷配置；RGB 使用相对色度意图。
-	intent := uint64(1)
-	if channels == 4 {
-		intent = 0
+
+	if eightBit {
+		// TYPE_RGB_8 = 4<<16 | 3<<3 | 1, TYPE_GRAY_8 = 3<<16 | 1<<3 | 1, TYPE_CMYK_8 = 6<<16 | 4<<3 | 1
+		outType = 4<<16 | 3<<3 | 1
+		switch space {
+		case "CMYK":
+			channels, inType, intent = 4, 6<<16|4<<3|1, 0
+		case "GRAY":
+			channels, inType, intent = 1, 3<<16|1<<3|1, 1
+		default:
+			channels, inType, intent = 3, 4<<16|3<<3|1, 1
+		}
+	} else {
+		// 16-bit formats: TYPE_RGB_16 / TYPE_GRAY_16 / TYPE_CMYK_16
+		outType = 4<<16 | 3<<3 | 2
+		switch space {
+		case "CMYK":
+			channels, inType, intent = 4, 6<<16|4<<3|2, 0
+		case "GRAY":
+			channels, inType, intent = 1, 3<<16|1<<3|2, 1
+		default:
+			channels, inType, intent = 3, 4<<16|3<<3|2, 1
+		}
 	}
-	transform, err := cmsCall(ctx, m, "cmsCreateTransform", src, pixelType, dst, 4<<16|3<<3|2, intent, 0x2000)
-	if err != nil {
-		return nil, err
-	}
-	if transform == 0 {
-		return nil, fmt.Errorf("Little CMS 无法创建色彩转换")
-	}
-	b := img.Bounds()
-	out := image.NewNRGBA64(image.Rect(0, 0, b.Dx(), b.Dy()))
+
 	if b.Empty() {
-		return out, nil
+		return image.NewNRGBA64(image.Rect(0, 0, w, h)), nil
 	}
-	input, output := make([]byte, b.Dx()*channels*2), make([]byte, b.Dx()*6)
-	inPtr, err := alloc(len(input))
+
+	ctx, worker, release, err := acquireLCMS()
 	if err != nil {
 		return nil, err
 	}
-	outPtr, err := alloc(len(output))
+	defer release()
+
+	hash := sha256.Sum256(profile)
+	xf, err := worker.getTransform(ctx, profile, hash, inType, outType, intent)
 	if err != nil {
 		return nil, err
 	}
-	for y := 0; y < b.Dy(); y++ {
+
+	total := w * h
+	chunkPixels := min(total, lcmsBatchPixels)
+	if eightBit {
+		return convert8Bit(ctx, worker, xf, img, b, w, h, channels, chunkPixels)
+	}
+	return convert16Bit(ctx, worker, xf, img, b, w, h, channels, chunkPixels)
+}
+
+func convert8Bit(ctx contextType, wkr *lcmsWorker, xf uint64, img image.Image, b image.Rectangle, w, h, channels, chunkPixels int) (*image.NRGBA64, error) {
+	out := image.NewNRGBA64(image.Rect(0, 0, w, h))
+	inBuf := make([]byte, chunkPixels*channels)
+	if err := wkr.ensureBuffers(ctx, len(inBuf), chunkPixels*3); err != nil {
+		return nil, err
+	}
+	total := w * h
+	for start := 0; start < total; start += chunkPixels {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		for x := 0; x < b.Dx(); x++ {
-			c := straightPixel(img, b.Min.X+x, b.Min.Y+y)
-			values := [4]uint16{c.R, c.G, c.B}
-			if channels == 4 {
-				p := img.(*image.CMYK).CMYKAt(b.Min.X+x, b.Min.Y+y)
-				values = [4]uint16{uint16(p.C) * 257, uint16(p.M) * 257, uint16(p.Y) * 257, uint16(p.K) * 257}
-			}
-			if channels == 1 {
-				values[0] = color.Gray16Model.Convert(img.At(b.Min.X+x, b.Min.Y+y)).(color.Gray16).Y
-			}
-			for n := 0; n < channels; n++ {
-				binary.LittleEndian.PutUint16(input[(x*channels+n)*2:], values[n])
-			}
-			binary.BigEndian.PutUint16(out.Pix[y*out.Stride+x*8+6:], c.A)
-		}
-		if !m.Memory().Write(uint32(inPtr), input) {
+		count := min(chunkPixels, total-start)
+		fill8BitChunk(img, b, w, start, count, channels, inBuf[:count*channels], out)
+		if !wkr.m.Memory().Write(uint32(wkr.inPtr), inBuf[:count*channels]) {
 			return nil, fmt.Errorf("WASM 输入缓冲区越界")
 		}
-		if _, err := cmsCall(ctx, m, "cmsDoTransform", transform, inPtr, outPtr, uint64(b.Dx())); err != nil {
-			return nil, err
+		if _, err := wkr.doXfFn.Call(ctx, xf, wkr.inPtr, wkr.outPtr, uint64(count)); err != nil {
+			return nil, fmt.Errorf("Little CMS cmsDoTransform：%w", err)
 		}
-		data, ok := m.Memory().Read(uint32(outPtr), uint32(len(output)))
+		data, ok := wkr.m.Memory().Read(uint32(wkr.outPtr), uint32(count*3))
 		if !ok {
 			return nil, fmt.Errorf("WASM 输出缓冲区越界")
 		}
-		copy(output, data)
-		for x := 0; x < b.Dx(); x++ {
-			for n := 0; n < 3; n++ {
-				binary.BigEndian.PutUint16(out.Pix[y*out.Stride+x*8+n*2:], binary.LittleEndian.Uint16(output[x*6+n*2:]))
+		for i := 0; i < count; i++ {
+			idx := start + i
+			x, y := idx%w, idx/w
+			do := y*out.Stride + x*8
+			so := i * 3
+			r := uint16(data[so+0]) * 257
+			g := uint16(data[so+1]) * 257
+			bl := uint16(data[so+2]) * 257
+			binary.BigEndian.PutUint16(out.Pix[do+0:], r)
+			binary.BigEndian.PutUint16(out.Pix[do+2:], g)
+			binary.BigEndian.PutUint16(out.Pix[do+4:], bl)
+		}
+	}
+	return out, nil
+}
+
+func fill8BitChunk(img image.Image, b image.Rectangle, w, start, count, channels int, inBuf []byte, out *image.NRGBA64) {
+	switch s := img.(type) {
+	case *image.NRGBA:
+		for i := 0; i < count; i++ {
+			idx := start + i
+			x, y := idx%w, idx/w
+			so := s.PixOffset(b.Min.X+x, b.Min.Y+y)
+			binary.BigEndian.PutUint16(out.Pix[y*out.Stride+x*8+6:], uint16(s.Pix[so+3])*257)
+			if channels == 1 {
+				inBuf[i] = uint8((77*int(s.Pix[so+0]) + 150*int(s.Pix[so+1]) + 29*int(s.Pix[so+2]) + 128) >> 8)
+			} else {
+				bi := i * 3
+				inBuf[bi+0], inBuf[bi+1], inBuf[bi+2] = s.Pix[so+0], s.Pix[so+1], s.Pix[so+2]
 			}
+		}
+	case *image.RGBA:
+		for i := 0; i < count; i++ {
+			idx := start + i
+			x, y := idx%w, idx/w
+			so := s.PixOffset(b.Min.X+x, b.Min.Y+y)
+			r, g, bl, a := s.Pix[so+0], s.Pix[so+1], s.Pix[so+2], s.Pix[so+3]
+			if a > 0 && a < 255 {
+				ia := uint32(a)
+				r = uint8(min(255, (uint32(r)*255+ia/2)/ia))
+				g = uint8(min(255, (uint32(g)*255+ia/2)/ia))
+				bl = uint8(min(255, (uint32(bl)*255+ia/2)/ia))
+			}
+			binary.BigEndian.PutUint16(out.Pix[y*out.Stride+x*8+6:], uint16(a)*257)
+			if channels == 1 {
+				inBuf[i] = uint8((77*int(r) + 150*int(g) + 29*int(bl) + 128) >> 8)
+			} else {
+				bi := i * 3
+				inBuf[bi+0], inBuf[bi+1], inBuf[bi+2] = r, g, bl
+			}
+		}
+	case *image.YCbCr:
+		for i := 0; i < count; i++ {
+			idx := start + i
+			x, y := idx%w, idx/w
+			sx, sy := b.Min.X+x, b.Min.Y+y
+			r, g, bl := color.YCbCrToRGB(s.Y[s.YOffset(sx, sy)], s.Cb[s.COffset(sx, sy)], s.Cr[s.COffset(sx, sy)])
+			binary.BigEndian.PutUint16(out.Pix[y*out.Stride+x*8+6:], 65535)
+			if channels == 1 {
+				inBuf[i] = uint8((77*int(r) + 150*int(g) + 29*int(bl) + 128) >> 8)
+			} else {
+				bi := i * 3
+				inBuf[bi+0], inBuf[bi+1], inBuf[bi+2] = r, g, bl
+			}
+		}
+	case *image.Gray:
+		for i := 0; i < count; i++ {
+			idx := start + i
+			x, y := idx%w, idx/w
+			v := s.Pix[s.PixOffset(b.Min.X+x, b.Min.Y+y)]
+			binary.BigEndian.PutUint16(out.Pix[y*out.Stride+x*8+6:], 65535)
+			if channels == 1 {
+				inBuf[i] = v
+			} else {
+				bi := i * 3
+				inBuf[bi+0], inBuf[bi+1], inBuf[bi+2] = v, v, v
+			}
+		}
+	case *image.CMYK:
+		for i := 0; i < count; i++ {
+			idx := start + i
+			x, y := idx%w, idx/w
+			so := s.PixOffset(b.Min.X+x, b.Min.Y+y)
+			binary.BigEndian.PutUint16(out.Pix[y*out.Stride+x*8+6:], 65535)
+			bi := i * 4
+			inBuf[bi+0], inBuf[bi+1], inBuf[bi+2], inBuf[bi+3] = s.Pix[so+0], s.Pix[so+1], s.Pix[so+2], s.Pix[so+3]
+		}
+	}
+}
+
+func convert16Bit(ctx contextType, wkr *lcmsWorker, xf uint64, img image.Image, b image.Rectangle, w, h, channels, chunkPixels int) (*image.NRGBA64, error) {
+	out := image.NewNRGBA64(image.Rect(0, 0, w, h))
+	inBuf := make([]byte, chunkPixels*channels*2)
+	if err := wkr.ensureBuffers(ctx, len(inBuf), chunkPixels*6); err != nil {
+		return nil, err
+	}
+	total := w * h
+	for start := 0; start < total; start += chunkPixels {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		count := min(chunkPixels, total-start)
+		for i := 0; i < count; i++ {
+			idx := start + i
+			x, y := idx%w, idx/w
+			c := straightPixel(img, b.Min.X+x, b.Min.Y+y)
+			binary.BigEndian.PutUint16(out.Pix[y*out.Stride+x*8+6:], c.A)
+			if channels == 1 {
+				gy := color.Gray16Model.Convert(img.At(b.Min.X+x, b.Min.Y+y)).(color.Gray16).Y
+				binary.LittleEndian.PutUint16(inBuf[i*2:], gy)
+			} else {
+				bi := i * 6
+				binary.LittleEndian.PutUint16(inBuf[bi+0:], c.R)
+				binary.LittleEndian.PutUint16(inBuf[bi+2:], c.G)
+				binary.LittleEndian.PutUint16(inBuf[bi+4:], c.B)
+			}
+		}
+		if !wkr.m.Memory().Write(uint32(wkr.inPtr), inBuf[:count*channels*2]) {
+			return nil, fmt.Errorf("WASM 输入缓冲区越界")
+		}
+		if _, err := wkr.doXfFn.Call(ctx, xf, wkr.inPtr, wkr.outPtr, uint64(count)); err != nil {
+			return nil, fmt.Errorf("Little CMS cmsDoTransform：%w", err)
+		}
+		data, ok := wkr.m.Memory().Read(uint32(wkr.outPtr), uint32(count*6))
+		if !ok {
+			return nil, fmt.Errorf("WASM 输出缓冲区越界")
+		}
+		for i := 0; i < count; i++ {
+			idx := start + i
+			x, y := idx%w, idx/w
+			do := y*out.Stride + x*8
+			so := i * 6
+			out.Pix[do+0], out.Pix[do+1] = data[so+1], data[so+0]
+			out.Pix[do+2], out.Pix[do+3] = data[so+3], data[so+2]
+			out.Pix[do+4], out.Pix[do+5] = data[so+5], data[so+4]
 		}
 	}
 	return out, nil

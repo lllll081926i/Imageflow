@@ -1,127 +1,142 @@
 package engine
 
-// compare.go is the shared image-comparison and analysis core.
-//
-// Three operations live here because they read the same pixels and must agree on
-// how they normalise them: a difference map, the PSNR/SSIM metrics, and the
-// histograms of the analysis page. The metrics refuse to compute when the two
-// images cannot be put into correspondence, instead of returning a number that
-// looks authoritative.
-
 import (
 	"fmt"
 	"image"
 	"image/color"
 	"math"
+	"sync"
 )
 
-// AlignMode names how two images of different sizes are put into correspondence.
 type AlignMode string
 
 const (
-	// AlignNone means "as is": metrics are only computable for equal sizes.
-	AlignNone AlignMode = "none"
-	// AlignStretch resamples the result onto the reference size, ignoring the
-	// aspect difference.
+	AlignNone    AlignMode = "none"
 	AlignStretch AlignMode = "stretch"
-	// AlignFitLetterboxes the result into the reference size, keeping the aspect
-	// ratio, and compares only the overlapping area.
-	AlignFit AlignMode = "fit"
+	AlignFit     AlignMode = "fit"
 )
 
-// CompareRequest describes one comparison.
 type CompareRequest struct {
 	Reference image.Image
 	Result    image.Image
-	// Align is how a size mismatch is resolved. Empty means AlignNone.
-	Align AlignMode
+	Align     AlignMode
 }
 
-// CompareResult carries the metrics and the reason a metric is unavailable.
 type CompareResult struct {
-	Width, Height int
-	Align         AlignMode
-	// Computable is false when the images cannot be compared under the requested
-	// alignment; the UI then shows "不可计算" with Reason.
-	Computable bool
-	Reason     string
-	// PSNR in dB; +Inf when the images are identical.
-	PSNR float64
-	// SSIM in -1..1, 1 meaning identical.
-	SSIM float64
-	// MaxChannelDelta is the largest per-channel absolute difference found.
+	Width, Height   int
+	Align           AlignMode
+	Computable      bool
+	Reason          string
+	PSNR            float64
+	SSIM            float64
 	MaxChannelDelta int
-	// MeanDelta is the mean per-channel absolute difference.
-	MeanDelta float64
+	MeanDelta       float64
 }
 
-// Compare computes the difference metrics of two images.
-func Compare(req CompareRequest) CompareResult {
+type preparedCompare struct {
+	refFull *image.NRGBA
+	resFull *image.NRGBA
+	ref     *image.NRGBA
+	res     *image.NRGBA
+	resMeta CompareResult
+}
+
+func prepareCompare(req CompareRequest) preparedCompare {
 	align := req.Align
 	if align == "" {
 		align = AlignNone
 	}
 	if req.Reference == nil || req.Result == nil {
-		return CompareResult{Align: align, Reason: "缺少参考图或结果图"}
+		return preparedCompare{resMeta: CompareResult{Align: align, Reason: "缺少参考图或结果图"}}
 	}
-	ref := toNRGBA(req.Reference)
-	res := toNRGBA(req.Result)
+	ref := asNRGBA(req.Reference)
+	res := asNRGBA(req.Result)
 	rb, sb := ref.Bounds(), res.Bounds()
 	if rb.Empty() || sb.Empty() {
-		return CompareResult{Align: align, Reason: "图像为空"}
+		return preparedCompare{resMeta: CompareResult{Align: align, Reason: "图像为空"}}
 	}
+	refFull := ref
+	resFull := res
 	if rb.Dx() != sb.Dx() || rb.Dy() != sb.Dy() {
 		switch align {
 		case AlignNone:
-			return CompareResult{
-				Width: ref.Bounds().Dx(), Height: ref.Bounds().Dy(), Align: align,
+			return preparedCompare{resMeta: CompareResult{
+				Width: rb.Dx(), Height: rb.Dy(), Align: align,
 				Reason: fmt.Sprintf("尺寸不同（%d×%d 与 %d×%d），未指定对齐方式时不计算指标",
 					rb.Dx(), rb.Dy(), sb.Dx(), sb.Dy()),
-			}
+			}}
 		case AlignStretch, AlignFit:
 			res = resampleLike(res, rb.Dx(), rb.Dy(), align)
+			resFull = res
 			if align == AlignFit {
-				scale := math.Min(float64(rb.Dx())/float64(sb.Dx()), float64(rb.Dy())/float64(sb.Dy()))
-				width := maxInt(1, int(float64(sb.Dx())*scale+0.5))
-				height := maxInt(1, int(float64(sb.Dy())*scale+0.5))
+				scale := min(float64(rb.Dx())/float64(sb.Dx()), float64(rb.Dy())/float64(sb.Dy()))
+				width := max(1, int(float64(sb.Dx())*scale+0.5))
+				height := max(1, int(float64(sb.Dy())*scale+0.5))
 				left, top := (rb.Dx()-width)/2, (rb.Dy()-height)/2
 				region := image.Rect(left, top, left+width, top+height)
-				ref = toNRGBA(ref.SubImage(region))
-				res = toNRGBA(res.SubImage(region))
+				ref = asNRGBA(ref.SubImage(region))
+				res = asNRGBA(res.SubImage(region))
 				rb = ref.Bounds()
 			}
 		default:
-			return CompareResult{Align: align, Reason: "未知的对齐方式"}
+			return preparedCompare{resMeta: CompareResult{Align: align, Reason: "未知的对齐方式"}}
 		}
 	}
-	out := CompareResult{Width: rb.Dx(), Height: rb.Dy(), Align: align, Computable: true}
 	w, h := rb.Dx(), rb.Dy()
 	if w == 0 || h == 0 {
-		out.Computable = false
-		out.Reason = "图像为空"
+		return preparedCompare{resMeta: CompareResult{Width: w, Height: h, Align: align, Reason: "图像为空"}}
+	}
+	return preparedCompare{
+		refFull: refFull,
+		resFull: resFull,
+		ref:     ref,
+		res:     res,
+		resMeta: CompareResult{Width: w, Height: h, Align: align, Computable: true},
+	}
+}
+
+func comparePrepared(p preparedCompare) CompareResult {
+	out := p.resMeta
+	if !out.Computable {
 		return out
 	}
-	var sumSq float64
-	var sumAbs float64
+	w, h := out.Width, out.Height
+	ref, res := p.ref, p.res
+
+	var mu sync.Mutex
+	var sumSq, sumAbs float64
 	maxDelta := 0
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			a := ref.NRGBAAt(x, y)
-			b := res.NRGBAAt(x, y)
-			for _, pair := range [3][2]uint8{{a.R, b.R}, {a.G, b.G}, {a.B, b.B}} {
-				d := int(pair[0]) - int(pair[1])
-				ad := d
-				if ad < 0 {
-					ad = -ad
+	parallelRows(h, w*h, func(y0, y1 int) {
+		var lSq, lAbs float64
+		lMax := 0
+		for y := y0; y < y1; y++ {
+			ar := ref.Pix[y*ref.Stride:]
+			br := res.Pix[y*res.Stride:]
+			for x := 0; x < w; x++ {
+				o := x * 4
+				for ch := 0; ch < 3; ch++ {
+					d := int(ar[o+ch]) - int(br[o+ch])
+					ad := d
+					if ad < 0 {
+						ad = -ad
+					}
+					if ad > lMax {
+						lMax = ad
+					}
+					lAbs += float64(ad)
+					lSq += float64(d * d)
 				}
-				if ad > maxDelta {
-					maxDelta = ad
-				}
-				sumAbs += float64(ad)
-				sumSq += float64(d) * float64(d)
 			}
 		}
-	}
+		mu.Lock()
+		sumSq += lSq
+		sumAbs += lAbs
+		if lMax > maxDelta {
+			maxDelta = lMax
+		}
+		mu.Unlock()
+	})
+
 	n := float64(w * h * 3)
 	mse := sumSq / n
 	out.MaxChannelDelta = maxDelta
@@ -135,7 +150,10 @@ func Compare(req CompareRequest) CompareResult {
 	return out
 }
 
-// SSIMUnavailable explains why a metric is missing, for the UI's hint line.
+func Compare(req CompareRequest) CompareResult {
+	return comparePrepared(prepareCompare(req))
+}
+
 func (r CompareResult) SSIMUnavailable() string {
 	if r.Computable {
 		return ""
@@ -143,64 +161,64 @@ func (r CompareResult) SSIMUnavailable() string {
 	return r.Reason
 }
 
-// ssim computes the mean structural similarity over a sliding 8×8 window with
-// the standard constants for 8-bit data.
 func ssim(a, b *image.NRGBA) float64 {
 	w, h := a.Bounds().Dx(), a.Bounds().Dy()
 	const win = 8
-	const c1 = 6.5025  // (0.01*255)^2
-	const c2 = 58.5225 // (0.03*255)^2
+	if w < win || h < win {
+		return ssimWindow(a, b, 0, 0, w, h)
+	}
+	ny := h / win
+	nx := w / win
+	var mu sync.Mutex
 	var total float64
-	var windows int
-	for oy := 0; oy+win <= h; oy += win {
-		for ox := 0; ox+win <= w; ox += win {
-			var sumA, sumB, sumAA, sumBB, sumAB float64
-			for y := oy; y < oy+win; y++ {
-				for x := ox; x < ox+win; x++ {
-					va := lumaOf(a.NRGBAAt(x, y))
-					vb := lumaOf(b.NRGBAAt(x, y))
-					sumA += va
-					sumB += vb
-					sumAA += va * va
-					sumBB += vb * vb
-					sumAB += va * vb
+	windows := 0
+	parallelRows(ny, w*h, func(wy0, wy1 int) {
+		var lt float64
+		lw := 0
+		for wy := wy0; wy < wy1; wy++ {
+			oy := wy * win
+			for wx := 0; wx < nx; wx++ {
+				ox := wx * win
+				v, ok := ssimWindowOK(a, b, ox, oy, win, win)
+				if ok {
+					lt += v
+					lw++
 				}
 			}
-			n := float64(win * win)
-			meanA := sumA / n
-			meanB := sumB / n
-			varA := sumAA/n - meanA*meanA
-			varB := sumBB/n - meanB*meanB
-			cov := sumAB/n - meanA*meanB
-			num := (2*meanA*meanB + c1) * (2*cov + c2)
-			den := (meanA*meanA + meanB*meanB + c1) * (varA + varB + c2)
-			if den != 0 {
-				total += num / den
-				windows++
-			}
 		}
-	}
+		mu.Lock()
+		total += lt
+		windows += lw
+		mu.Unlock()
+	})
 	if windows == 0 {
-		// A picture smaller than one window: fall back to the whole-image form so
-		// the page still gets a meaningful number for a tiny preview.
-		return ssimWhole(a, b)
+		return ssimWindow(a, b, 0, 0, w, h)
 	}
 	return total / float64(windows)
 }
 
-// ssimWhole is the single-window form used for images smaller than 8×8.
-func ssimWhole(a, b *image.NRGBA) float64 {
-	w, h := a.Bounds().Dx(), a.Bounds().Dy()
-	if w == 0 || h == 0 {
-		return 0
+func ssimWindow(a, b *image.NRGBA, ox, oy, ww, wh int) float64 {
+	v, ok := ssimWindowOK(a, b, ox, oy, ww, wh)
+	if !ok {
+		return 1
+	}
+	return v
+}
+
+func ssimWindowOK(a, b *image.NRGBA, ox, oy, ww, wh int) (float64, bool) {
+	if ww <= 0 || wh <= 0 {
+		return 0, false
 	}
 	const c1 = 6.5025
 	const c2 = 58.5225
 	var sumA, sumB, sumAA, sumBB, sumAB float64
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			va := lumaOf(a.NRGBAAt(x, y))
-			vb := lumaOf(b.NRGBAAt(x, y))
+	for y := oy; y < oy+wh; y++ {
+		ar := a.Pix[y*a.Stride+ox*4:]
+		br := b.Pix[y*b.Stride+ox*4:]
+		for x := 0; x < ww; x++ {
+			o := x * 4
+			va := 0.299*float64(ar[o+0]) + 0.587*float64(ar[o+1]) + 0.114*float64(ar[o+2])
+			vb := 0.299*float64(br[o+0]) + 0.587*float64(br[o+1]) + 0.114*float64(br[o+2])
 			sumA += va
 			sumB += vb
 			sumAA += va * va
@@ -208,7 +226,7 @@ func ssimWhole(a, b *image.NRGBA) float64 {
 			sumAB += va * vb
 		}
 	}
-	n := float64(w * h)
+	n := float64(ww * wh)
 	meanA, meanB := sumA/n, sumB/n
 	varA := sumAA/n - meanA*meanA
 	varB := sumBB/n - meanB*meanB
@@ -216,148 +234,132 @@ func ssimWhole(a, b *image.NRGBA) float64 {
 	num := (2*meanA*meanB + c1) * (2*cov + c2)
 	den := (meanA*meanA + meanB*meanB + c1) * (varA + varB + c2)
 	if den == 0 {
-		return 1
+		return 0, false
 	}
-	return num / den
+	return num / den, true
 }
 
-// lumaOf is the BT.601 luma the metrics use.
 func lumaOf(c color.NRGBA) float64 {
 	return 0.299*float64(c.R) + 0.587*float64(c.G) + 0.114*float64(c.B)
 }
 
-// DiffImage renders the absolute difference, amplified by Gain so a small loss is
-// visible. A gain of 1 shows the raw difference.
 func DiffImage(req CompareRequest, gain float64) (image.Image, CompareResult) {
-	res := Compare(req)
+	prep := prepareCompare(req)
+	res := comparePrepared(prep)
 	if !res.Computable {
 		return nil, res
-	}
-	ref := toNRGBA(req.Reference)
-	other := toNRGBA(req.Result)
-	if ref.Bounds().Dx() != other.Bounds().Dx() || ref.Bounds().Dy() != other.Bounds().Dy() {
-		other = resampleLike(other, ref.Bounds().Dx(), ref.Bounds().Dy(), res.Align)
 	}
 	if gain <= 0 {
 		gain = 1
 	}
+	ref, other := prep.refFull, prep.resFull
 	w, h := ref.Bounds().Dx(), ref.Bounds().Dy()
 	out := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			a := ref.NRGBAAt(x, y)
-			b := other.NRGBAAt(x, y)
-			diff := func(p, q uint8) uint8 {
-				d := float64(p) - float64(q)
-				if d < 0 {
-					d = -d
+	parallelRows(h, w*h, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			ar := ref.Pix[y*ref.Stride:]
+			br := other.Pix[y*other.Stride:]
+			dr := out.Pix[y*out.Stride:]
+			for x := 0; x < w; x++ {
+				o := x * 4
+				for ch := 0; ch < 3; ch++ {
+					d := int(ar[o+ch]) - int(br[o+ch])
+					if d < 0 {
+						d = -d
+					}
+					dr[o+ch] = clampTo8(float64(d) * gain)
 				}
-				return clampTo8(d * gain)
+				dr[o+3] = 255
 			}
-			out.SetNRGBA(x, y, color.NRGBA{
-				R: diff(a.R, b.R), G: diff(a.G, b.G), B: diff(a.B, b.B), A: 255,
-			})
 		}
-	}
+	})
 	return out, res
 }
 
-// HeatmapImage renders the difference as a heat map: black where the images agree,
-// red where they differ most.
 func HeatmapImage(req CompareRequest) (image.Image, CompareResult) {
-	res := Compare(req)
+	prep := prepareCompare(req)
+	res := comparePrepared(prep)
 	if !res.Computable {
 		return nil, res
 	}
-	ref := toNRGBA(req.Reference)
-	other := toNRGBA(req.Result)
-	if ref.Bounds().Dx() != other.Bounds().Dx() || ref.Bounds().Dy() != other.Bounds().Dy() {
-		other = resampleLike(other, ref.Bounds().Dx(), ref.Bounds().Dy(), res.Align)
-	}
+	ref, other := prep.refFull, prep.resFull
 	w, h := ref.Bounds().Dx(), ref.Bounds().Dy()
 	out := image.NewNRGBA(image.Rect(0, 0, w, h))
-	// Normalise against the largest difference found, so a barely-visible change
-	// is still visible; the caller is told the scale through the result's
-	// MaxChannelDelta.
-	scale := float64(res.MaxChannelDelta)
-	if scale <= 0 {
-		scale = 1
-	}
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			a := ref.NRGBAAt(x, y)
-			b := other.NRGBAAt(x, y)
-			var sum float64
-			for _, pair := range [3][2]uint8{{a.R, b.R}, {a.G, b.G}, {a.B, b.B}} {
-				d := float64(pair[0]) - float64(pair[1])
-				if d < 0 {
-					d = -d
+	scale := float64(max(1, res.MaxChannelDelta))
+	invScale := 1 / (3 * scale)
+	parallelRows(h, w*h, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			ar := ref.Pix[y*ref.Stride:]
+			br := other.Pix[y*other.Stride:]
+			dr := out.Pix[y*out.Stride:]
+			for x := 0; x < w; x++ {
+				o := x * 4
+				d0 := int(ar[o+0]) - int(br[o+0])
+				d1 := int(ar[o+1]) - int(br[o+1])
+				d2 := int(ar[o+2]) - int(br[o+2])
+				if d0 < 0 {
+					d0 = -d0
 				}
-				sum += d
+				if d1 < 0 {
+					d1 = -d1
+				}
+				if d2 < 0 {
+					d2 = -d2
+				}
+				t := clampF(float64(d0+d1+d2)*invScale, 0, 1)
+				dr[o+0] = clampTo8(255 * min(1.0, t*2))
+				dr[o+1] = clampTo8(255 * max(0.0, t*2-1))
+				dr[o+2] = 0
+				dr[o+3] = 255
 			}
-			t := sum / 3 / scale
-			t = clampF(t, 0, 1)
-			out.SetNRGBA(x, y, color.NRGBA{
-				R: clampTo8(255 * math.Min(1, t*2)),
-				G: clampTo8(255 * math.Max(0, t*2-1)),
-				B: 0,
-				A: 255,
-			})
 		}
-	}
+	})
 	return out, res
 }
 
-// toNRGBA normalises any image into a copy at the origin. Working on a copy keeps
-// the metrics independent of the caller's image type and of its origin.
-func toNRGBA(src image.Image) *image.NRGBA {
-	if n, ok := src.(*image.NRGBA); ok && n.Bounds().Min == (image.Point{}) {
-		return n
-	}
-	b := src.Bounds()
-	dst := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
-	for y := 0; y < b.Dy(); y++ {
-		for x := 0; x < b.Dx(); x++ {
-			dst.SetNRGBA(x, y, color.NRGBAModel.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA))
-		}
-	}
-	return dst
-}
-
-// resampleLike scales src to the requested size under the given alignment.
 func resampleLike(src *image.NRGBA, w, h int, align AlignMode) *image.NRGBA {
 	if align == AlignFit {
-		// Keep the aspect ratio and centre the result inside the target box.
 		sw, sh := src.Bounds().Dx(), src.Bounds().Dy()
-		scale := math.Min(float64(w)/float64(sw), float64(h)/float64(sh))
-		tw, th := maxInt(1, int(float64(sw)*scale+0.5)), maxInt(1, int(float64(sh)*scale+0.5))
+		scale := min(float64(w)/float64(sw), float64(h)/float64(sh))
+		tw, th := max(1, int(float64(sw)*scale+0.5)), max(1, int(float64(sh)*scale+0.5))
 		fitted := resizeNearest(src, tw, th)
 		out := image.NewNRGBA(image.Rect(0, 0, w, h))
 		dx, dy := (w-tw)/2, (h-th)/2
+		rowBytes := tw * 4
 		for y := 0; y < th; y++ {
-			for x := 0; x < tw; x++ {
-				out.SetNRGBA(dx+x, dy+y, fitted.NRGBAAt(x, y))
-			}
+			so := y * fitted.Stride
+			do := (dy+y)*out.Stride + dx*4
+			copy(out.Pix[do:do+rowBytes], fitted.Pix[so:so+rowBytes])
 		}
 		return out
 	}
 	return resizeNearest(src, w, h)
 }
 
-// resizeNearest is a nearest-neighbour resample: the comparison must not add its
-// own smoothing to the numbers it reports.
 func resizeNearest(src *image.NRGBA, w, h int) *image.NRGBA {
 	sw, sh := src.Bounds().Dx(), src.Bounds().Dy()
 	if sw == 0 || sh == 0 || w < 1 || h < 1 {
-		return image.NewNRGBA(image.Rect(0, 0, maxInt(w, 1), maxInt(h, 1)))
+		return image.NewNRGBA(image.Rect(0, 0, max(w, 1), max(h, 1)))
 	}
 	out := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		sy := y * sh / h
-		for x := 0; x < w; x++ {
-			sx := x * sw / w
-			out.SetNRGBA(x, y, src.NRGBAAt(sx, sy))
-		}
+	xIdx := make([]int, w)
+	for x := 0; x < w; x++ {
+		xIdx[x] = (x * sw / w) * 4
 	}
+	parallelRows(h, w*h, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			sy := y * sh / h
+			sr := src.Pix[sy*src.Stride:]
+			dr := out.Pix[y*out.Stride:]
+			for x := 0; x < w; x++ {
+				so := xIdx[x]
+				do := x * 4
+				dr[do+0] = sr[so+0]
+				dr[do+1] = sr[so+1]
+				dr[do+2] = sr[so+2]
+				dr[do+3] = sr[so+3]
+			}
+		}
+	})
 	return out
 }

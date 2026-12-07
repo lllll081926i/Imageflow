@@ -224,13 +224,9 @@ func loadMP4(ctx context.Context, path string, fps, outW, outH int) (*Animation,
 		}
 		rgba := image.NewRGBA(image.Rect(0, 0, width, height))
 		picture.ToRGBA(rgba)
-		// Picture 是带引用计数的池化对象，不释放会让整段视频的解码缓冲都留到
-		// 函数返回。
 		picture.Release()
-		// Animation 的其它来源都是 NRGBA；统一成同一种像素格式，后续的缩放、
-		// 调色板与编码就不必再分支。
-		nrgba := image.NewNRGBA(image.Rect(0, 0, width, height))
-		copy(nrgba.Pix, rgba.Pix)
+		// H.264 frames are always opaque (A=255), so RGBA and NRGBA share identical bytes.
+		nrgba := &image.NRGBA{Pix: rgba.Pix, Stride: rgba.Stride, Rect: rgba.Rect}
 		out.Frames = append(out.Frames, Frame{Image: nrgba})
 		if len(out.Frames) >= maxFrames {
 			break

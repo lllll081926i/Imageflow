@@ -1,6 +1,9 @@
 package onnxrt
 
 import (
+	"context"
+	"runtime"
+	"slices"
 	"sync"
 	"unsafe"
 )
@@ -17,11 +20,12 @@ type Session struct {
 	inputDims  []int64
 	outputDims []int64
 	inputRank  int
-	// signature 是唯一的输入名与输出名，按 C 字符串UTF-8 直接保存一份。
-	// ORT 分配器返回的指针只在会话存活期间有效，而 Run 每次都要用；保存副本
-	// 可以把这份生命周期依赖降到只剩会话本身。
-	inputNameText  []byte
-	outputNameText []byte
+
+	// 复用的输入/输出 OrtValue 张量及其对应形状，避免每次推理反复 CreateTensorAsOrtValue / ReleaseValue。
+	inputTensor  uintptr
+	outputTensor uintptr
+	cachedInDims []int64
+	cachedOutDim []int64
 
 	mu     sync.Mutex
 	closed bool
@@ -113,38 +117,27 @@ func (s *Session) readSignature() error {
 	if *outputCount < 1 {
 		return newError(CodeModelFailed, "模型没有输出")
 	}
-	name, dims, err := s.tensorSignature(0, true)
+	inName, dims, err := s.tensorSignature(0, true)
 	if err != nil {
 		return err
 	}
-	s.inputNameText, s.inputDims = name, dims
-	name, dims, err = s.tensorSignature(0, false)
+	s.inputDims = dims
+	outName, dims, err := s.tensorSignature(0, false)
 	if err != nil {
 		return err
 	}
-	s.outputNameText, s.outputDims = name, dims
+	s.outputDims = dims
 	s.inputRank = len(s.inputDims)
 	if s.inputRank != 4 {
 		return newError(CodeModelFailed, "模型输入秩为 %d，只支持 NCHW 四维输入", s.inputRank)
 	}
-	// 名称副本只用于拼一个 NUL 结尾的 C 字符串；拼完就可以丢掉原 slice，否则每个
-	// 会话都会多持有两份字节切片（只有一个模型时无关紧要，缓存里堆三四个就有意义了）。
-	s.inputName = cStringPtr(cStringHead(s.inputNameText))
-	s.outputName = cStringPtr(cStringHead(s.outputNameText))
-	s.inputNameText, s.outputNameText = nil, nil
+	s.inputName = cStringPtr(inName)
+	s.outputName = cStringPtr(outName)
 	return nil
 }
 
-// cStringHead 去掉末尾的 NUL，供 cStringPtr 重新拼一个。
-func cStringHead(data []byte) string {
-	if n := len(data); n > 0 && data[n-1] == 0 {
-		return string(data[:n-1])
-	}
-	return string(data)
-}
-
-// tensorSignature 读出第 index 个输入或输出名与形状，名称以 NUL 结尾的副本返回。
-func (s *Session) tensorSignature(index int, input bool) ([]byte, []int64, error) {
+// tensorSignature 读出第 index 个输入或输出名与形状，并用默认分配器释放 C 字符串避免泄漏。
+func (s *Session) tensorSignature(index int, input bool) (string, []int64, error) {
 	rt := s.rt
 	scope := newArena()
 	defer releaseArena(scope)
@@ -156,33 +149,34 @@ func (s *Session) tensorSignature(index int, input bool) ([]byte, []int64, error
 	status := call(apiField(rt.api, nameFn), s.handle, uintptr(index),
 		*rt.allocator, scope.out(nameBox))
 	if err := rt.statusError(status, "读取张量名失败"); err != nil {
-		return nil, nil, err
+		return "", nil, err
 	}
-	// 立刻复制一份 NUL 结尾的文本：C 侧指针只保证在会话存活期间有效，而后续
-	// 读取形状可能再次分配内存。
-	name := append([]byte(cString(*nameBox)), 0)
+	name := cString(*nameBox)
+	if *nameBox != nil {
+		_ = rt.statusError(call(apiField(rt.api, idxAllocatorFree), *rt.allocator, uintptr(unsafe.Pointer(*nameBox))), "")
+	}
 	typeInfo := new(uintptr)
 	status = call(apiField(rt.api, typeFn), s.handle, uintptr(index), scope.out(typeInfo))
 	if err := rt.statusError(status, "读取张量类型失败"); err != nil {
-		return nil, nil, err
+		return "", nil, err
 	}
 	defer call(apiField(rt.api, idxReleaseTypeInfo), *typeInfo)
 	shapeInfo := new(uintptr)
 	status = call(apiField(rt.api, idxCastTypeInfoToTensor), *typeInfo, scope.out(shapeInfo))
 	if err := rt.statusError(status, "张量不是稠密张量"); err != nil {
-		return nil, nil, err
+		return "", nil, err
 	}
 	// CastTypeInfoToTensorInfo 返回的是 OrtTypeInfo 内部的指针，不单独释放。
 	rank := new(uint64)
 	status = call(apiField(rt.api, idxGetDimensionsCount), *shapeInfo, scope.out(rank))
 	if err := rt.statusError(status, "读取张量秩失败"); err != nil {
-		return nil, nil, err
+		return "", nil, err
 	}
 	dims, pointer := scope.int64Buffer(int(*rank))
 	if *rank > 0 {
 		status = call(apiField(rt.api, idxGetDimensions), *shapeInfo, pointer, uintptr(*rank))
 		if err := rt.statusError(status, "读取张量形状失败"); err != nil {
-			return nil, nil, err
+			return "", nil, err
 		}
 	}
 	return name, append([]int64(nil), dims...), nil
@@ -202,10 +196,15 @@ func (s *Session) Info() ModelInfo {
 }
 
 // Run 用给定的 NCHW 浮点输入跑一次推理，返回输出张量。
-//
-// 输入长度必须等于形状声明的元素数。形状由调用方给出，这样同一个会话既能跑模型
-// 固定的 320×320，也能跑更小的局部裁切。
 func (s *Session) Run(input []float32, dims []int64) ([]float32, []int64, error) {
+	return s.RunContext(context.Background(), input, dims)
+}
+
+// RunContext 运行一次支持取消的推理。当 ctx 可取消且被触发时通过 RunOptionsSetTerminate 终止 ORT 推理。
+func (s *Session) RunContext(ctx context.Context, input []float32, dims []int64) ([]float32, []int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, newError(CodeCancelled, "已取消")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -227,21 +226,15 @@ func (s *Session) Run(input []float32, dims []int64) ([]float32, []int64, error)
 			"输入元素数为 %d，与形状 %v 要求的 %d 不一致", len(input), dims, expected)
 	}
 
-	// 一次推理期间交给 C 的全部内存都由 arena 持有，直到 Run 返回。
 	scope := newArena()
 	defer releaseArena(scope)
 
-	// 先临时用 probe 的写法验证张量构造：dims 与 outDims 都复制到独立 slice。
 	outDims := s.expectedOutputDims(dims)
-	inputTensor := new(uintptr)
-	status := call(apiField(rt.api, idxCreateTensorAsValue), *rt.allocator,
-		scope.int64s(dims), uintptr(len(dims)), 1, scope.out(inputTensor))
-	if err := rt.statusError(status, "创建输入张量失败"); err != nil {
+	if err := s.ensureTensors(scope, dims, outDims); err != nil {
 		return nil, nil, err
 	}
-	defer call(apiField(rt.api, idxReleaseValue), *inputTensor)
 	dataPointer := new(unsafe.Pointer)
-	status = call(apiField(rt.api, idxGetTensorMutableData), *inputTensor, scope.out(dataPointer))
+	status := call(apiField(rt.api, idxGetTensorMutableData), s.inputTensor, scope.out(dataPointer))
 	if err := rt.statusError(status, "获取输入缓冲失败"); err != nil {
 		return nil, nil, err
 	}
@@ -249,29 +242,55 @@ func (s *Session) Run(input []float32, dims []int64) ([]float32, []int64, error)
 		copy(unsafe.Slice((*float32)(*dataPointer), len(input)), input)
 	}
 
-	// 输出张量同样先由 ORT 分配，Run 会就地写入。
-	outputTensor := new(uintptr)
-	status = call(apiField(rt.api, idxCreateTensorAsValue), *rt.allocator,
-		scope.int64s(outDims), uintptr(len(outDims)), 1, scope.out(outputTensor))
-	if err := rt.statusError(status, "创建输出张量失败"); err != nil {
-		return nil, nil, err
-	}
-	defer call(apiField(rt.api, idxReleaseValue), *outputTensor)
-
-	// Run 的参数与已验收的调用形态逐字一致：四个单元素数组各自独立分配。
 	inputNames := new([1]uintptr)
 	outputNames := new([1]uintptr)
 	inputs := new([1]uintptr)
 	outputs := new([1]uintptr)
+	scope.hold(inputNames)
+	scope.hold(outputNames)
+	scope.hold(inputs)
+	scope.hold(outputs)
 	inputNames[0] = uintptr(unsafe.Pointer(s.inputName))
 	outputNames[0] = uintptr(unsafe.Pointer(s.outputName))
-	inputs[0], outputs[0] = *inputTensor, *outputTensor
-	// Run 的参数顺序必须严格按头文件：input_names, inputs, input_len,
-	// output_names, output_names_len, outputs。退出名称数组与长度数组写反会让
-	// ORT 把一个 OrtValue* 当成 size_t 去分配，直接报 bad allocation。
-	status = call(apiField(rt.api, idxRun), s.handle, 0,
+	inputs[0], outputs[0] = s.inputTensor, s.outputTensor
+
+	var runOpts uintptr
+	var cancelDone chan struct{}
+	var cancelWG sync.WaitGroup
+	if ctx.Done() != nil {
+		optsOut := new(uintptr)
+		status = call(apiField(rt.api, idxCreateRunOptions), scope.out(optsOut))
+		if err := rt.statusError(status, "创建运行选项失败"); err != nil {
+			return nil, nil, err
+		}
+		runOpts = *optsOut
+		defer call(apiField(rt.api, idxReleaseRunOptions), runOpts)
+		cancelDone = make(chan struct{})
+		cancelWG.Add(1)
+		go func(opts uintptr) {
+			defer cancelWG.Done()
+			select {
+			case <-ctx.Done():
+				call(apiField(rt.api, idxRunOptionsSetTerminate), opts)
+			case <-cancelDone:
+			}
+		}(runOpts)
+	}
+
+	status = call(apiField(rt.api, idxRun), s.handle, runOpts,
 		uintptr(unsafe.Pointer(inputNames)), uintptr(unsafe.Pointer(inputs)), 1,
 		uintptr(unsafe.Pointer(outputNames)), 1, uintptr(unsafe.Pointer(outputs)))
+	if cancelDone != nil {
+		close(cancelDone)
+		cancelWG.Wait()
+	}
+	runtime.KeepAlive(s)
+	if ctx.Err() != nil {
+		if status != 0 {
+			call(apiField(rt.api, idxReleaseStatus), status)
+		}
+		return nil, nil, newError(CodeCancelled, "已取消")
+	}
 	if err := rt.statusError(status, "推理失败"); err != nil {
 		return nil, nil, err
 	}
@@ -281,6 +300,39 @@ func (s *Session) Run(input []float32, dims []int64) ([]float32, []int64, error)
 	}
 	flat := unsafe.Slice((*float32)(pointer), int(count))
 	return append([]float32(nil), flat...), shape, nil
+}
+
+func (s *Session) ensureTensors(scope *arena, dims, outDims []int64) error {
+	rt := s.rt
+	if s.inputTensor == 0 || !slices.Equal(s.cachedInDims, dims) {
+		if s.inputTensor != 0 {
+			call(apiField(rt.api, idxReleaseValue), s.inputTensor)
+			s.inputTensor = 0
+		}
+		inT := new(uintptr)
+		status := call(apiField(rt.api, idxCreateTensorAsValue), *rt.allocator,
+			scope.int64s(dims), uintptr(len(dims)), 1, scope.out(inT))
+		if err := rt.statusError(status, "创建输入张量失败"); err != nil {
+			return err
+		}
+		s.inputTensor = *inT
+		s.cachedInDims = slices.Clone(dims)
+	}
+	if s.outputTensor == 0 || !slices.Equal(s.cachedOutDim, outDims) {
+		if s.outputTensor != 0 {
+			call(apiField(rt.api, idxReleaseValue), s.outputTensor)
+			s.outputTensor = 0
+		}
+		outT := new(uintptr)
+		status := call(apiField(rt.api, idxCreateTensorAsValue), *rt.allocator,
+			scope.int64s(outDims), uintptr(len(outDims)), 1, scope.out(outT))
+		if err := rt.statusError(status, "创建输出张量失败"); err != nil {
+			return err
+		}
+		s.outputTensor = *outT
+		s.cachedOutDim = slices.Clone(outDims)
+	}
+	return nil
 }
 
 // expectedOutputDims 推断输出形状：保留批次与通道维，空间维取输入的空间维。
@@ -356,6 +408,14 @@ func (s *Session) Close() {
 // destroy 释放 C 侧资源，不做关闭标记，供构造失败路径与 Close 共用。
 func (s *Session) destroy() {
 	rt := s.rt
+	if s.inputTensor != 0 {
+		call(apiField(rt.api, idxReleaseValue), s.inputTensor)
+		s.inputTensor = 0
+	}
+	if s.outputTensor != 0 {
+		call(apiField(rt.api, idxReleaseValue), s.outputTensor)
+		s.outputTensor = 0
+	}
 	if s.handle != 0 {
 		call(apiField(rt.api, idxReleaseSession), s.handle)
 		s.handle = 0
@@ -365,10 +425,6 @@ func (s *Session) destroy() {
 		s.options = 0
 	}
 }
-
-
-// debugRun 打开后会在 Run 前打印实际传给 ORT 的参数。
-var debugRun = true
 
 
 

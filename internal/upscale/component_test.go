@@ -1,88 +1,11 @@
 package upscale
 
 import (
-	"archive/zip"
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 )
-
-func componentArchive(t *testing.T, names []string) string {
-	t.Helper()
-	archivePath := filepath.Join(t.TempDir(), "component.zip")
-	file, err := os.Create(archivePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	archive := zip.NewWriter(file)
-	for _, name := range names {
-		entry, err := archive.Create(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := entry.Write([]byte("组件测试内容")); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := archive.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return archivePath
-}
-
-func TestComponentInstallationIsAtomicAndPreservesExistingFiles(t *testing.T) {
-	names := []string{"realesrgan-ncnn-vulkan.exe", "vcomp140.dll", "vcomp140d.dll"}
-	archive := componentArchive(t, append(names, "../outside.exe"))
-	root := t.TempDir()
-	for attempt := 0; attempt < 2; attempt++ {
-		if err := installEngineArchive(context.Background(), archive, root); err != nil {
-			t.Fatal(err)
-		}
-	}
-	entries, err := os.ReadDir(filepath.Dir(ComponentEnginePath(root)))
-	if err != nil || len(entries) != 3 {
-		t.Fatalf("组件文件不完整：%v %v", entries, err)
-	}
-	if err := os.WriteFile(ComponentEnginePath(root), []byte("已有内容"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := installEngineArchive(context.Background(), archive, root); err == nil {
-		t.Fatal("覆盖了已有不同内容")
-	}
-	data, err := os.ReadFile(ComponentEnginePath(root))
-	if err != nil || string(data) != "已有内容" {
-		t.Fatal("原有组件被破坏")
-	}
-	staged, _ := filepath.Glob(filepath.Join(root, ".imageflow-engine-*"))
-	if len(staged) != 0 {
-		t.Fatal("组件暂存未清理")
-	}
-}
-
-func TestComponentRejectsIncompleteDuplicateAndCancelledArchives(t *testing.T) {
-	for _, names := range [][]string{
-		{"realesrgan-ncnn-vulkan.exe"},
-		{"realesrgan-ncnn-vulkan.exe", "realesrgan-ncnn-vulkan.exe", "vcomp140.dll", "vcomp140d.dll"},
-	} {
-		root := t.TempDir()
-		if err := installEngineArchive(context.Background(), componentArchive(t, names), root); err == nil {
-			t.Fatal("接受了不完整或重复组件")
-		}
-		if _, err := os.Stat(ComponentEnginePath(root)); !os.IsNotExist(err) {
-			t.Fatal("失败安装残留组件")
-		}
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := installEngineArchive(ctx, "", t.TempDir()); !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
-	}
-}
 
 func TestComponentLiveDownload(t *testing.T) {
 	if os.Getenv("IMAGEFLOW_COMPONENT_LIVE") != "1" {

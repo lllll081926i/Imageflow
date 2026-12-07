@@ -113,7 +113,7 @@ func renderWatermarkImage(base image.Image, req WatermarkRequest) (image.Image, 
 		size = 32
 	}
 	if strings.EqualFold(req.SizeMode, "percent") {
-		size = maxInt(8, int(float64(b.Dx())*float64(req.FontSize)/100))
+		size = max(8, int(float64(b.Dx())*float64(req.FontSize)/100))
 	}
 	size = clampInt(size, 6, 512)
 
@@ -192,57 +192,15 @@ func renderWatermarkImage(base image.Image, req WatermarkRequest) (image.Image, 
 		if gapY <= 0 {
 			gapY = int(stamp.Bounds().Dy()) + size
 		}
-		stepX := maxInt(16, gapX)
-		stepY := maxInt(16, gapY)
-		for y := -stamp.Bounds().Dy(); y < b.Dy()+stamp.Bounds().Dy(); y += stepY {
-			offset := 0
-			if ((y / stepY) % 2) != 0 {
-				offset = stepX / 2
-			}
-			for x := -stamp.Bounds().Dx() + offset; x < b.Dx()+stamp.Bounds().Dx(); x += stepX {
-				draw.Draw(layer, image.Rect(x, y, x+stamp.Bounds().Dx(), y+stamp.Bounds().Dy()), stamp, image.Point{}, draw.Over)
-			}
-		}
+		tileStamp(layer, stamp, max(16, gapX), max(16, gapY))
 	} else {
-		x, y := anchorFor(position, b, stamp.Bounds(), margin)
+		x, y := anchorPos(position, b.Dx(), b.Dy(), stamp.Bounds().Dx(), stamp.Bounds().Dy(), margin)
+		x += b.Min.X
+		y += b.Min.Y
 		draw.Draw(layer, image.Rect(x, y, x+stamp.Bounds().Dx(), y+stamp.Bounds().Dy()), stamp, image.Point{}, draw.Over)
 	}
 
 	return layer, OK()
-}
-
-// anchorFor places a stamp box inside the canvas for one of nine positions.
-func anchorFor(position string, canvas image.Rectangle, stamp image.Rectangle, margin int) (int, int) {
-	sw, sh := stamp.Dx(), stamp.Dy()
-	cw, ch := canvas.Dx(), canvas.Dy()
-	var x, y int
-	switch position {
-	case "tl":
-		x, y = margin, margin
-	case "tc":
-		x, y = (cw-sw)/2, margin
-	case "tr":
-		x, y = cw-sw-margin, margin
-	case "cl":
-		x, y = margin, (ch-sh)/2
-	case "c":
-		x, y = (cw-sw)/2, (ch-sh)/2
-	case "cr":
-		x, y = cw-sw-margin, (ch-sh)/2
-	case "bl":
-		x, y = margin, ch-sh-margin
-	case "bc":
-		x, y = (cw-sw)/2, ch-sh-margin
-	default: // br
-		x, y = cw-sw-margin, ch-sh-margin
-	}
-	if x < 0 {
-		x = 0
-	}
-	if y < 0 {
-		y = 0
-	}
-	return x + canvas.Min.X, y + canvas.Min.Y
 }
 
 // PaletteRequest extracts a colour palette from one image.

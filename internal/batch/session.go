@@ -2,6 +2,7 @@ package batch
 
 import (
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +51,32 @@ type Session struct {
 	nextItemID      uint64
 	runID           uint64
 	itemsByID       map[uint64]*Item
+	pathIndex       map[string]int
+}
+
+func sessionPathKey(path string) string {
+	cleaned := filepath.Clean(path)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+func (s *Session) rebuildPathIndex() {
+	if s.pathIndex == nil {
+		s.pathIndex = make(map[string]int, len(s.Items))
+	} else {
+		clear(s.pathIndex)
+	}
+	for i, it := range s.Items {
+		s.pathIndex[sessionPathKey(it.Path)] = i
+	}
+}
+
+func (s *Session) ensurePathIndex() {
+	if s.pathIndex == nil || len(s.pathIndex) != len(s.Items) {
+		s.rebuildPathIndex()
+	}
 }
 
 // NewSession creates an empty session with the given settings.
@@ -62,13 +89,11 @@ func NewSession(s settings.Settings) *Session {
 func (s *Session) Add(files []paths.InputFile) int {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
-	existing := map[string]int{}
-	for i, it := range s.Items {
-		existing[it.Path] = i
-	}
+	s.ensurePathIndex()
 	added := 0
 	for _, f := range files {
-		if i, ok := existing[f.Path]; ok {
+		key := sessionPathKey(f.Path)
+		if i, ok := s.pathIndex[key]; ok {
 			s.Items[i].Size = f.Size
 			s.Items[i].ModTimeNS = f.ModTimeNS
 			continue
@@ -86,11 +111,62 @@ func (s *Session) Add(files []paths.InputFile) int {
 			s.itemsByID = make(map[uint64]*Item)
 		}
 		s.itemsByID[item.id] = item
+		s.pathIndex[key] = len(s.Items)
 		s.Items = append(s.Items, item)
-		existing[f.Path] = len(s.Items) - 1
 		added++
 	}
 	return added
+}
+
+// AddOrUpdate O(1) 地新增或更新一条记录的元数据与缩略图。
+func (s *Session) AddOrUpdate(f paths.InputFile, width, height int, format, thumb string) bool {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	s.ensurePathIndex()
+	key := sessionPathKey(f.Path)
+	if i, ok := s.pathIndex[key]; ok {
+		it := s.Items[i]
+		it.Size = f.Size
+		it.ModTimeNS = f.ModTimeNS
+		it.Width = width
+		it.Height = height
+		it.Format = format
+		if thumb != "" {
+			it.Thumb = thumb
+		}
+		return false
+	}
+	s.nextItemID++
+	item := &Item{
+		id:        s.nextItemID,
+		Path:      f.Path,
+		Name:      f.Name,
+		Size:      f.Size,
+		ModTimeNS: f.ModTimeNS,
+		Width:     width,
+		Height:    height,
+		Format:    format,
+		Thumb:     thumb,
+		RelPath:   f.RelPath,
+	}
+	if s.itemsByID == nil {
+		s.itemsByID = make(map[uint64]*Item)
+	}
+	s.itemsByID[item.id] = item
+	s.pathIndex[key] = len(s.Items)
+	s.Items = append(s.Items, item)
+	return true
+}
+
+// ItemByPath 按路径 O(1) 读取条目副本。
+func (s *Session) ItemByPath(path string) (Item, bool) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	s.ensurePathIndex()
+	if i, ok := s.pathIndex[sessionPathKey(path)]; ok {
+		return *s.Items[i], true
+	}
+	return Item{}, false
 }
 
 // Remove drops the row at index.
@@ -106,11 +182,10 @@ func (s *Session) Remove(index int) {
 func (s *Session) RemovePath(path string) int {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
-	for index, item := range s.Items {
-		if item.Path == path {
-			s.removeAt(index)
-			return index
-		}
+	s.ensurePathIndex()
+	if index, ok := s.pathIndex[sessionPathKey(path)]; ok {
+		s.removeAt(index)
+		return index
 	}
 	return -1
 }
@@ -120,6 +195,7 @@ func (s *Session) removeAt(index int) {
 	copy(s.Items[index:], s.Items[index+1:])
 	s.Items[len(s.Items)-1] = nil
 	s.Items = s.Items[:len(s.Items)-1]
+	s.rebuildPathIndex()
 }
 
 func (s *Session) ReorderFiles(order []string) bool {
@@ -142,6 +218,7 @@ func (s *Session) ReorderFiles(order []string) bool {
 		delete(byPath, path)
 	}
 	s.Items = reordered
+	s.rebuildPathIndex()
 	return true
 }
 
@@ -151,6 +228,7 @@ func (s *Session) Clear() {
 	defer s.Mu.Unlock()
 	s.Items = nil
 	s.itemsByID = nil
+	s.pathIndex = nil
 	s.Progress = Progress{}
 }
 
@@ -195,18 +273,6 @@ func (s *Session) ResetStatus() {
 	s.Progress = Progress{Total: len(s.Items)}
 }
 
-// SetRowStatus records one row's outcome.
-func (s *Session) SetRowStatus(index int, status, message, output string) {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	if index < 0 || index >= len(s.Items) {
-		return
-	}
-	s.Items[index].Status = status
-	s.Items[index].Message = message
-	s.Items[index].Output = output
-}
-
 func (s *Session) SetItemStatus(item Item, status, message, output string) {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
@@ -215,16 +281,6 @@ func (s *Session) SetItemStatus(item Item, status, message, output string) {
 		current.Message = message
 		current.Output = output
 	}
-}
-
-// SetRowProgress records partial progress for one row.
-func (s *Session) SetRowProgress(index int, value float64) {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	if index < 0 || index >= len(s.Items) {
-		return
-	}
-	s.Items[index].Progress = value
 }
 
 // SetMeta fills the probed dimensions, format and thumbnail of a row.

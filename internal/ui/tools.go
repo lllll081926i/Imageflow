@@ -84,10 +84,7 @@ func (t *ConvertTool) Panel(c *myui.Context, a *App) {
 		}
 		if t.format == "ico" {
 			revealBlock(c, "convert-ico", func() {
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "ICO 尺寸（逗号分隔）")
-					textField(c, &t.icoSizes, "16,32,48,256")
-				})
+				labeledText(c, "ICO 尺寸（逗号分隔）", &t.icoSizes, "16,32,48,256")
 			})
 		}
 	})
@@ -103,16 +100,7 @@ func (t *ConvertTool) Panel(c *myui.Context, a *App) {
 			})
 		case 2:
 			revealBlock(c, "convert-resize-pixels", func() {
-				grid2(c, func() {
-					myui.Column(c).Gap(5).Children(func() {
-						label(c, "宽度")
-						numberField(c, &t.width, 0, 16000, 1, "自动")
-					})
-					myui.Column(c).Gap(5).Children(func() {
-						label(c, "高度")
-						numberField(c, &t.height, 0, 16000, 1, "自动")
-					})
-				})
+				numberPair(c, "宽度", &t.width, 0, 16000, 1, "高度", &t.height, 0, 16000, 1)
 				switchField(c, &t.maintain, "锁定宽高比")
 			})
 		}
@@ -139,14 +127,7 @@ func (t *ConvertTool) Run(a *App) {
 	quality, maintain, keepMeta := t.quality, t.maintain, t.keepMeta
 	resize, percent, width, height := t.resize, t.percent, t.width, t.height
 	icoSizes := t.icoSizes
-	a.runOutputBatch("转换", func(index int, item batch.Item) (string, engine.Result) {
-		ext := extOf(format)
-		out, skipped := a.outputPathFor(item, "convert", ext, index+1)
-		if skipped {
-			return "", engine.Skip("目标已存在")
-		}
-		return out, engine.OK()
-	}, func(_ context.Context, index int, item batch.Item, out string) engine.Result {
+	a.runFileBatch("转换", "convert", extOf(format), func(_ context.Context, _ int, item batch.Item, out string) engine.Result {
 		spec := engine.ConvertRequest{
 			InputPath:    item.Path,
 			OutputPath:   out,
@@ -254,16 +235,12 @@ func (t *ResizeTool) Panel(c *myui.Context, a *App) {
 			})
 		case 1, 2:
 			revealBlock(c, "resize-edge", func() {
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "目标边长（像素）")
-					numberField(c, &t.edge, 16, 16000, 16, "1920")
-				})
+				labeledNumber(c, "目标边长（像素）", &t.edge, 16, 16000, 16, "1920")
 			})
 		case 3:
 			revealBlock(c, "resize-presets", func() {
 				sizes := engine.ParsePresetSizes(t.preset)
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "目标尺寸（多个用逗号分隔）")
+				labeledField(c, "目标尺寸（多个用逗号分隔）", func() {
 					textFieldState(c, &t.preset, "1024x512, 256x128, 64x16", len(sizes) == 0)
 				})
 				if len(sizes) == 0 {
@@ -275,21 +252,13 @@ func (t *ResizeTool) Panel(c *myui.Context, a *App) {
 						}
 					})
 				}
-				myui.Column(c).Gap(6).Children(func() {
-					label(c, "图片与目标比例不一致时")
-					fit := t.fit
-					segmented(c, &fit, presetFits)
-					t.fit = fit
-				})
+				labeledSegmented(c, "图片与目标比例不一致时", &t.fit, presetFits)
 				if t.fit == 0 {
-					myui.Column(c).Gap(5).Children(func() {
-						label(c, "留白颜色")
-						before := t.presetBG
-						colorField(c, &t.presetBG)
-						if t.presetBG != before {
-							t.presetHex = hexOf(t.presetBG)
-						}
-					})
+					before := t.presetBG
+					hexColorField(c, "留白颜色", &t.presetBG)
+					if t.presetBG != before {
+						t.presetHex = hexOf(t.presetBG)
+					}
 				}
 			})
 		}
@@ -341,13 +310,7 @@ func (t *ResizeTool) Run(a *App) {
 			format = "png"
 		}
 		presetHex, quality := t.presetHex, t.quality
-		a.runOutputBatch("多尺寸", func(index int, item batch.Item) (string, engine.Result) {
-			dir, skipped := a.outputDirectoryFor(item, "_sizes")
-			if skipped {
-				return "", engine.Skip("目标目录已存在")
-			}
-			return dir, engine.OK()
-		}, func(_ context.Context, index int, item batch.Item, dir string) engine.Result {
+		a.runDirBatch("多尺寸", "_sizes", func(_ context.Context, _ int, item batch.Item, dir string) engine.Result {
 			return engine.ResizeToPresets(engine.PresetRequest{
 				InputPath:    item.Path,
 				OutputDir:    dir,
@@ -452,13 +415,7 @@ func (t *GridTool) PreviewCaption(a *App) string {
 func (t *GridTool) Run(a *App) {
 	t.ensure()
 	grid, format, quality := t.grid, t.format, t.quality
-	a.runOutputBatch("切图", func(index int, item batch.Item) (string, engine.Result) {
-		dir, skipped := a.outputDirectoryFor(item, "_grid")
-		if skipped {
-			return "", engine.Skip("目标目录已存在")
-		}
-		return dir, engine.OK()
-	}, func(_ context.Context, index int, item batch.Item, dir string) engine.Result {
+	a.runDirBatch("切图", "_grid", func(_ context.Context, _ int, item batch.Item, dir string) engine.Result {
 		return engine.CutGrid(engine.GridRequest{
 			InputPath:    item.Path,
 			OutputDir:    dir,
@@ -537,13 +494,7 @@ func (t *LayoutTool) PreviewCaption(a *App) string {
 func (t *LayoutTool) Run(a *App) {
 	t.ensure()
 	square, rows, cols, format, quality := t.square, t.rows, t.cols, t.format, t.quality
-	a.runOutputBatch("布局", func(index int, item batch.Item) (string, engine.Result) {
-		dir, skipped := a.outputDirectoryFor(item, "_layout")
-		if skipped {
-			return "", engine.Skip("目标目录已存在")
-		}
-		return dir, engine.OK()
-	}, func(_ context.Context, index int, item batch.Item, dir string) engine.Result {
+	a.runDirBatch("布局", "_layout", func(_ context.Context, _ int, item batch.Item, dir string) engine.Result {
 		mode := "cover"
 		if square {
 			mode = "square"
@@ -1501,10 +1452,10 @@ func (t *GIFTool) Panel(c *myui.Context, a *App) {
 	}
 	sectionCard(c, "操作", func() {
 		selected := t.action
-		if !videoSource {
-			segmented(c, &selected, gifActions)
-			t.action = selected
-		} else {
+	if !videoSource {
+		choiceGrid(c, &selected, gifActions, 3)
+		t.action = selected
+	} else {
 			statusPill(c, "视频转 GIF", styles(c).Brand)
 		}
 		switch gifActionKeys[selected] {
@@ -1522,7 +1473,7 @@ func (t *GIFTool) Panel(c *myui.Context, a *App) {
 					}
 				}
 				// GIF 的帧延迟只有 10 ms 精度，超过约 50 fps 存不下；30 已经够。
-				myui.Text(c, "GIF 只支持 256 色，源视频帧率越高体积越大").
+				myui.Text(c, "GIF 限 256 色，高帧率将增大文件体积").
 					FontSize(11).TextColor(styles(c).TextDim)
 			})
 		case "change_speed":
@@ -1782,7 +1733,7 @@ func (t *RichTextTool) Panel(c *myui.Context, a *App) {
 					textField(c, &t.imagePath, "一张图片的完整路径")
 				})
 				a.ghostButton(c, st, "选择", lucide.Image(), func() {
-					a.pickRichTextImage(&t.imagePath)
+					a.pickImageInto(&t.imagePath, nil)
 				})
 			})
 		})
@@ -1792,27 +1743,12 @@ func (t *RichTextTool) Panel(c *myui.Context, a *App) {
 	})
 
 	sectionCard(c, "排版", func() {
+		numberPair(c, "画布宽度", &t.width, 200, 4000, 20, "内边距", &t.padding, 16, 400, 4)
 		grid2(c, func() {
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "画布宽度")
-				numberField(c, &t.width, 200, 4000, 20, "800")
-			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "内边距")
-				numberField(c, &t.padding, 16, 400, 4, "48")
-			})
-		})
-		grid2(c, func() {
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "字号")
-				numberField(c, &t.fontSize, 10, 120, 1, "18")
-			})
+			labeledNumber(c, "字号", &t.fontSize, 10, 120, 1, "18")
 			sliderRow(c, "行高", &t.lineHeight, 1.2, 2.5, 0.1, "%.1f")
 		})
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "字体")
-			selectField(c, &t.fontName, fontOptions())
-		})
+		labeledSelect(c, "字体", &t.fontName, fontOptions())
 	})
 
 	sectionCard(c, "配色", func() {
@@ -1824,40 +1760,28 @@ func (t *RichTextTool) Panel(c *myui.Context, a *App) {
 			t.applyRichTextTheme()
 		}
 		grid2(c, func() {
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "背景")
-				before := t.background
-				colorField(c, &t.background)
-				if t.background != before {
-					t.bgHex = hexOf(t.background)
-				}
-			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "正文")
-				before := t.textColor
-				colorField(c, &t.textColor)
-				if t.textColor != before {
-					t.textHex = hexOf(t.textColor)
-				}
-			})
+			before := t.background
+			hexColorField(c, "背景", &t.background)
+			if t.background != before {
+				t.bgHex = hexOf(t.background)
+			}
+			before = t.textColor
+			hexColorField(c, "正文", &t.textColor)
+			if t.textColor != before {
+				t.textHex = hexOf(t.textColor)
+			}
 		})
 		grid2(c, func() {
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "标题")
-				before := t.headingCol
-				colorField(c, &t.headingCol)
-				if t.headingCol != before {
-					t.headingHex = hexOf(t.headingCol)
-				}
-			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "强调")
-				before := t.accentCol
-				colorField(c, &t.accentCol)
-				if t.accentCol != before {
-					t.accentHex = hexOf(t.accentCol)
-				}
-			})
+			before := t.headingCol
+			hexColorField(c, "标题", &t.headingCol)
+			if t.headingCol != before {
+				t.headingHex = hexOf(t.headingCol)
+			}
+			before = t.accentCol
+			hexColorField(c, "强调", &t.accentCol)
+			if t.accentCol != before {
+				t.accentHex = hexOf(t.accentCol)
+			}
 		})
 	})
 }
@@ -1967,13 +1891,7 @@ func (t *RichTextTool) Run(a *App) {
 		}()
 		return
 	}
-	a.runOutputBatch("制图", func(index int, item batch.Item) (string, engine.Result) {
-		out, skipped := a.outputPathFor(item, "richtext", "png", index+1)
-		if skipped {
-			return "", engine.Skip("目标已存在")
-		}
-		return out, engine.OK()
-	}, func(ctx context.Context, _ int, _ batch.Item, out string) engine.Result {
+	a.runFileBatch("制图", "richtext", "png", func(ctx context.Context, _ int, _ batch.Item, out string) engine.Result {
 		req := request
 		req.OutputPath = out
 		return engine.RenderRichTextContext(ctx, req)
@@ -1986,6 +1904,79 @@ func (t *RichTextTool) request() engine.RichTextRequest {
 		Background: t.bgHex, TextColor: t.textHex, HeadingColor: t.headingHex, AccentColor: t.accentHex,
 		FontSize: int(t.fontSize), LineHeight: t.lineHeight, Family: t.fontName,
 	}
+}
+
+func gifActionIndex(key string) int {
+	for i, candidate := range gifActionKeys {
+		if candidate == key {
+			return i
+		}
+	}
+	return 0
+}
+
+type CompressTool struct {
+	format   int
+	quality  float64
+	lossless bool
+}
+
+var compressionFormats = []string{"auto", "jpg", "png", "webp", "avif"}
+
+func (t *CompressTool) ID() string      { return ToolCompress }
+func (t *CompressTool) Name() string    { return "图片压缩" }
+func (t *CompressTool) Icon() *myui.SVG { return lucide.Minimize2() }
+func (t *CompressTool) ensure() {
+	if t.quality == 0 {
+		t.quality = 80
+	}
+	if t.format < 0 || t.format >= len(compressionFormats) {
+		t.format = 0
+	}
+}
+
+func (t *CompressTool) Panel(c *myui.Context, a *App) {
+	t.ensure()
+	sectionCard(c, "压缩设置", func() {
+		segmented(c, &t.format, []string{"原格式", "JPG", "PNG", "WebP", "AVIF"})
+		if t.format == 3 {
+			revealBlock(c, "compress-webp-lossless", func() {
+				switchField(c, &t.lossless, "WebP 无损压缩")
+			})
+		}
+		if t.format != 2 && !(t.format == 3 && t.lossless) && (t.format != 0 || qualityRelevant(a, "")) {
+			revealBlock(c, "compress-quality", func() {
+				sliderRow(c, "质量", &t.quality, 1, 100, 1, "%.0f")
+			})
+		}
+	})
+}
+
+func (t *CompressTool) PreviewCaption(a *App) string {
+	if t.format == 2 || (t.format == 3 && t.lossless) || (t.format == 0 && !qualityRelevant(a, "")) {
+		return "保持尺寸 · 无损压缩"
+	}
+	return fmt.Sprintf("保持尺寸 · 质量 %.0f", t.quality)
+}
+
+func (t *CompressTool) Run(a *App) {
+	t.ensure()
+	format, quality, lossless := compressionFormats[t.format], int(t.quality), t.format == 3 && t.lossless
+	a.runOutputBatch("压缩", func(index int, item batch.Item) (string, engine.Result) {
+		ext := engine.CompressionFormat(item.Path, format)
+		if ext == "" {
+			return "", engine.Fail("BAD_INPUT", "不支持的图片格式，请使用 JPG / PNG / WebP / AVIF")
+		}
+		out, skipped := a.outputPathFor(item, "compress", ext, index+1)
+		if skipped {
+			return "", engine.Skip("目标已存在")
+		}
+		return out, engine.OK()
+	}, func(_ context.Context, _ int, item batch.Item, out string) engine.Result {
+		return engine.Compress(engine.CompressRequest{
+			InputPath: item.Path, OutputPath: out, Format: format, Quality: quality, Lossless: lossless,
+		})
+	})
 }
 
 func qualityRelevant(a *App, format string) bool {

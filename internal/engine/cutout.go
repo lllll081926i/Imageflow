@@ -10,7 +10,6 @@ import (
 	"image"
 	"os"
 
-	"github.com/lllll081926i/imageflow-go/internal/codec"
 	"github.com/lllll081926i/imageflow-go/internal/cutout"
 )
 
@@ -55,11 +54,7 @@ func CutoutContext(ctx context.Context, request CutoutRequest) Result {
 		Threshold: request.Threshold,
 	}
 	if request.Preview {
-		opened, openErr := codec.Open(request.InputPath)
-		if openErr != nil {
-			return Fail("INPUT_FAILED", "读取图片失败："+openErr.Error())
-		}
-		result, processErr := cutout.ProcessShared(ctx, request.LibraryPath, request.ModelPath, spec, opened.Image, options)
+		result, processErr := cutout.PreviewFileShared(ctx, request.LibraryPath, request.ModelPath, spec, request.InputPath, options)
 		if processErr != nil {
 			return cutoutFailure(processErr)
 		}
@@ -91,11 +86,7 @@ func CutoutPreview(ctx context.Context, request CutoutRequest) (image.Image, flo
 	if !ok {
 		return nil, 0, cutoutError("BAD_REQUEST", "未知抠图模型："+request.ModelName)
 	}
-	opened, err := codec.Open(request.InputPath)
-	if err != nil {
-		return nil, 0, cutoutError("INPUT_FAILED", "读取图片失败："+err.Error())
-	}
-	result, err := cutout.ProcessShared(ctx, request.LibraryPath, request.ModelPath, spec, opened.Image, cutout.Options{
+	result, err := cutout.PreviewFileShared(ctx, request.LibraryPath, request.ModelPath, spec, request.InputPath, cutout.Options{
 		Feather: request.Feather, Despill: request.Despill, Threshold: request.Threshold,
 	})
 	if err != nil {

@@ -1,12 +1,5 @@
 package engine
 
-// pixel.go implements the pixel-art and dithering engine.
-//
-// Two claims are kept apart on purpose, because the PRD treats them as separate
-// acceptance criteria: "every pixel is one of two colours" and "the file is
-// encoded at one bit per pixel". This file produces the first, and the writing
-// step delegates to internal/png1bit for the second.
-
 import (
 	"fmt"
 	"image"
@@ -21,7 +14,6 @@ import (
 	"github.com/lllll081926i/imageflow-go/internal/png1bit"
 )
 
-// Dither modes.
 const (
 	DitherNone     = "none"
 	DitherBayer    = "bayer"
@@ -29,58 +21,35 @@ const (
 	DitherAtkinson = "atkinson"
 )
 
-// DitherModes lists the dithering algorithms the page offers, in order.
 var DitherModes = []string{DitherNone, DitherBayer, DitherFloyd, DitherAtkinson}
-
-// DitherLabels are the Chinese labels of DitherModes.
 var DitherLabels = []string{"无抖动", "Bayer 有序", "Floyd–Steinberg", "Atkinson"}
 
-// PixelRequest is one pixel-art render.
 type PixelRequest struct {
-	InputPath  string `json:"input_path"`
-	OutputPath string `json:"output_path"`
-
-	// Width and Height are the target pixel dimensions. One of them may be zero,
-	// in which case the source aspect ratio derives it.
-	Width  int `json:"width"`
-	Height int `json:"height"`
-	// FitMode is cover, contain or stretch.
-	FitMode string `json:"fit_mode"`
-
-	// Colors is 2, 4, 8 or 16.
-	Colors int `json:"colors"`
-	// Gray asks for a monochrome palette with Colors levels.
-	Gray bool `json:"gray"`
-	// StrictBlackWhite collapses to exactly two values.
-	StrictBlackWhite bool `json:"strict_bw"`
-	// Black and White are the two colours of the strict palette.
-	Black string `json:"black"`
-	White string `json:"white"`
-	// TrueBitDepth asks for a real bitDepth=1 PNG. It is only honoured for the
-	// strict two-colour mode and a PNG output.
-	TrueBitDepth bool `json:"true_bit_depth"`
-
-	Dither    string  `json:"dither"`
-	Strength  float64 `json:"strength"`
-	Threshold int     `json:"threshold"`
-	Invert    bool    `json:"invert"`
-	// Background composites translucent source pixels before quantisation, so a
-	// transparent logo does not turn into a black square.
-	Background string `json:"background"`
-
-	Quality int `json:"quality"`
+	InputPath        string  `json:"input_path"`
+	OutputPath       string  `json:"output_path"`
+	Width            int     `json:"width"`
+	Height           int     `json:"height"`
+	FitMode          string  `json:"fit_mode"`
+	Colors           int     `json:"colors"`
+	Gray             bool    `json:"gray"`
+	StrictBlackWhite bool    `json:"strict_bw"`
+	Black            string  `json:"black"`
+	White            string  `json:"white"`
+	TrueBitDepth     bool    `json:"true_bit_depth"`
+	Dither           string  `json:"dither"`
+	Strength         float64 `json:"strength"`
+	Threshold        int     `json:"threshold"`
+	Invert           bool    `json:"invert"`
+	Background       string  `json:"background"`
+	Quality          int     `json:"quality"`
 }
 
-// PixelResult carries the pixel-art render back to the page.
 type PixelResult struct {
 	Result
-	// ColorsUsed is how many distinct colours the output really contains.
 	ColorsUsed int
-	// BitDepth is the PNG bit depth actually written, 1 or 8.
-	BitDepth int
+	BitDepth   int
 }
 
-// Pixelate renders one picture as pixel art.
 func Pixelate(req PixelRequest) PixelResult {
 	if strings.TrimSpace(req.InputPath) == "" || strings.TrimSpace(req.OutputPath) == "" {
 		return PixelResult{Result: Fail("BAD_INPUT", "缺少输入或输出路径")}
@@ -90,9 +59,6 @@ func Pixelate(req PixelRequest) PixelResult {
 		return PixelResult{Result: Fail("READ_FAILED", err.Error())}
 	}
 	if req.TrueBitDepth && req.StrictBlackWhite {
-		// The user asked for a one-bit file. Only PNG can carry one, so a JPEG or
-		// WebP target is refused with the reason instead of quietly producing an
-		// eight-bit file that looks like the requested one.
 		if normalizeFormat(strings.TrimPrefix(filepath.Ext(req.OutputPath), ".")) != "png" {
 			return PixelResult{Result: Fail("PIXEL_BAD_FORMAT", "真正的 1-bit 输出只能写 PNG；请改用 PNG，或关闭「1-bit 编码」")}
 		}
@@ -104,8 +70,6 @@ func Pixelate(req PixelRequest) PixelResult {
 	target := req.OutputPath
 	format := normalizeFormat(strings.TrimPrefix(filepath.Ext(target), "."))
 	if depth == 1 {
-		// A true 1-bit file is a PNG by definition: no other container in the
-		// ladder carries a one-bit greyscale or indexed image.
 		if format != "png" {
 			return PixelResult{Result: Fail("PIXEL_BAD_FORMAT", "真正的 1-bit 输出只能写 PNG")}
 		}
@@ -113,11 +77,7 @@ func Pixelate(req PixelRequest) PixelResult {
 			return PixelResult{Result: Fail("WRITE_FAILED", err.Error())}
 		}
 	} else {
-		quality := req.Quality
-		if quality <= 0 {
-			quality = 95
-		}
-		if err := codec.Save(img, target, codec.SaveOptions{Quality: quality, SRGB: true}); err != nil {
+		if err := codec.Save(img, target, codec.SaveOptions{Quality: defaultQuality(req.Quality, 95), SRGB: true}); err != nil {
 			return PixelResult{Result: Fail("WRITE_FAILED", err.Error())}
 		}
 	}
@@ -128,8 +88,6 @@ func Pixelate(req PixelRequest) PixelResult {
 	return PixelResult{Result: res, ColorsUsed: colors, BitDepth: depth}
 }
 
-// RenderPixelArt scales, quantises and dithers, returning the picture, the number
-// of distinct colours it contains and the intended PNG bit depth.
 func RenderPixelArt(src image.Image, req PixelRequest) (image.Image, int, int, error) {
 	if src == nil {
 		return nil, 0, 0, fmt.Errorf("缺少输入图像")
@@ -140,43 +98,27 @@ func RenderPixelArt(src image.Image, req PixelRequest) (image.Image, int, int, e
 	}
 	b := src.Bounds()
 	if w <= 0 {
-		w = maxInt(1, int(float64(b.Dx())*float64(h)/float64(b.Dy())+0.5))
+		w = max(1, int(float64(b.Dx())*float64(h)/float64(b.Dy())+0.5))
 	}
 	if h <= 0 {
-		h = maxInt(1, int(float64(b.Dy())*float64(w)/float64(b.Dx())+0.5))
+		h = max(1, int(float64(b.Dy())*float64(w)/float64(b.Dx())+0.5))
 	}
 	if err := output.CheckSize(w, h); err != nil {
 		return nil, 0, 0, err
 	}
-	// Composite translucent pixels before anything else: a transparent logo would
-	// otherwise quantise its clear pixels as black.
-	base := compositeOnto(src, req.Background)
 
-	var scaled image.Image
-	switch strings.ToLower(strings.TrimSpace(req.FitMode)) {
+	bg := colorOrDefault(req.Background, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+	mode := strings.ToLower(strings.TrimSpace(req.FitMode))
+	var scaled *image.NRGBA
+	switch mode {
 	case "contain":
-		inner := imaging.Fit(base, w, h, imaging.Lanczos)
-		canvas := image.NewNRGBA(image.Rect(0, 0, w, h))
-		bg := markColor(req.Background)
-		if strings.TrimSpace(req.Background) == "" {
-			bg = color.NRGBA{A: 255}
-		}
-		for y := 0; y < h; y++ {
-			for x := 0; x < w; x++ {
-				canvas.SetNRGBA(x, y, bg)
-			}
-		}
-		dx, dy := (w-inner.Bounds().Dx())/2, (h-inner.Bounds().Dy())/2
-		for y := 0; y < inner.Bounds().Dy(); y++ {
-			for x := 0; x < inner.Bounds().Dx(); x++ {
-				canvas.SetNRGBA(dx+x, dy+y, color.NRGBAModel.Convert(inner.At(inner.Bounds().Min.X+x, inner.Bounds().Min.Y+y)).(color.NRGBA))
-			}
-		}
-		scaled = canvas
+		base := compositeOnto(src, bg)
+		containBG := colorOrDefault(req.Background, color.NRGBA{A: 255})
+		scaled = fitImage(base, w, h, "contain", containBG, imaging.Lanczos)
 	case "stretch":
-		scaled = imaging.Resize(base, w, h, imaging.NearestNeighbor)
+		scaled = compositeOnto(imaging.Resize(src, w, h, imaging.NearestNeighbor), bg)
 	default:
-		scaled = imaging.Fill(base, w, h, imaging.Center, imaging.NearestNeighbor)
+		scaled = compositeOnto(imaging.Fill(src, w, h, imaging.Center, imaging.NearestNeighbor), bg)
 	}
 
 	threshold := req.Threshold
@@ -188,25 +130,17 @@ func RenderPixelArt(src image.Image, req PixelRequest) (image.Image, int, int, e
 	var colorsUsed int
 	if req.StrictBlackWhite {
 		out, colorsUsed = strictBW(scaled, ditherMode(req.Dither), clampF(req.Strength, 0, 100)/100, threshold, req.Invert)
-		depth = 8
 		if req.TrueBitDepth && strings.EqualFold(filepath.Ext(req.OutputPath), ".png") {
 			depth = 1
 		}
 	} else {
-		levels := req.Colors
-		if levels < 2 {
-			levels = 2
-		}
-		if levels > 16 {
-			levels = 16
-		}
+		levels := clamp(req.Colors, 2, 16)
 		out, colorsUsed = quantiseTo(scaled, levels, req.Gray, ditherMode(req.Dither),
 			clampF(req.Strength, 0, 100)/100, threshold, req.Invert)
 	}
 	return out, colorsUsed, depth, nil
 }
 
-// ditherMode resolves the requested dithering name.
 func ditherMode(name string) string {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case DitherBayer, DitherFloyd, DitherAtkinson:
@@ -215,197 +149,221 @@ func ditherMode(name string) string {
 	return DitherNone
 }
 
-// compositeOnto flattens translucency onto a background colour.
-func compositeOnto(src image.Image, background string) image.Image {
-	b := src.Bounds()
-	out := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
-	bg := markColor(background)
-	if strings.TrimSpace(background) == "" {
-		bg = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
-	}
-	for y := 0; y < b.Dy(); y++ {
-		for x := 0; x < b.Dx(); x++ {
-			c := color.NRGBAModel.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
-			out.SetNRGBA(x, y, compositeRGB(c, bg))
+func compositeOnto(src image.Image, bg color.NRGBA) *image.NRGBA {
+	s := asNRGBA(src)
+	w, h := s.Bounds().Dx(), s.Bounds().Dy()
+	out := image.NewNRGBA(image.Rect(0, 0, w, h))
+	parallelRows(h, w*h, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			sr := s.Pix[y*s.Stride:]
+			dr := out.Pix[y*out.Stride:]
+			for x := 0; x < w; x++ {
+				o := x * 4
+				a := uint32(sr[o+3])
+				switch a {
+				case 255:
+					dr[o+0], dr[o+1], dr[o+2], dr[o+3] = sr[o+0], sr[o+1], sr[o+2], 255
+				case 0:
+					dr[o+0], dr[o+1], dr[o+2], dr[o+3] = bg.R, bg.G, bg.B, 255
+				default:
+					inv := 255 - a
+					dr[o+0] = uint8((uint32(sr[o+0])*a + uint32(bg.R)*inv + 127) / 255)
+					dr[o+1] = uint8((uint32(sr[o+1])*a + uint32(bg.G)*inv + 127) / 255)
+					dr[o+2] = uint8((uint32(sr[o+2])*a + uint32(bg.B)*inv + 127) / 255)
+					dr[o+3] = 255
+				}
+			}
 		}
-	}
+	})
 	return out
 }
 
-// compositeRGB lays c over an opaque background, returning an opaque colour.
-func compositeRGB(c, bg color.NRGBA) color.NRGBA {
-	a := float64(c.A) / 255
-	mix := func(s, d uint8) uint8 { return uint8(float64(s)*a + float64(d)*(1-a) + 0.5) }
-	return color.NRGBA{R: mix(c.R, bg.R), G: mix(c.G, bg.G), B: mix(c.B, bg.B), A: 255}
-}
-
-// strictBW collapses the picture to exactly two colours with an optional dither.
-func strictBW(src image.Image, mode string, strength float64, threshold int, invert bool) (*image.NRGBA, int) {
-	// 2 luminance levels: the quantiser is the same code path the multi-colour
-	// mode uses, so the dither patterns match between the two modes.
+func strictBW(src *image.NRGBA, mode string, strength float64, threshold int, invert bool) (*image.NRGBA, int) {
 	out, _ := quantiseTo(src, 2, true, mode, strength, threshold, invert)
-	// Force the two exact endpoints: a grey level must not survive the dither.
-	seen := map[uint8]struct{}{}
-	b := out.Bounds()
-	for y := 0; y < b.Dy(); y++ {
-		for x := 0; x < b.Dx(); x++ {
-			c := out.NRGBAAt(x, y)
-			if c.R > 127 {
-				c = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
+	w, h := out.Bounds().Dx(), out.Bounds().Dy()
+	var seenBlack, seenWhite bool
+	for y := 0; y < h; y++ {
+		row := out.Pix[y*out.Stride:]
+		for x := 0; x < w; x++ {
+			o := x * 4
+			if row[o] > 127 {
+				row[o+0], row[o+1], row[o+2], row[o+3] = 255, 255, 255, 255
+				seenWhite = true
 			} else {
-				c = color.NRGBA{A: 255}
+				row[o+0], row[o+1], row[o+2], row[o+3] = 0, 0, 0, 255
+				seenBlack = true
 			}
-			out.SetNRGBA(x, y, c)
-			seen[c.R] = struct{}{}
 		}
 	}
-	return out, len(seen)
+	count := 0
+	if seenBlack {
+		count++
+	}
+	if seenWhite {
+		count++
+	}
+	return out, count
 }
 
-// quantiseTo reduces the picture to a palette of `levels` luminance (or colour)
-// steps, distributing the error with the requested dither.
-func quantiseTo(src image.Image, levels int, gray bool, mode string, strength float64, threshold int, invert bool) (*image.NRGBA, int) {
-	b := src.Bounds()
-	w, h := b.Dx(), b.Dy()
+var bayerMatrix = [4][4]float64{
+	{0.5/16 - 0.5, 8.5/16 - 0.5, 2.5/16 - 0.5, 10.5/16 - 0.5},
+	{12.5/16 - 0.5, 4.5/16 - 0.5, 14.5/16 - 0.5, 6.5/16 - 0.5},
+	{3.5/16 - 0.5, 11.5/16 - 0.5, 1.5/16 - 0.5, 9.5/16 - 0.5},
+	{15.5/16 - 0.5, 7.5/16 - 0.5, 13.5/16 - 0.5, 5.5/16 - 0.5},
+}
+
+func bayerValue(x, y int) float64 {
+	return bayerMatrix[y&3][x&3] + 0.5
+}
+
+func quantiseTo(src *image.NRGBA, levels int, gray bool, mode string, strength float64, threshold int, invert bool) (*image.NRGBA, int) {
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
 	out := image.NewNRGBA(image.Rect(0, 0, w, h))
-	palette := buildPalette(levels, gray)
+	palette := buildPalette(levels)
 	var colors []color.NRGBA
 	if !gray {
-		colors = pixelPalette(src, levels)
+		colors, _ = medianCut(src, levels, 0, 0, true)
 	}
-	// The error buffer is per channel and in source units, so an error diffused
-	// from one pixel to its neighbour is added before quantisation.
-	errR := make([][]float64, 0)
-	if mode == DitherFloyd || mode == DitherAtkinson {
-		errR = make([][]float64, h)
-		for i := range errR {
-			errR[i] = make([]float64, w)
+	useDiffusion := mode == DitherFloyd || mode == DitherAtkinson
+	// 3-row ring buffer per channel for Floyd-Steinberg / Atkinson diffusion.
+	var ring [3][3][]float64
+	if useDiffusion {
+		for ch := range 3 {
+			for r := range 3 {
+				ring[ch][r] = make([]float64, w)
+			}
 		}
 	}
-	// A separate error plane per channel, allocated together.
-	var errG, errB [][]float64
-	if mode == DitherFloyd || mode == DitherAtkinson {
-		errG = make([][]float64, h)
-		errB = make([][]float64, h)
-		for i := range errG {
-			errG[i] = make([]float64, w)
-			errB[i] = make([]float64, w)
-		}
-	}
-	seen := map[uint32]struct{}{}
+	var hitColors [16]bool
+	var hitGray [256]bool
+	grayCount := 0
+	bayerStep := (255.0 / float64(max(1, levels-1))) * strength
+
 	for y := 0; y < h; y++ {
+		sr := src.Pix[y*src.Stride:]
+		dr := out.Pix[y*out.Stride:]
+		r0 := y % 3
+		r1 := (y + 1) % 3
+		r2 := (y + 2) % 3
+		if useDiffusion && y+2 < h {
+			for ch := range 3 {
+				clear(ring[ch][r2])
+			}
+		}
+		bRow := bayerMatrix[y&3]
 		for x := 0; x < w; x++ {
-			c := color.NRGBAModel.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
-			v := [3]float64{float64(c.R), float64(c.G), float64(c.B)}
+			o := x * 4
+			v := [3]float64{float64(sr[o+0]), float64(sr[o+1]), float64(sr[o+2])}
 			if gray {
 				lum := 0.299*v[0] + 0.587*v[1] + 0.114*v[2]
-				v = [3]float64{lum, lum, lum}
+				v[0], v[1], v[2] = lum, lum, lum
 			}
-			if mode == DitherFloyd || mode == DitherAtkinson {
-				v[0] += errR[y][x] * strength
-				v[1] += errG[y][x] * strength
-				v[2] += errB[y][x] * strength
+			if useDiffusion {
+				v[0] += ring[0][r0][x] * strength
+				v[1] += ring[1][r0][x] * strength
+				v[2] += ring[2][r0][x] * strength
+			} else if mode == DitherBayer {
+				off := bRow[x&3] * bayerStep
+				v[0] += off
+				v[1] += off
+				v[2] += off
 			}
-			if mode == DitherBayer {
-				// Ordered dithering offsets the value by a fraction of one palette
-				// step, taken from the Bayer matrix.
-				step := 255.0 / float64(levels-1)
-				offset := (bayerValue(x, y) - 0.5) * step * strength
-				v[0] += offset
-				v[1] += offset
-				v[2] += offset
-			}
-			q := [3]uint8{}
+
+			var q [3]uint8
 			if gray && levels == 2 {
-				// A two-level monochrome image has exactly one decision to make per
-				// pixel, and the threshold is that decision. Quantising to an evenly
-				// spaced 0/255 palette would ignore the slider the page offers, which is
-				// what made 亮度阈值 look broken.
 				lum := 0.299*v[0] + 0.587*v[1] + 0.114*v[2]
 				white := lum >= float64(threshold)
 				if invert {
 					white = !white
 				}
-				level := uint8(0)
+				var lv uint8
 				if white {
-					level = 255
+					lv = 255
 				}
-				q[0], q[1], q[2] = level, level, level
-				dst := color.NRGBA{R: q[0], G: q[1], B: q[2], A: 255}
-				out.SetNRGBA(x, y, dst)
-				seen[uint32(dst.R)<<16|uint32(dst.G)<<8|uint32(dst.B)] = struct{}{}
-				if mode == DitherFloyd || mode == DitherAtkinson {
-					for ch := 0; ch < 3; ch++ {
-						diffuse(v[ch]-float64(q[ch]), x, y, w, h, mode, errR, errG, errB, ch)
-					}
+				q = [3]uint8{lv, lv, lv}
+				if !hitGray[lv] {
+					hitGray[lv] = true
+					grayCount++
 				}
-				continue
-			}
-			if gray {
-				for channel := range q {
-					q[channel] = palette[nearestPaletteIndex(v[channel], palette)]
+			} else if gray {
+				q0 := palette[nearestPaletteIndex(v[0], palette)]
+				q1 := palette[nearestPaletteIndex(v[1], palette)]
+				q2 := palette[nearestPaletteIndex(v[2], palette)]
+				if invert {
+					q0 = 255 - q0
+				}
+				q = [3]uint8{q0, q0, q0}
+				_ = q1
+				_ = q2
+				if !hitGray[q0] {
+					hitGray[q0] = true
+					grayCount++
 				}
 			} else {
-				chosen := nearestPixelColor(v, colors)
-				q = [3]uint8{chosen.R, chosen.G, chosen.B}
-			}
-			if gray {
-				if invert {
-					q[0] = 255 - q[0]
+				chosen, idx := nearestPixelColor(v, colors)
+				if idx < len(hitColors) {
+					hitColors[idx] = true
 				}
-				q[1], q[2] = q[0], q[0]
-			} else if invert {
-				q[0], q[1], q[2] = 255-q[0], 255-q[1], 255-q[2]
+				q = [3]uint8{chosen.R, chosen.G, chosen.B}
+				if invert {
+					q[0], q[1], q[2] = 255-q[0], 255-q[1], 255-q[2]
+				}
 			}
-			dst := color.NRGBA{R: q[0], G: q[1], B: q[2], A: 255}
-			out.SetNRGBA(x, y, dst)
-			seen[uint32(dst.R)<<16|uint32(dst.G)<<8|uint32(dst.B)] = struct{}{}
-			if mode == DitherFloyd || mode == DitherAtkinson {
+
+			dr[o+0], dr[o+1], dr[o+2], dr[o+3] = q[0], q[1], q[2], 255
+			if useDiffusion {
 				for ch := 0; ch < 3; ch++ {
 					err := v[ch] - float64(q[ch])
-					diffuse(err, x, y, w, h, mode, errR, errG, errB, ch)
+					if mode == DitherFloyd {
+						if x+1 < w {
+							ring[ch][r0][x+1] += err * (7.0 / 16)
+						}
+						if y+1 < h {
+							if x > 0 {
+								ring[ch][r1][x-1] += err * (3.0 / 16)
+							}
+							ring[ch][r1][x] += err * (5.0 / 16)
+							if x+1 < w {
+								ring[ch][r1][x+1] += err * (1.0 / 16)
+							}
+						}
+					} else {
+						if x+1 < w {
+							ring[ch][r0][x+1] += err * (1.0 / 8)
+						}
+						if x+2 < w {
+							ring[ch][r0][x+2] += err * (1.0 / 8)
+						}
+						if y+1 < h {
+							if x > 0 {
+								ring[ch][r1][x-1] += err * (1.0 / 8)
+							}
+							ring[ch][r1][x] += err * (1.0 / 8)
+							if x+1 < w {
+								ring[ch][r1][x+1] += err * (1.0 / 8)
+							}
+						}
+						if y+2 < h {
+							ring[ch][r2][x] += err * (1.0 / 8)
+						}
+					}
 				}
 			}
 		}
 	}
-	_ = threshold
-	return out, len(seen)
-}
-
-// diffuse spreads one channel's quantisation error to the neighbouring pixels.
-func diffuse(err float64, x, y, w, h int, mode string, errR, errG, errB [][]float64, ch int) {
-	plane := errR
-	if ch == 1 {
-		plane = errG
-	} else if ch == 2 {
-		plane = errB
+	if gray {
+		return out, grayCount
 	}
-	add := func(px, py int, factor float64) {
-		if px < 0 || py < 0 || px >= w || py >= h {
-			return
+	used := 0
+	for _, h := range hitColors {
+		if h {
+			used++
 		}
-		plane[py][px] += err * factor
 	}
-	switch mode {
-	case DitherFloyd:
-		add(x+1, y, 7.0/16)
-		add(x-1, y+1, 3.0/16)
-		add(x, y+1, 5.0/16)
-		add(x+1, y+1, 1.0/16)
-	case DitherAtkinson:
-		// Atkinson diffuses only 6/8 of the error, which is what makes it keep
-		// more contrast than Floyd–Steinberg.
-		add(x+1, y, 1.0/8)
-		add(x+2, y, 1.0/8)
-		add(x-1, y+1, 1.0/8)
-		add(x, y+1, 1.0/8)
-		add(x+1, y+1, 1.0/8)
-		add(x, y+2, 1.0/8)
-	}
+	return out, used
 }
 
-// buildPalette builds the evenly spaced luminance (or colour) steps.
-func buildPalette(levels int, gray bool) []uint8 {
+func buildPalette(levels int) []uint8 {
 	out := make([]uint8, levels)
 	for i := 0; i < levels; i++ {
 		out[i] = uint8(float64(i)*255/float64(levels-1) + 0.5)
@@ -413,46 +371,24 @@ func buildPalette(levels int, gray bool) []uint8 {
 	return out
 }
 
-// nearestPaletteIndex finds the closest step.
 func nearestPaletteIndex(v float64, palette []uint8) int {
 	best := 0
-	bestDist := math1e9
+	bestDist := 1e18
 	for i, p := range palette {
 		d := v - float64(p)
 		if d < 0 {
 			d = -d
 		}
 		if d < bestDist {
-			bestDist = d
-			best = i
+			bestDist, best = d, i
 		}
 	}
 	return best
 }
 
-const math1e9 = 1e18
-
-// bayerValue returns the 4×4 ordered-dither threshold at one pixel, in 0..1.
-func bayerValue(x, y int) float64 {
-	matrix := [4][4]int{
-		{0, 8, 2, 10},
-		{12, 4, 14, 6},
-		{3, 11, 1, 9},
-		{15, 7, 13, 5},
-	}
-	return (float64(matrix[y%4][x%4]) + 0.5) / 16
-}
-
-// writeOneBitPNG writes the picture as a real bitDepth=1 PNG.
 func writeOneBitPNG(img image.Image, req PixelRequest, target string) error {
-	black := markColor(req.Black)
-	if strings.TrimSpace(req.Black) == "" {
-		black = color.NRGBA{A: 255}
-	}
-	white := markColor(req.White)
-	if strings.TrimSpace(req.White) == "" {
-		white = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
-	}
+	black := colorOrDefault(req.Black, color.NRGBA{A: 255})
+	white := colorOrDefault(req.White, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
 	mask := png1bit.FromImage(img, 128, req.Invert, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
 	raw, err := png1bit.Encode(mask, png1bit.Options{ColorType: png1bit.Gray, Black: black, White: white})
 	if err != nil {

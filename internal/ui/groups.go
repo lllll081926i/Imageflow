@@ -52,17 +52,17 @@ const (
 // the tools an ordinary user opens most; optional and frozen features come last so
 // they never push a daily tool below the fold.
 var toolGroups = []toolGroup{
-	{Key: GroupCore, Label: "基础处理", Hint: "日常最高频的转换、尺寸、裁剪、压缩与基础编辑",
+	{Key: GroupCore, Label: "基础处理", Hint: "转换、缩放、裁剪、压缩与基础编辑",
 		Icon: lucide.Scaling},
-	{Key: GroupCreator, Label: "创作与排版", Hint: "宫格、拼图、长图、水印、文字制图、标注与截图美化",
+	{Key: GroupCreator, Label: "创作与排版", Hint: "宫格、拼图、长图、水印、图文、标注与截图美化",
 		Icon: lucide.LayoutTemplate},
-	{Key: GroupStudio, Label: "专业图像", Hint: "调色、滤镜、像素级对比与直方图分析",
+	{Key: GroupStudio, Label: "专业图像", Hint: "调色、滤镜、画质对比与直方图分析",
 		Icon: lucide.SlidersHorizontal},
-	{Key: GroupMedia, Label: "动态与素材", Hint: "动图、图标、取色、点阵与表情包",
+	{Key: GroupMedia, Label: "动态与素材", Hint: "动图处理、应用图标、取色、点阵与表情包",
 		Icon: lucide.Film},
-	{Key: GroupAI, Label: "智能增强", Hint: "可选的本地 AI 组件：高清放大与智能抠图；未安装时不影响其它工具",
+	{Key: GroupAI, Label: "智能增强", Hint: "本地 AI 超分放大与智能抠图（按需安装）",
 		Icon: lucide.Sparkles},
-	{Key: GroupLegacy, Label: "历史功能", Hint: "保留的旧入口，冻结维护、不再扩展",
+	{Key: GroupLegacy, Label: "历史功能", Hint: "归档功能，保持兼容维护",
 		Icon: lucide.FileText},
 }
 
@@ -130,37 +130,37 @@ var toolGroupOf = map[string]string{
 // toolSummary is the one-line description a landing-page card shows. It says what
 // the page does in the user's words, not the engine's.
 var toolSummary = map[string]string{
-	ToolConvert:  "转成 JPG、PNG、WebP、AVIF、TIFF、BMP 或 ICO，可选保留元数据",
-	ToolResize:   "按比例、长边、短边缩放，或一次导出多种尺寸",
-	ToolCrop:     "常用比例与九宫取景，可加圆角与填充色",
-	ToolCompress: "调整编码质量，或使用 PNG / WebP 无损压缩，保持像素尺寸",
-	ToolEdit:     "旋转、翻转、画布、边框、圆角、投影与基础调色，可撤销",
+	ToolConvert:  "多格式批量互转，可选保留元数据",
+	ToolResize:   "按比例、长边、短边或预设多尺寸缩放",
+	ToolCrop:     "按比例与九宫锚点裁剪，支持圆角与填充",
+	ToolCompress: "调整编码质量或无损压缩，保持原像素尺寸",
+	ToolEdit:     "旋转、镜像、画布边距、边框圆角与基础调色",
 
-	ToolGrid:       "把一张图切成 2×2 到 5×5 的等分宫格",
-	ToolLayoutPage: "按行列切分，可先裁成正方形",
-	ToolCollage:    "1–16 张模板拼图，逐格取景、标注与水印",
-	ToolStitch:     "横向或纵向拼成长图，可设间距、背景与边框",
-	ToolWatermark:  "文字水印，九宫位置、平铺、描边与投影",
-	ToolRichText:   "标题、正文、列表与配图排版成一张图片",
-	ToolAnnotate:   "箭头、形状、文字、马赛克与不可逆安全遮盖",
-	ToolScreenshot: "留白、圆角、投影与渐变背景的截图美化",
-	ToolStudio:     "图片 / 文字 / 形状图层画布，位置尺寸与层级可调",
+	ToolGrid:       "按 2×2 至 5×5 等分切图",
+	ToolLayoutPage: "按指定行列切分，支持先裁方后切图",
+	ToolCollage:    "1–16 图模板拼图，支持局部调整与标注水印",
+	ToolStitch:     "横向或纵向无缝/带框拼成长图",
+	ToolWatermark:  "批量文字水印，支持九宫定位、平铺与描边阴影",
+	ToolRichText:   "将标题、段落、列表与配图排版生成图片",
+	ToolAnnotate:   "矢量标注、文字批注与不可逆区域遮盖",
+	ToolScreenshot: "自定义留白、圆角、投影与渐变背板美化",
+	ToolStudio:     "多图层自由排版画布，支持位置尺寸与层级调整",
 
-	ToolGrade:    "曝光、明暗、颜色、色阶、曲线与 3D LUT 调色",
-	ToolFilter:   "黑白、复古、模糊、锐化、浮雕、边缘与像素化",
-	ToolCompare:  "PSNR、SSIM、通道差与差异图，可选对齐方式",
-	ToolAnalysis: "RGB、亮度与 Alpha 直方图，过曝与透明像素统计",
+	ToolGrade:    "曝光、色调、色阶、曲线与 3D LUT 调色",
+	ToolFilter:   "黑白、复古、模糊、锐化、浮雕与像素化",
+	ToolCompare:  "像素对齐对比与 PSNR / SSIM / 差异图分析",
+	ToolAnalysis: "RGB、亮度及透明通道直方图与像素取样",
 
-	ToolGIF:     "帧导出、倒放、变速、缩放与 GIF/APNG/WebP 互转",
-	ToolIcon:    "多尺寸 PNG、ICO、favicon 与内嵌 PNG 的 SVG",
-	ToolPalette: "主题色与 2–16 色调色板提取",
-	ToolPixel:   "严格黑白与抖动点阵，可选真正的 1-bit PNG",
-	ToolEmote:   "上下字幕、居中大字与对话气泡，动图可按帧加字",
+	ToolGIF:     "动图帧提取、倒放变速、体积压缩与跨格式互转",
+	ToolIcon:    "生成多尺寸 PNG、ICO、Favicon 与 SVG 图标",
+	ToolPalette: "提取图片主色与 2–16 色配色彩虹卡",
+	ToolPixel:   "风格化像素点阵与真 1-bit 黑白 PNG 转换",
+	ToolEmote:   "静态图与动图逐帧添加字幕、大字或气泡",
 
-	ToolUpscale: "一键下载 Upscayl 组件，本地放大与拖线对比",
-	ToolCutout:  "本地模型去背景，输出透明 PNG，不改动原像素颜色",
+	ToolUpscale: "基于本地模型的 AI 超分辨率放大与滑动对比",
+	ToolCutout:  "本地 AI 主体抠图，输出透明背景 PNG",
 
-	ToolPDF: "纸张、方向、边距与网格拼版（冻结维护）",
+	ToolPDF: "将多张图片按版式合并为 PDF 文档",
 }
 
 // toolKeywords are the extra search terms a page answers to. They are what a user

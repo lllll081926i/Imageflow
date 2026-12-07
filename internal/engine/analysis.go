@@ -1,20 +1,14 @@
 package engine
 
-// analysis.go computes the histograms and statistics of the 图像分析 page.
-//
-// Big pictures are scanned on a stride and the result is labelled as sampled, so
-// the page never presents an approximation as an exact whole-image count.
-
 import (
 	"image"
 	"image/color"
 	"math"
+	"sync"
 )
 
-// Histogram is one channel's 256-bin distribution.
 type Histogram [256]int
 
-// Total is the number of samples that fell into the histogram.
 func (h Histogram) Total() int {
 	n := 0
 	for _, v := range h {
@@ -23,42 +17,34 @@ func (h Histogram) Total() int {
 	return n
 }
 
-// AnalysisRequest names what to measure.
 type AnalysisRequest struct {
-	Image image.Image
-	// MaxSamples caps how many pixels are read. 0 means "scan everything".
+	Image      image.Image
 	MaxSamples int
 }
 
-// AnalysisResult carries every measurement the page shows.
 type AnalysisResult struct {
-	Width, Height int
-	// SampledPixels is how many pixels were actually read.
-	SampledPixels int
-	// Sampled is true when the scan skipped pixels, so the UI can label the
-	// numbers as 采样统计 instead of claiming an exact whole-image count.
-	Sampled bool
-
-	Red, Green, Blue, Luma, Alpha Histogram
-
-	// OverexposedPixels and UnderexposedPixels count fully clipped luminance.
-	OverexposedPixels  int
-	UnderexposedPixels int
-	// TransparentPixels counts A < 255; FullyTransparent counts A == 0.
+	Width, Height          int
+	SampledPixels          int
+	Sampled                bool
+	Red, Green, Blue       Histogram
+	Luma, Alpha            Histogram
+	OverexposedPixels      int
+	UnderexposedPixels     int
 	TransparentPixels      int
 	FullyTransparentPixels int
-	// MeanLuma and MeanAlpha are the averages over the sampled pixels.
-	MeanLuma  float64
-	MeanAlpha float64
-	// UniqueColors is the number of distinct 24-bit colours seen while sampling.
-	UniqueColors int
-	// Opaque reports whether every sampled pixel was fully opaque.
-	Opaque bool
-	// HasAlpha reports whether any sampled pixel was translucent.
-	HasAlpha bool
+	MeanLuma               float64
+	MeanAlpha              float64
+	UniqueColors           int
+	Opaque                 bool
+	HasAlpha               bool
 }
 
-// Analyze measures one image.
+var colorBitsetPool = sync.Pool{
+	New: func() any {
+		return new([1 << 18]uint64)
+	},
+}
+
 func Analyze(req AnalysisRequest) AnalysisResult {
 	if req.Image == nil {
 		return AnalysisResult{}
@@ -70,59 +56,74 @@ func Analyze(req AnalysisRequest) AnalysisResult {
 	if total == 0 {
 		return out
 	}
-	// The stride keeps the scan bounded. A prime-ish step avoids landing on the
-	// same column of every row, which would bias a checkerboard pattern.
 	stride := 1
 	if req.MaxSamples > 0 && total > req.MaxSamples {
-		stride = int(math.Ceil(math.Sqrt(float64(total) / float64(req.MaxSamples))))
-		if stride < 1 {
-			stride = 1
-		}
+		stride = max(1, int(math.Ceil(math.Sqrt(float64(total)/float64(req.MaxSamples)))))
 		out.Sampled = true
 	}
-	colors := make(map[uint32]struct{}, 4096)
-	uniqueOverflow := false
+
+	src := asNRGBA(req.Image)
 	var lumaSum, alphaSum float64
+	unique := 0
+	uniqueOverflow := false
+
+	var bs *[1 << 18]uint64
+	var smallColors map[uint32]struct{}
+	if total/max(1, stride*stride) < 16384 {
+		smallColors = make(map[uint32]struct{}, 1024)
+	} else {
+		bs = colorBitsetPool.Get().(*[1 << 18]uint64)
+		clear(bs[:])
+		defer colorBitsetPool.Put(bs)
+	}
+
 	for y := 0; y < h; y += stride {
+		row := src.Pix[y*src.Stride:]
 		for x := 0; x < w; x += stride {
-			c := color.NRGBAModel.Convert(req.Image.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
-			out.Red[c.R]++
-			out.Green[c.G]++
-			out.Blue[c.B]++
-			out.Alpha[c.A]++
-			luma := int(lumaOf(c) + 0.5)
-			if luma < 0 {
-				luma = 0
-			}
-			if luma > 255 {
-				luma = 255
-			}
+			o := x * 4
+			r, g, bl, a := row[o+0], row[o+1], row[o+2], row[o+3]
+			out.Red[r]++
+			out.Green[g]++
+			out.Blue[bl]++
+			out.Alpha[a]++
+			luma := int(luma8(r, g, bl))
 			out.Luma[luma]++
 			lumaSum += float64(luma)
-			alphaSum += float64(c.A)
+			alphaSum += float64(a)
 			out.SampledPixels++
-			if luma == 255 && c.R == 255 && c.G == 255 && c.B == 255 {
+			if luma == 255 && r == 255 && g == 255 && bl == 255 {
 				out.OverexposedPixels++
 			}
-			if c.R == 0 && c.G == 0 && c.B == 0 {
+			if r == 0 && g == 0 && bl == 0 {
 				out.UnderexposedPixels++
 			}
-			if c.A < 255 {
+			if a < 255 {
 				out.TransparentPixels++
 				out.Opaque = false
 				out.HasAlpha = true
-				if c.A == 0 {
+				if a == 0 {
 					out.FullyTransparentPixels++
 				}
 			}
 			if !uniqueOverflow {
-				key := uint32(c.R)<<16 | uint32(c.G)<<8 | uint32(c.B)
-				if _, ok := colors[key]; !ok {
-					colors[key] = struct{}{}
-					// 1 048 576 distinct colours is already beyond what a caption
-					// can show meaningfully; the count becomes "100 万+".
-					if len(colors) >= 1<<20 {
-						uniqueOverflow = true
+				key := uint32(r)<<16 | uint32(g)<<8 | uint32(bl)
+				if smallColors != nil {
+					if _, ok := smallColors[key]; !ok {
+						smallColors[key] = struct{}{}
+						unique++
+						if unique >= 1<<20 {
+							uniqueOverflow = true
+						}
+					}
+				} else {
+					word := key >> 6
+					mask := uint64(1) << (key & 63)
+					if bs[word]&mask == 0 {
+						bs[word] |= mask
+						unique++
+						if unique >= 1<<20 {
+							uniqueOverflow = true
+						}
 					}
 				}
 			}
@@ -135,12 +136,11 @@ func Analyze(req AnalysisRequest) AnalysisResult {
 	if uniqueOverflow {
 		out.UniqueColors = -1
 	} else {
-		out.UniqueColors = len(colors)
+		out.UniqueColors = unique
 	}
 	return out
 }
 
-// HistogramPeak returns the tallest bin, which the page uses to scale the chart.
 func (h Histogram) HistogramPeak() int {
 	peak := 0
 	for _, v := range h {
@@ -151,8 +151,6 @@ func (h Histogram) HistogramPeak() int {
 	return peak
 }
 
-// LogScaled returns the bin heights on a logarithmic axis, so a distribution with
-// one enormous spike still shows the rest.
 func (h Histogram) LogScaled() Histogram {
 	var out Histogram
 	for i, v := range h {
@@ -164,8 +162,6 @@ func (h Histogram) LogScaled() Histogram {
 	return out
 }
 
-// SamplePixel reports the colour under one probe, which the analysis page shows
-// next to the histogram. It returns false when the point is outside the image.
 func SamplePixel(img image.Image, x, y int) (color.NRGBA, bool) {
 	if img == nil {
 		return color.NRGBA{}, false
@@ -177,8 +173,6 @@ func SamplePixel(img image.Image, x, y int) (color.NRGBA, bool) {
 	return color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA), true
 }
 
-// ContrastRatio is the WCAG contrast ratio between two colours, used by the
-// colour page as a readability reference.
 func ContrastRatio(a, b color.NRGBA) float64 {
 	la := relativeLuminance(a)
 	lb := relativeLuminance(b)
@@ -188,7 +182,6 @@ func ContrastRatio(a, b color.NRGBA) float64 {
 	return (la + 0.05) / (lb + 0.05)
 }
 
-// relativeLuminance is the WCAG 2.1 definition, not the perceptual luma.
 func relativeLuminance(c color.NRGBA) float64 {
 	channel := func(v uint8) float64 {
 		s := float64(v) / 255

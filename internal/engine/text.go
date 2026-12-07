@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
+	"math"
 	"strings"
 
 	"golang.org/x/image/font"
@@ -65,20 +66,22 @@ func drawFace(dst draw.Image, text string, x, y float32, face font.Face, c color
 		d.DrawString(text)
 		return
 	}
-	// Emulate a stroke by drawing the glyphs around the origin; an outline
-	// library is not needed for the widths this tool offers.
-	steps := stroke * 8
-	if steps < 8 {
-		steps = 8
-	}
+	steps := max(8, stroke*8)
+	type pt struct{ dx, dy int }
+	seen := make(map[pt]struct{}, steps)
+	d := font.Drawer{Dst: dst, Src: image.NewUniform(strokeCol), Face: face}
+	ix, iy := int(x), int(y)
 	for i := 0; i < steps; i++ {
-		angle := float64(i) * 2 * 3.141592653589793 / float64(steps)
-		dx := int(float64(stroke)*1.4*cos(angle) + 0.5)
-		dy := int(float64(stroke)*1.4*sin(angle) + 0.5)
-		d := font.Drawer{
-			Dst: dst, Src: image.NewUniform(strokeCol), Face: face,
-			Dot: fixed.Point26_6{X: fixed.I(int(x) + dx), Y: fixed.I(int(y) + dy)},
+		angle := float64(i) * 2 * math.Pi / float64(steps)
+		p := pt{
+			dx: int(float64(stroke)*1.4*math.Cos(angle) + 0.5),
+			dy: int(float64(stroke)*1.4*math.Sin(angle) + 0.5),
 		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		d.Dot = fixed.Point26_6{X: fixed.I(ix + p.dx), Y: fixed.I(iy + p.dy)}
 		d.DrawString(text)
 	}
 }
@@ -178,6 +181,3 @@ func hexToColor(value string, alpha uint8) color.NRGBA {
 	}
 	return color.NRGBA{R: r, G: g, B: b, A: alpha}
 }
-
-func cos(v float64) float64 { return cosTable(v) }
-func sin(v float64) float64 { return sinTable(v) }

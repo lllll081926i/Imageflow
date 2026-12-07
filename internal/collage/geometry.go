@@ -55,11 +55,11 @@ func CanvasSize(aspectW, aspectH float64, longEdge int) (int, int) {
 	if aspectW >= aspectH {
 		w := longEdge
 		h := int(float64(longEdge) * aspectH / aspectW)
-		return w, maxInt(1, h)
+		return w, max(1, h)
 	}
 	h := longEdge
 	w := int(float64(longEdge) * aspectW / aspectH)
-	return maxInt(1, w), h
+	return max(1, w), h
 }
 
 // Layout resolves the cells in pixels.
@@ -120,10 +120,3 @@ func Hit(cells []RectPx, x, y int) int {
 }
 
 func intRound(v float64) int { return int(v + 0.5) }
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}

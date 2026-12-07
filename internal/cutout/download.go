@@ -2,20 +2,15 @@ package cutout
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"fmt"
-	"io"
+	"errors"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
-	"time"
 
-	"golang.org/x/net/http/httpproxy"
+	"github.com/lllll081926i/imageflow-go/internal/netdl"
 )
 
 // 下载与安装遵循 upscale 包已经验收过的同一条路径：固定地址 + 固定 SHA256、
@@ -167,14 +162,8 @@ func DownloadModel(ctx context.Context, modelsDir, name string, options Download
 		return "", newError(CodeModelInvalid, "模型目录不可写：%v", err)
 	}
 	defer os.RemoveAll(stage)
-	temp, err := os.CreateTemp(stage, "download-*.part")
-	if err != nil {
-		return "", newError(CodeModelInvalid, "模型目录不可写：%v", err)
-	}
-	tempPath := temp.Name()
-	defer os.Remove(tempPath)
-	hash, size, err := fetch(ctx, client, address, temp, spec.Size, maxModelBytes, progress)
-	temp.Close()
+	tempPath := filepath.Join(stage, "download.part")
+	hash, size, err := fetch(ctx, client, address, tempPath, spec.Size, maxModelBytes, progress)
 	if err != nil {
 		return "", err
 	}
@@ -186,7 +175,7 @@ func DownloadModel(ctx context.Context, modelsDir, name string, options Download
 	}
 	installMu.Lock()
 	defer installMu.Unlock()
-	if err := commitFile(tempPath, target); err != nil {
+	if err := commitFile(tempPath, target, size, hash); err != nil {
 		return "", err
 	}
 	if err := recordModel(modelsDir, spec.Name, hash); err != nil {
@@ -228,14 +217,8 @@ func DownloadLibrary(ctx context.Context, modelsDir string, options DownloadOpti
 		return "", newError(CodeEngineMissing, "模型目录不可写：%v", err)
 	}
 	defer os.RemoveAll(stage)
-	archive, err := os.CreateTemp(stage, "library-*.zip")
-	if err != nil {
-		return "", newError(CodeEngineMissing, "模型目录不可写：%v", err)
-	}
-	archivePath := archive.Name()
-	defer os.Remove(archivePath)
-	hash, size, err := fetch(ctx, client, address, archive, library.Size, maxLibraryBytes, progress)
-	archive.Close()
+	archivePath := filepath.Join(stage, "library.zip")
+	hash, size, err := fetch(ctx, client, address, archivePath, library.Size, maxLibraryBytes, progress)
 	if err != nil {
 		return "", err
 	}
@@ -258,178 +241,61 @@ func DownloadLibrary(ctx context.Context, modelsDir string, options DownloadOpti
 	return target, nil
 }
 
-// assetURL 按下载源拼出实际地址。
-//
-// mirror 只做前缀拼接：它不改变校验，也不改变目标文件，只改变字节从哪台机器来。
 func assetURL(options DownloadOptions, rawURL string) (string, error) {
 	if rawURL == "" {
 		return "", newError(CodeModelInvalid, "该组件没有登记下载地址")
 	}
-	switch options.Source {
-	case "", "github":
-		return rawURL, nil
-	case "mirror":
-		mirror := options.Mirror
-		if mirror == "" {
-			mirror = DefaultMirror
-		}
-		parsed, err := url.Parse(mirror)
-		if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil ||
-			parsed.RawQuery != "" || parsed.Fragment != "" {
-			return "", newError(CodeBadRequest, "加速地址必须是不带账户、查询参数或片段的 HTTPS 前缀")
-		}
-		return strings.TrimRight(mirror, "/") + "/" + rawURL, nil
-	default:
-		return "", newError(CodeBadRequest, "未知的下载源：%s", options.Source)
+	out, err := netdl.ValidateMirrorURL(options.Source, options.Mirror, DefaultMirror, rawURL)
+	if err != nil {
+		return "", newError(CodeBadRequest, "%v", err)
 	}
+	return out, nil
 }
 
-// downloadClient 按代理模式构造客户端。行为与 upscale 包一致：
-//
-//   - system：环境代理 → Windows 静态代理 → DefaultProxy，全程不静默直连；
-//   - custom：只用给定代理；
-//   - direct：不使用代理。
 func downloadClient(options DownloadOptions) (*http.Client, error) {
-	mode := options.ProxyMode
-	if mode == "" {
-		mode = "system"
+	client, err := netdl.NewClient(netdl.ProxyOptions{
+		ProxyMode:    options.ProxyMode,
+		ProxyURL:     options.ProxyURL,
+		DefaultProxy: DefaultProxy,
+	})
+	if err != nil {
+		return nil, newError(CodeBadRequest, "%v", err)
 	}
-	endpoint := options.ProxyURL
-	if endpoint == "" {
-		endpoint = DefaultProxy
-	}
-	fallback, err := parseProxy(endpoint)
-	if err != nil && mode != "direct" {
-		return nil, err
-	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	switch mode {
-	case "direct":
-		transport.Proxy = nil
-	case "custom":
-		transport.Proxy = http.ProxyURL(fallback)
-	case "system":
-		environment := httpproxy.FromEnvironment().ProxyFunc()
-		transport.Proxy = func(request *http.Request) (*url.URL, error) {
-			if configured, err := environment(request.URL); err != nil || configured != nil {
-				return configured, err
-			}
-			if configured, err := platformProxy(request.URL); err != nil || configured != nil {
-				return configured, err
-			}
-			return fallback, nil
-		}
-	default:
-		return nil, newError(CodeBadRequest, "未知代理模式：%s", mode)
-	}
-	return &http.Client{
-		Transport: transport,
-		Timeout:   30 * time.Minute,
-		CheckRedirect: func(request *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return fmt.Errorf("下载重定向次数过多")
-			}
-			if request.URL.Scheme != "https" {
-				return fmt.Errorf("拒绝下载跳转到非 HTTPS 地址")
-			}
-			return nil
-		},
-	}, nil
+	return client, nil
 }
 
-// parseProxy 校验代理地址。
-func parseProxy(value string) (*url.URL, error) {
-	parsed, err := url.Parse(value)
-	if err != nil || parsed.Host == "" || parsed.Opaque != "" ||
-		(parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return nil, newError(CodeBadRequest, "代理地址无效")
-	}
-	switch parsed.Scheme {
-	case "http", "https", "socks5", "socks5h":
-	default:
-		return nil, newError(CodeBadRequest, "代理必须使用 http、https 或 socks5 协议")
-	}
-	return parsed, nil
-}
-
-// fetch 把响应写进目标文件，同时算 SHA256 与字节数，并回调进度。
-func fetch(ctx context.Context, client *http.Client, address string, target io.Writer,
+func fetch(ctx context.Context, client *http.Client, address, destPath string,
 	expected int64, limit int64, progress func(int64, int64)) (string, int64, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
-	if err != nil {
-		return "", 0, newError(CodeBadRequest, "%v", err)
-	}
-	request.Header.Set("User-Agent", "ImageFlow-cutout-downloader")
-	response, err := client.Do(request)
-	if err != nil {
-		return "", 0, newError(CodeEngineMissing, "下载失败（未自动绕过代理）：%v", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return "", 0, newError(CodeEngineMissing, "下载失败：HTTP %d", response.StatusCode)
-	}
-	if response.ContentLength > limit {
-		return "", 0, newError(CodeEngineMissing, "下载内容超过 %d MiB 上限", limit>>20)
-	}
-	hash := sha256.New()
-	writer := io.MultiWriter(target, hash)
-	buffer := make([]byte, 64<<10)
-	total := int64(0)
-	last := time.Time{}
-	for {
-		if err := ctx.Err(); err != nil {
-			return "", total, newError(CodeCancelled, "已取消下载")
-		}
-		count, readErr := response.Body.Read(buffer)
-		if count > 0 {
-			total += int64(count)
-			if total > limit {
-				return "", total, newError(CodeEngineMissing, "下载内容超过 %d MiB 上限", limit>>20)
-			}
-			if _, err := writer.Write(buffer[:count]); err != nil {
-				return "", total, newError(CodeEngineMissing, "写入失败：%v", err)
-			}
-			if progress != nil && time.Since(last) >= 100*time.Millisecond {
-				progress(total, expected)
-				last = time.Now()
-			}
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return "", total, newError(CodeEngineMissing, "读取响应失败：%v", readErr)
-		}
-	}
+	var wrappedProgress func(int64, int64)
 	if progress != nil {
-		progress(total, expected)
+		wrappedProgress = func(got, total int64) {
+			if total <= 0 && expected > 0 {
+				total = expected
+			}
+			progress(got, total)
+		}
 	}
-	return hex.EncodeToString(hash.Sum(nil)), total, nil
+	hash, err := netdl.FetchToFile(ctx, client, address, "ImageFlow-cutout-downloader", destPath, limit, wrappedProgress)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", 0, newError(CodeCancelled, "已取消下载")
+		}
+		return "", 0, newError(CodeEngineMissing, "%v", err)
+	}
+	info, err := os.Stat(destPath)
+	if err != nil {
+		return "", 0, newError(CodeEngineMissing, "读取下载文件失败：%v", err)
+	}
+	return hash, info.Size(), nil
 }
 
-// commitFile 原子地把临时文件改名到目标。
-//
-// 目标已存在且内容不同则拒绝覆盖：这与 upscale 包对模型目录的处理一致，避免把
-// 用户手动放入的模型悄悄替换掉。
-func commitFile(tempPath, target string) error {
-	if info, err := os.Lstat(target); err == nil {
-		if !info.Mode().IsRegular() {
-			return newError(CodeModelInvalid, "目标路径已被占用：%s", filepath.Base(target))
-		}
-		existing, err := os.ReadFile(target)
-		if err != nil {
-			return newError(CodeModelInvalid, "读取已有文件失败：%v", err)
-		}
-		incoming, err := os.ReadFile(tempPath)
-		if err != nil {
-			return newError(CodeModelInvalid, "读取临时文件失败：%v", err)
-		}
-		if len(existing) == len(incoming) && string(existing) == string(incoming) {
-			return nil
-		}
-		return newError(CodeModelInvalid, "目标已存在且内容不同，未覆盖：%s", filepath.Base(target))
-	} else if !os.IsNotExist(err) {
+func commitFile(tempPath, target string, wantSize int64, wantSHA256 string) error {
+	info, err := os.Lstat(target)
+	if err == nil && !info.Mode().IsRegular() {
+		return newError(CodeModelInvalid, "目标路径已被占用：%s", filepath.Base(target))
+	}
+	if err := netdl.CommitFileVerified(tempPath, target, wantSize, wantSHA256); err != nil {
 		return newError(CodeModelInvalid, "%v", err)
 	}
-	return os.Rename(tempPath, target)
+	return nil
 }
