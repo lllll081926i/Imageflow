@@ -114,8 +114,15 @@ func Grade(src image.Image, p GradeParams) image.Image {
 			gammaLUT[i] = math.Pow(float64(i)/1024, invG)
 		}
 	}
+	invLevelsSpan := 1 / levelsSpan
 	evalLevels := func(v float64) float64 {
-		t := clampF((v-inBlack)/levelsSpan, 0, 1)
+		t := (v - inBlack) * invLevelsSpan
+		if t <= 0 {
+			return outBlack
+		}
+		if t >= 1 {
+			return outBlack + outSpan
+		}
 		if gamma != 1 {
 			pos := t * 1024
 			idx := int(pos)
@@ -182,62 +189,133 @@ func Grade(src image.Image, p GradeParams) image.Image {
 		return dst
 	}
 
+	// Precompute float32 LUTs for fast per-pixel shading when cross-channel ops run.
+	var pre32 [256]float32
+	for i := range 256 {
+		pre32[i] = float32(preLUT[i])
+	}
+	var gamma32 [1025]float32
+	if hasLevels && gamma != 1 {
+		for i := range gammaLUT {
+			gamma32[i] = float32(gammaLUT[i])
+		}
+	}
+	inBlack32 := float32(inBlack)
+	invLevelsSpan32 := float32(invLevelsSpan)
+	outBlack32 := float32(outBlack)
+	outSpan32 := float32(outSpan)
+	hasGamma := hasLevels && gamma != 1
+	rGain32, gGain32, bGain32 := float32(rGain), float32(gGain), float32(bGain)
+	highlights32, shadows32 := float32(highlights), float32(shadows)
+	vibrance32, saturation32 := float32(vibrance), float32(saturation)
+	const inv255f32 = float32(1.0 / 255.0)
+
 	parallelRows(h, w*h, func(y0, y1 int) {
 		for y := y0; y < y1; y++ {
 			sRow := srcNRGBA.Pix[y*srcNRGBA.Stride:]
 			dRow := dst.Pix[y*dst.Stride:]
 			for x := 0; x < w; x++ {
 				o := x * 4
-				r := preLUT[sRow[o+0]]
-				g := preLUT[sRow[o+1]]
-				bl := preLUT[sRow[o+2]]
+				r := pre32[sRow[o+0]]
+				g := pre32[sRow[o+1]]
+				bl := pre32[sRow[o+2]]
 				if hasTone {
 					lum := 0.2126*r + 0.7152*g + 0.0722*bl
-					if delta := toneRecovery(lum, highlights, shadows); delta != 0 {
-						r += delta
-						g += delta
-						bl += delta
+					t := lum * inv255f32
+					if t < 0 {
+						t = 0
+					} else if t > 1 {
+						t = 1
 					}
+					var delta float32
+					if highlights32 != 0 {
+						delta -= highlights32 * t * t * 70
+					}
+					if shadows32 != 0 {
+						u := 1 - t
+						delta += shadows32 * u * u * 70
+					}
+					r += delta
+					g += delta
+					bl += delta
 				}
 				if hasLevels {
-					r = evalLevels(r)
-					g = evalLevels(g)
-					bl = evalLevels(bl)
+					applyLvl := func(v float32) float32 {
+						t := (v - inBlack32) * invLevelsSpan32
+						if t <= 0 {
+							return outBlack32
+						}
+						if t >= 1 {
+							return outBlack32 + outSpan32
+						}
+						if hasGamma {
+							pos := t * 1024
+							idx := int(pos)
+							if idx >= 1024 {
+								t = gamma32[1024]
+							} else {
+								t = gamma32[idx] + (gamma32[idx+1]-gamma32[idx])*(pos-float32(idx))
+							}
+						}
+						return outBlack32 + t*outSpan32
+					}
+					r = applyLvl(r)
+					g = applyLvl(g)
+					bl = applyLvl(bl)
 				}
 				if hasWB {
-					r *= rGain
-					g *= gGain
-					bl *= bGain
+					r *= rGain32
+					g *= gGain32
+					bl *= bGain32
 				}
 				if hasSat {
 					lum := 0.2126*r + 0.7152*g + 0.0722*bl
-					if vibrance != 0 {
-						span := (max(r, g, bl) - min(r, g, bl)) / 255
-						factor := vibrance * (1 - span)
-						r = lum + (r-lum)*(1+factor)
-						g = lum + (g-lum)*(1+factor)
-						bl = lum + (bl-lum)*(1+factor)
+					if vibrance32 != 0 {
+						mx := max(r, max(g, bl))
+						mn := min(r, min(g, bl))
+						scale := 1 + vibrance32*(1-(mx-mn)*inv255f32)
+						r = lum + (r-lum)*scale
+						g = lum + (g-lum)*scale
+						bl = lum + (bl-lum)*scale
 					}
-					if saturation != 1 {
-						r = lum + (r-lum)*saturation
-						g = lum + (g-lum)*saturation
-						bl = lum + (bl-lum)*saturation
+					if saturation32 != 1 {
+						r = lum + (r-lum)*saturation32
+						g = lum + (g-lum)*saturation32
+						bl = lum + (bl-lum)*saturation32
 					}
 				}
 				if curveTables != nil {
-					r = curveTables[0].lookup(r)
-					g = curveTables[1].lookup(g)
-					bl = curveTables[2].lookup(bl)
+					r = float32(curveTables[0].lookup(float64(r)))
+					g = float32(curveTables[1].lookup(float64(g)))
+					bl = float32(curveTables[2].lookup(float64(bl)))
 				}
 				if lut != nil {
-					lr, lg, lb := lut.Apply(r, g, bl)
-					r += (lr - r) * lutStrength
-					g += (lg - g) * lutStrength
-					bl += (lb - bl) * lutStrength
+					lr, lg, lb := lut.Apply(float64(r), float64(g), float64(bl))
+					r += float32((lr - float64(r)) * lutStrength)
+					g += float32((lg - float64(g)) * lutStrength)
+					bl += float32((lb - float64(bl)) * lutStrength)
 				}
-				dRow[o+0] = clampTo8(r)
-				dRow[o+1] = clampTo8(g)
-				dRow[o+2] = clampTo8(bl)
+				if r <= 0 {
+					dRow[o+0] = 0
+				} else if r >= 255 {
+					dRow[o+0] = 255
+				} else {
+					dRow[o+0] = uint8(r + 0.5)
+				}
+				if g <= 0 {
+					dRow[o+1] = 0
+				} else if g >= 255 {
+					dRow[o+1] = 255
+				} else {
+					dRow[o+1] = uint8(g + 0.5)
+				}
+				if bl <= 0 {
+					dRow[o+2] = 0
+				} else if bl >= 255 {
+					dRow[o+2] = 255
+				} else {
+					dRow[o+2] = uint8(bl + 0.5)
+				}
 				dRow[o+3] = sRow[o+3]
 			}
 		}
@@ -314,6 +392,62 @@ func clampF(v, lo, hi float64) float64 {
 		return lo
 	}
 	return clamp(v, lo, hi)
+}
+
+// AutoGradeParams estimates balanced levels and white balance from image statistics
+// using 1%-99% luminance percentiles and Gray-World channel averages.
+func AutoGradeParams(src image.Image) GradeParams {
+	if src == nil {
+		return GradeParams{InputWhite: 255, InputGamma: 1, OutputWhite: 255}
+	}
+	res := Analyze(AnalysisRequest{Image: src, MaxSamples: 250_000})
+	p := GradeParams{
+		InputBlack:  0,
+		InputGamma:  1,
+		InputWhite:  255,
+		OutputBlack: 0,
+		OutputWhite: 255,
+	}
+	if res.SampledPixels <= 0 {
+		return p
+	}
+	lowTarget := max(1, res.SampledPixels/100)
+	highTarget := max(1, res.SampledPixels*99/100)
+	acc := 0
+	inBlack, inWhite := 0, 255
+	foundLow := false
+	for i := range 256 {
+		acc += res.Luma[i]
+		if !foundLow && acc >= lowTarget {
+			inBlack = i
+			foundLow = true
+		}
+		if acc >= highTarget {
+			inWhite = i
+			break
+		}
+	}
+	if inWhite-inBlack >= 24 {
+		p.InputBlack = float64(clamp(inBlack, 0, 60))
+		p.InputWhite = float64(clamp(inWhite, 195, 255))
+	}
+	// Mild Gray-World white-balance correction.
+	var rSum, gSum, bSum float64
+	for i := range 256 {
+		f := float64(i)
+		rSum += f * float64(res.Red[i])
+		gSum += f * float64(res.Green[i])
+		bSum += f * float64(res.Blue[i])
+	}
+	n := float64(res.SampledPixels)
+	rm, gm, bm := rSum/n, gSum/n, bSum/n
+	avg := (rm + gm + bm) / 3
+	if avg > 12 {
+		p.Temperature = clampF(((bm-rm)/avg)*35, -30, 30)
+		p.Tint = clampF(((gm-avg)/avg)*30, -20, 20)
+	}
+	p.Vibrance = 10
+	return p
 }
 
 func defaultF(v, neutral float64) float64 {

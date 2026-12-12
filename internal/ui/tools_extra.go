@@ -5,8 +5,8 @@ package ui
 
 import (
 	"context"
-	"fmt"
 
+	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 
@@ -16,17 +16,20 @@ import (
 
 // CropTool cuts every input to one aspect ratio.
 type CropTool struct {
-	ratio      int
-	customText string
-	anchor     int
-	scale      int
-	outWidth   float64
-	outHeight  float64
-	radius     float64
-	background myui.Color
-	bgHex      string
-	format     string
-	quality    float64
+	ratio         int
+	customText    string
+	anchor        int
+	scale         int
+	outWidth      float64
+	outHeight     float64
+	radius        float64
+	transparentBG bool
+	autoTrim      bool
+	trimTolerance float64
+	background    s.Color
+	bgHex         string
+	format        string
+	quality       float64
 }
 
 func (t *CropTool) ID() string      { return ToolCrop }
@@ -66,9 +69,9 @@ func (t *CropTool) ratioValue() engine.CropRatio {
 	return engine.CropRatios[0]
 }
 
-func (t *CropTool) Panel(c *myui.Context, a *App) {
+func (t *CropTool) Panel(a *App) {
 	t.ensure()
-	sectionCard(c, "裁剪比例", func() {
+	sectionCard("裁剪比例", func() {
 		labels := make([]string, 0, len(engine.CropRatios)+1)
 		for _, ratio := range engine.CropRatios {
 			labels = append(labels, ratio.Label())
@@ -77,55 +80,63 @@ func (t *CropTool) Panel(c *myui.Context, a *App) {
 		if t.ratio < 0 || t.ratio >= len(labels) {
 			t.ratio = 0
 		}
-		choiceGrid(c, &t.ratio, labels, 3)
-		if t.ratio == len(engine.CropRatios) {
-			_, valid := engine.ParseCropRatio(t.customText)
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "自定义比例（宽:高）")
-				textFieldState(c, &t.customText, "5:4", !valid)
+		choiceGrid(&t.ratio, labels, 3)
+		myui.Show(func() bool { _ = a.panelRev(); return t.ratio == len(engine.CropRatios) }, func() {
+			myui.Column().Style(s.Gap(5)).Children(func() {
+				label("自定义比例（宽:高）")
+				_, valid := engine.ParseCropRatio(t.customText)
+				textFieldState(&t.customText, "5:4", !valid)
 			})
-			if !valid {
-				warnAlert(c, "比例格式无效，使用 1:1")
-			}
-		}
-	})
-
-	sectionCard(c, "取景位置", func() {
-		anchorSectionRow(c, styles(c), anchorPosition(t.anchor), func(position string) {
-			t.anchor = indexOf(engine.CropAnchors, position)
+			myui.Show(func() bool {
+				_ = a.panelRev()
+				_, valid := engine.ParseCropRatio(t.customText)
+				return !valid
+			}, func() {
+				warnAlert("比例格式无效，使用 1:1")
+			})
 		})
 	})
 
-	sectionCard(c, "输出尺寸", func() {
-		fit := t.scale
-		segmented(c, &fit, []string{"保持裁剪像素", "缩放到固定尺寸"})
-		t.scale = fit
-		if t.scale == 1 {
-			revealBlock(c, "crop-fixed-size", func() {
-				numberPair(c, "宽", &t.outWidth, 8, 16000, 8, "高", &t.outHeight, 8, 16000, 8)
+	sectionCard("取景位置", func() {
+		anchorSectionRow(styles(), anchorPosition(t.anchor), func(position string) {
+			t.anchor = indexOf(engine.CropAnchors, position)
+		})
+		switchField(&t.autoTrim, "先自动裁去四周留白 / 透明边")
+		myui.Show(func() bool { _ = a.panelRev(); return t.autoTrim }, func() {
+			revealBlock("crop-autotrim-tol", func() {
+				sliderRow("去边容差", &t.trimTolerance, 0, 60, 2, "%.0f")
 			})
-		}
-		sliderRow(c, "圆角（占短边 %）", &t.radius, 0, 50, 1, "%.0f%%")
-		if t.radius > 0 {
-			revealBlock(c, "crop-radius-bg", func() {
-				before := t.background
-				hexColorField(c, "圆角外颜色", &t.background)
-				if t.background != before {
-					t.bgHex = hexOf(t.background)
-				}
+		})
+	})
+
+	sectionCard("输出尺寸", func() {
+		segmentedOn(&t.scale, []string{"保持裁剪像素", "缩放到固定尺寸"}, nil)
+		myui.Show(func() bool { _ = a.panelRev(); return t.scale == 1 }, func() {
+			revealBlock("crop-fixed-size", func() {
+				numberPair("宽", &t.outWidth, 8, 16000, 8, "高", &t.outHeight, 8, 16000, 8)
 			})
-		}
+		})
+		sliderRow("圆角（占短边 %）", &t.radius, 0, 50, 1, "%.0f%%")
+		myui.Show(func() bool { _ = a.panelRev(); return t.radius > 0 }, func() {
+			revealBlock("crop-radius-bg", func() {
+				switchField(&t.transparentBG, "圆角外保持透明（PNG / WebP）")
+				myui.Show(func() bool { _ = a.panelRev(); return !t.transparentBG }, func() {
+					labeledColorFieldOn("圆角外颜色", &t.background, func(_ s.Color, h string) { t.bgHex = h })
+				})
+			})
+		})
 		opts := []string{"png", "jpg", "webp"}
-		selected := indexOf(opts, t.format)
-		segmented(c, &selected, opts)
-		if selected >= 0 && selected < len(opts) {
-			t.format = opts[selected]
-		}
-		if t.format != "png" {
-			revealBlock(c, "crop-quality", func() {
-				sliderRow(c, "质量", &t.quality, 1, 100, 1, "%.0f")
+		selected := max(0, indexOf(opts, t.format))
+		segmentedOn(&selected, opts, func(i int) {
+			if i >= 0 && i < len(opts) {
+				t.format = opts[i]
+			}
+		})
+		myui.Show(func() bool { _ = a.panelRev(); return t.format != "png" }, func() {
+			revealBlock("crop-quality", func() {
+				sliderRow("质量", &t.quality, 1, 100, 1, "%.0f")
 			})
-		}
+		})
 	})
 }
 
@@ -149,9 +160,14 @@ func (t *CropTool) request() engine.CropRequest {
 	if t.anchor >= 0 && t.anchor < len(engine.CropAnchors) {
 		anchor = engine.CropAnchors[t.anchor]
 	}
+	bg := t.bgHex
+	if t.transparentBG {
+		bg = ""
+	}
 	req := engine.CropRequest{
 		RatioW: ratio.W, RatioH: ratio.H, Anchor: anchor,
-		Radius: int(t.radius), Background: t.bgHex, OutputFormat: t.format, Quality: int(t.quality),
+		Radius: int(t.radius), Background: bg, OutputFormat: t.format, Quality: int(t.quality),
+		AutoTrim: t.autoTrim, TrimTolerance: int(t.trimTolerance),
 	}
 	if t.scale == 1 {
 		req.ScaledWidth, req.ScaledHeight = int(t.outWidth), int(t.outHeight)
@@ -163,12 +179,14 @@ func (t *CropTool) request() engine.CropRequest {
 type IconTool struct {
 	padding     float64
 	radius      float64
-	background  myui.Color
+	background  s.Color
 	bgHex       string
-	withICO     bool
-	withFav     bool
-	withSVG     bool
-	initialised bool
+	withICO      bool
+	withFav      bool
+	withSVG      bool
+	withICNS     bool
+	withManifest bool
+	initialised  bool
 }
 
 func (t *IconTool) ID() string      { return ToolIcon }
@@ -188,68 +206,72 @@ func (t *IconTool) ensure() {
 	}
 }
 
-func (t *IconTool) Panel(c *myui.Context, a *App) {
+func (t *IconTool) Panel(a *App) {
 	t.ensure()
-	st := styles(c)
-	sectionCard(c, "画布", func() {
-		sliderRow(c, "内边距", &t.padding, 0, 30, 1, "%.0f%%")
-		sliderRow(c, "圆角", &t.radius, 0, 50, 1, "%.0f%%")
-		// A fill only matters once the canvas has a margin or a rounded corner to
-		// fill; with neither, the switch would offer a colour that changes nothing.
-		if t.padding > 0 || t.radius > 0 {
-			if t.bgHex == "" {
-				// A blank background has no colour to show. Rendering the field anyway
-				// painted #000000, which read as black rather than as transparent.
-				myui.Row(c).FillWidth().AlignItems(myui.Center).Gap(8).Children(func() {
-					myui.Text(c, "边距填充色").FontSize(12).TextColor(st.TextSub)
-					myui.Spacer(c).Grow(1)
-					statusPill(c, "透明", st.TextDim)
-				})
-				myui.Row(c).FillWidth().Children(func() {
-					a.ghostButton(c, st, "指定填充色", lucide.Palette(), func() {
-						t.bgHex = "#FFFFFF"
-						t.background = colorOf(t.bgHex)
+	st := styles()
+	sectionCard("画布", func() {
+		sliderRow("内边距", &t.padding, 0, 30, 1, "%.0f%%")
+		sliderRow("圆角", &t.radius, 0, 50, 1, "%.0f%%")
+		myui.Dynamic(func() {
+			_ = a.panelRev()
+			if t.padding > 0 || t.radius > 0 {
+				if t.bgHex == "" {
+					// A blank background has no colour to show. Rendering the field anyway
+					// painted #000000, which read as black rather than as transparent.
+					myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+						myui.Text("边距填充色").Style(s.FontSize(12), s.TextColor(st.TextSub))
+						myui.Spacer().Style(s.Grow(1))
+						statusPill("透明", st.TextDim)
 					})
-				})
-			} else {
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "边距填充色")
-					before := t.background
-					colorField(c, &t.background)
-					if t.background != before {
-						t.bgHex = hexOf(t.background)
-					}
-				})
-				myui.Row(c).FillWidth().Children(func() {
-					a.ghostButton(c, st, "用透明背景", lucide.Eraser(), func() {
-						t.bgHex = ""
-						t.background = myui.Color{}
+					myui.Row().Style(s.Width(s.Fill)).Children(func() {
+						a.ghostButton(st, "指定填充色", lucide.Palette(), func() {
+							t.bgHex = "#FFFFFF"
+							t.background = colorOf(t.bgHex)
+							a.bumpPanel()
+						})
 					})
-				})
+				} else {
+					myui.Column().Style(s.Gap(5)).Children(func() {
+						label("边距填充色")
+						before := t.background
+						colorField(&t.background)
+						myui.Watch(func() int { return a.panelRev() }, func(_, _ int) {
+							if t.background != before {
+								before = t.background
+								t.bgHex = hexOf(t.background)
+							}
+						})
+					})
+					myui.Row().Style(s.Width(s.Fill)).Children(func() {
+						a.ghostButton(st, "用透明背景", lucide.Eraser(), func() {
+							t.bgHex = ""
+							t.background = s.Color{}
+							a.bumpPanel()
+						})
+					})
+				}
 			}
-		}
+		})
 	})
-	sectionCard(c, "输出文件", func() {
+	sectionCard("输出文件", func() {
 		// The ladder wraps four to a row: sixteen pills in one row run off the
 		// panel, which is what the first version did.
 		rows := (len(engine.IconLadder) + 3) / 4
 		for r := 0; r < rows; r++ {
-			myui.Row(c).FillWidth().Gap(5).Children(func() {
+			myui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
 				for i := r * 4; i < r*4+4 && i < len(engine.IconLadder); i++ {
-					cell := myui.Row(c).Grow(1).Height(25).Radius(styles(c).RadiusPill).
-						Justify(myui.Center).AlignItems(myui.Center).
-						Background(styles(c).Recessed).Border(1, styles(c).DividerTop).Children(func() {
-						myui.Text(c, fmt.Sprintf("%d", engine.IconLadder[i])).
-							FontSize(10.5).FontWeight(500).
-							TextColor(styles(c).TextSub).NoWrap()
+					myui.Row().Style(s.Grow(1), s.Height(25), s.Radius(styles().RadiusPill), s.Justify(s.Center), s.Align(s.Center), s.Background(styles().Recessed), s.BorderWidth(1), s.BorderColor(styles().DividerTop)).Children(func() {
+						myui.Textf("%d", engine.IconLadder[i]).
+							Style(s.FontSize(10.5), s.FontWeight(500), s.TextColor(styles().TextSub), s.NoWrap(true))
 					})
-					_ = cell
 				}
 			})
 		}
-		switchRow(c, styles(c), "icon.ico", &t.withICO)
-		switchRow(c, styles(c), "favicon.ico", &t.withFav)
-		switchRow(c, styles(c), "icon.svg", &t.withSVG)
+		switchRow(styles(), "icon.ico", &t.withICO)
+		switchRow(styles(), "favicon.ico", &t.withFav)
+		switchRow(styles(), "icon.svg", &t.withSVG)
+		switchRow(styles(), "icon.icns（macOS 应用图标）", &t.withICNS)
+		switchRow(styles(), "site.webmanifest（PWA 清单）", &t.withManifest)
 	})
 }
 
@@ -259,17 +281,20 @@ func (t *IconTool) Run(a *App) {
 	t.ensure()
 	padding, radius, bg := int(t.padding), int(t.radius), t.bgHex
 	withICO, withFav, withSVG := t.withICO, t.withFav, t.withSVG
+	withICNS, withManifest := t.withICNS, t.withManifest
 	a.runDirBatch("图标", "_icons", func(_ context.Context, _ int, item batch.Item, dir string) engine.Result {
 		return engine.BuildIconSet(engine.IconRequest{
-			InputPath:   item.Path,
-			OutputDir:   dir,
-			Padding:     padding,
-			Radius:      radius,
-			Background:  bg,
-			Sizes:       engine.IconLadder,
-			WithICO:     withICO,
-			WithFavicon: withFav,
-			WithSVG:     withSVG,
+			InputPath:    item.Path,
+			OutputDir:    dir,
+			Padding:      padding,
+			Radius:       radius,
+			Background:   bg,
+			Sizes:        engine.IconLadder,
+			WithICO:      withICO,
+			WithFavicon:  withFav,
+			WithSVG:      withSVG,
+			WithICNS:     withICNS,
+			WithManifest: withManifest,
 		})
 	})
 }

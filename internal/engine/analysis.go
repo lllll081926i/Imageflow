@@ -4,7 +4,9 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"runtime"
 	"sync"
+	"sync/atomic"
 )
 
 type Histogram [256]int
@@ -39,9 +41,26 @@ type AnalysisResult struct {
 	HasAlpha               bool
 }
 
+type colorBitset struct {
+	bits       [1 << 18]atomic.Uint64
+	dirtyPages [1 << 12]atomic.Uint32 // 1 bit per 64 words -> 4096 chunks of 64 words
+}
+
+func (b *colorBitset) clearDirty() {
+	for p := range b.dirtyPages {
+		if b.dirtyPages[p].Swap(0) == 0 {
+			continue
+		}
+		base := p << 6
+		for i := range 64 {
+			b.bits[base+i].Store(0)
+		}
+	}
+}
+
 var colorBitsetPool = sync.Pool{
 	New: func() any {
-		return new([1 << 18]uint64)
+		return new(colorBitset)
 	},
 }
 
@@ -63,63 +82,47 @@ func Analyze(req AnalysisRequest) AnalysisResult {
 	}
 
 	src := asNRGBA(req.Image)
-	var lumaSum, alphaSum float64
-	unique := 0
-	uniqueOverflow := false
+	sampledRows := (h + stride - 1) / stride
+	estSamples := sampledRows * ((w + stride - 1) / stride)
 
-	var bs *[1 << 18]uint64
-	var smallColors map[uint32]struct{}
-	if total/max(1, stride*stride) < 16384 {
-		smallColors = make(map[uint32]struct{}, 1024)
-	} else {
-		bs = colorBitsetPool.Get().(*[1 << 18]uint64)
-		clear(bs[:])
-		defer colorBitsetPool.Put(bs)
-	}
-
-	for y := 0; y < h; y += stride {
-		row := src.Pix[y*src.Stride:]
-		for x := 0; x < w; x += stride {
-			o := x * 4
-			r, g, bl, a := row[o+0], row[o+1], row[o+2], row[o+3]
-			out.Red[r]++
-			out.Green[g]++
-			out.Blue[bl]++
-			out.Alpha[a]++
-			luma := int(luma8(r, g, bl))
-			out.Luma[luma]++
-			lumaSum += float64(luma)
-			alphaSum += float64(a)
-			out.SampledPixels++
-			if luma == 255 && r == 255 && g == 255 && bl == 255 {
-				out.OverexposedPixels++
-			}
-			if r == 0 && g == 0 && bl == 0 {
-				out.UnderexposedPixels++
-			}
-			if a < 255 {
-				out.TransparentPixels++
-				out.Opaque = false
-				out.HasAlpha = true
-				if a == 0 {
-					out.FullyTransparentPixels++
+	// Fast serial path for small images.
+	if estSamples < 16384 || runtime.GOMAXPROCS(0) <= 1 {
+		var lumaSum, alphaSum int64
+		smallColors := make(map[uint32]struct{}, min(estSamples, 1024))
+		unique := 0
+		uniqueOverflow := false
+		for y := 0; y < h; y += stride {
+			row := src.Pix[y*src.Stride:]
+			for x := 0; x < w; x += stride {
+				o := x * 4
+				r, g, bl, a := row[o+0], row[o+1], row[o+2], row[o+3]
+				out.Red[r]++
+				out.Green[g]++
+				out.Blue[bl]++
+				out.Alpha[a]++
+				luma := luma8(r, g, bl)
+				out.Luma[luma]++
+				lumaSum += int64(luma)
+				alphaSum += int64(a)
+				out.SampledPixels++
+				if r == 255 && g == 255 && bl == 255 {
+					out.OverexposedPixels++
 				}
-			}
-			if !uniqueOverflow {
-				key := uint32(r)<<16 | uint32(g)<<8 | uint32(bl)
-				if smallColors != nil {
+				if r == 0 && g == 0 && bl == 0 {
+					out.UnderexposedPixels++
+				}
+				if a < 255 {
+					out.TransparentPixels++
+					out.Opaque = false
+					out.HasAlpha = true
+					if a == 0 {
+						out.FullyTransparentPixels++
+					}
+				}
+				if !uniqueOverflow {
+					key := uint32(r)<<16 | uint32(g)<<8 | uint32(bl)
 					if _, ok := smallColors[key]; !ok {
 						smallColors[key] = struct{}{}
-						unique++
-						if unique >= 1<<20 {
-							uniqueOverflow = true
-						}
-					}
-				} else {
-					word := key >> 6
-					mask := uint64(1) << (key & 63)
-					if bs[word]&mask == 0 {
-						bs[word] |= mask
 						unique++
 						if unique >= 1<<20 {
 							uniqueOverflow = true
@@ -128,15 +131,129 @@ func Analyze(req AnalysisRequest) AnalysisResult {
 				}
 			}
 		}
+		if out.SampledPixels > 0 {
+			out.MeanLuma = float64(lumaSum) / float64(out.SampledPixels)
+			out.MeanAlpha = float64(alphaSum) / float64(out.SampledPixels)
+		}
+		if uniqueOverflow {
+			out.UniqueColors = -1
+		} else {
+			out.UniqueColors = unique
+		}
+		return out
+	}
+
+	bs := colorBitsetPool.Get().(*colorBitset)
+	defer func() {
+		bs.clearDirty()
+		colorBitsetPool.Put(bs)
+	}()
+
+	workers := min(runtime.GOMAXPROCS(0), sampledRows)
+	type shard struct {
+		red, green, blue, luma, alpha Histogram
+		lumaSum, alphaSum             int64
+		sampled, over, under          int
+		trans, fullTrans              int
+	}
+	shards := make([]shard, workers)
+	var uniqueCount atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for wi := range workers {
+		r0 := wi * sampledRows / workers
+		r1 := (wi + 1) * sampledRows / workers
+		go func(idx, rowStart, rowEnd int) {
+			defer wg.Done()
+			st := &shards[idx]
+			localUnique := int64(0)
+			overflow := false
+			for ri := rowStart; ri < rowEnd; ri++ {
+				y := ri * stride
+				row := src.Pix[y*src.Stride:]
+				for x := 0; x < w; x += stride {
+					o := x * 4
+					r, g, bl, a := row[o+0], row[o+1], row[o+2], row[o+3]
+					st.red[r]++
+					st.green[g]++
+					st.blue[bl]++
+					st.alpha[a]++
+					luma := luma8(r, g, bl)
+					st.luma[luma]++
+					st.lumaSum += int64(luma)
+					st.alphaSum += int64(a)
+					st.sampled++
+					if r == 255 && g == 255 && bl == 255 {
+						st.over++
+					}
+					if r == 0 && g == 0 && bl == 0 {
+						st.under++
+					}
+					if a < 255 {
+						st.trans++
+						if a == 0 {
+							st.fullTrans++
+						}
+					}
+					if !overflow {
+						key := uint32(r)<<16 | uint32(g)<<8 | uint32(bl)
+						word := key >> 6
+						mask := uint64(1) << (key & 63)
+						if bs.bits[word].Load()&mask == 0 {
+							if bs.bits[word].Or(mask)&mask == 0 {
+								page := word >> 6
+								if bs.dirtyPages[page].Load() == 0 {
+									bs.dirtyPages[page].Store(1)
+								}
+								localUnique++
+								if localUnique&0x3ff == 0 {
+									if uniqueCount.Add(localUnique) >= 1<<20 {
+										overflow = true
+									}
+									localUnique = 0
+								}
+							}
+						}
+					}
+				}
+			}
+			if localUnique > 0 {
+				uniqueCount.Add(localUnique)
+			}
+		}(wi, r0, r1)
+	}
+	wg.Wait()
+
+	var lumaSum, alphaSum int64
+	for i := range shards {
+		st := &shards[i]
+		for b := range 256 {
+			out.Red[b] += st.red[b]
+			out.Green[b] += st.green[b]
+			out.Blue[b] += st.blue[b]
+			out.Luma[b] += st.luma[b]
+			out.Alpha[b] += st.alpha[b]
+		}
+		lumaSum += st.lumaSum
+		alphaSum += st.alphaSum
+		out.SampledPixels += st.sampled
+		out.OverexposedPixels += st.over
+		out.UnderexposedPixels += st.under
+		out.TransparentPixels += st.trans
+		out.FullyTransparentPixels += st.fullTrans
+	}
+	if out.TransparentPixels > 0 {
+		out.Opaque = false
+		out.HasAlpha = true
 	}
 	if out.SampledPixels > 0 {
-		out.MeanLuma = lumaSum / float64(out.SampledPixels)
-		out.MeanAlpha = alphaSum / float64(out.SampledPixels)
+		out.MeanLuma = float64(lumaSum) / float64(out.SampledPixels)
+		out.MeanAlpha = float64(alphaSum) / float64(out.SampledPixels)
 	}
-	if uniqueOverflow {
+	if u := uniqueCount.Load(); u >= 1<<20 {
 		out.UniqueColors = -1
 	} else {
-		out.UniqueColors = unique
+		out.UniqueColors = int(u)
 	}
 	return out
 }

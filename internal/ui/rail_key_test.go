@@ -39,7 +39,7 @@ func TestRailKeepsItsWidthAcrossPageSwitches(t *testing.T) {
 		for i := 0; i < 30; i++ {
 			tt.Advance(16 * time.Millisecond)
 			tt.Frame()
-			info, ok := tt.Access("工具卡")
+			info, ok := tt.AccessNamed("工具卡")
 			if !ok {
 				t.Fatalf("%s frame %d: the rail vanished", label, i)
 			}
@@ -57,11 +57,14 @@ func TestRailKeepsItsWidthAcrossPageSwitches(t *testing.T) {
 	}
 
 	a.Active = 6
+	a.Sync()
 	check("tool switch")
 	a.ShowSettings = true
+	a.Sync()
 	check("open settings")
 	a.ShowSettings = false
 	a.Active = 2
+	a.Sync()
 	check("close settings")
 }
 
@@ -72,13 +75,7 @@ func TestPageSwitchFadesWithoutTravelling(t *testing.T) {
 	if pageSwap.Position || pageSwap.Size || pageSwap.Width || pageSwap.Height {
 		t.Error("pageSwap animates geometry; a handover must not touch the layout")
 	}
-	if pageSwap.Exit != nil {
-		t.Error("pageSwap has an Exit copy: two composited layouts flicker as their alphas cross")
-	}
-	if pageSwap.Enter == nil {
-		t.Fatal("pageSwap has no Enter motion")
-	}
-	if pageSwap.Enter.Opacity <= 0 || pageSwap.Enter.Opacity >= 1 {
-		t.Errorf("pageSwap Enter opacity = %v, want a partial fade in (0, 1)", pageSwap.Enter.Opacity)
+	if !pageSwap.Opacity || !pageSwap.Pose {
+		t.Errorf("pageSwap should animate Opacity and Pose, got %+v", pageSwap)
 	}
 }

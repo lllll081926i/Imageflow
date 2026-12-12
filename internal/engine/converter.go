@@ -4,16 +4,20 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/disintegration/imaging"
+
 	"github.com/lllll081926i/imageflow-go/internal/codec"
 	"github.com/lllll081926i/imageflow-go/internal/output"
+	"github.com/lllll081926i/imageflow-go/internal/svg"
 )
 
-// ConvertRequest mirrors the converter payload of the Python desktop API.
+// ConvertRequest mirrors the converter payload of the desktop API.
 type ConvertRequest struct {
 	InputPath    string  `json:"input_path"`
 	OutputPath   string  `json:"output_path"`
@@ -27,6 +31,11 @@ type ConvertRequest struct {
 	LongEdge     int     `json:"long_edge"`
 	KeepMetadata bool    `json:"keep_metadata"`
 	IcoSizes     []int   `json:"ico_sizes"`
+	Lossless     bool    `json:"lossless,omitempty"`
+	// Background fills transparent pixels when exporting opaque formats like JPG/BMP.
+	Background string `json:"background,omitempty"`
+	// SVGScale rasterizes SVG vectors directly at 1x/2x/3x/4x before saving (crisp vectors).
+	SVGScale float64 `json:"svg_scale,omitempty"`
 }
 
 // Convert reads one image, applies the requested geometry and writes it out.
@@ -43,28 +52,83 @@ func Convert(req ConvertRequest) Result {
 	}
 	target := ensureExtension(req.OutputPath, format)
 
-	opened, err := codec.Open(req.InputPath)
-	if err != nil {
-		return Fail("READ_FAILED", err.Error())
-	}
-	img := opened.Image
-
-	img, err = applyResize(img, ResizeSpec{
-		Mode:         req.ResizeMode,
-		Width:        req.Width,
-		Height:       req.Height,
-		MaintainAR:   req.MaintainAR,
-		ScalePercent: req.ScalePercent,
-		LongEdge:     req.LongEdge,
-	})
-	if err != nil {
-		if errors.Is(err, output.ErrSizeExceeded) {
+	var img image.Image
+	if codec.IsSVG(req.InputPath) {
+		size, serr := svg.SizeOf(req.InputPath)
+		if serr != nil {
+			return Fail("READ_FAILED", serr.Error())
+		}
+		tw, th := size.W, size.H
+		if req.SVGScale > 1 {
+			scale := clampF(req.SVGScale, 1, 8)
+			tw = max(1, int(float64(tw)*scale+0.5))
+			th = max(1, int(float64(th)*scale+0.5))
+		}
+		switch {
+		case req.LongEdge > 0 && max(tw, th) > 0:
+			if tw >= th {
+				th = max(1, int(float64(th)*float64(req.LongEdge)/float64(tw)+0.5))
+				tw = req.LongEdge
+			} else {
+				tw = max(1, int(float64(tw)*float64(req.LongEdge)/float64(th)+0.5))
+				th = req.LongEdge
+			}
+		case req.Width > 0 && req.Height > 0:
+			if req.MaintainAR {
+				ratio := min(float64(req.Width)/float64(max(1, tw)), float64(req.Height)/float64(max(1, th)))
+				tw = max(1, int(float64(tw)*ratio+0.5))
+				th = max(1, int(float64(th)*ratio+0.5))
+			} else {
+				tw, th = req.Width, req.Height
+			}
+		case req.Width > 0:
+			th = max(1, int(float64(th)*float64(req.Width)/float64(max(1, tw))+0.5))
+			tw = req.Width
+		case req.Height > 0:
+			tw = max(1, int(float64(tw)*float64(req.Height)/float64(max(1, th))+0.5))
+			th = req.Height
+		case req.ScalePercent > 0 && req.ScalePercent != 100:
+			tw = max(1, int(float64(tw)*req.ScalePercent/100+0.5))
+			th = max(1, int(float64(th)*req.ScalePercent/100+0.5))
+		}
+		if err := output.CheckSize(tw, th); err != nil {
 			return Fail("OUTPUT_TOO_LARGE", err.Error())
 		}
-		return Fail("RESIZE_FAILED", err.Error())
+		rendered, rerr := svg.Render(req.InputPath, tw, th)
+		if rerr != nil {
+			return Fail("READ_FAILED", rerr.Error())
+		}
+		img = rendered
+	} else {
+		opened, err := codec.Open(req.InputPath)
+		if err != nil {
+			return Fail("READ_FAILED", err.Error())
+		}
+		img = opened.Image
+	}
+
+	if !codec.IsSVG(req.InputPath) {
+		var err error
+		img, err = applyResize(img, ResizeSpec{
+			Mode:         req.ResizeMode,
+			Width:        req.Width,
+			Height:       req.Height,
+			MaintainAR:   req.MaintainAR,
+			ScalePercent: req.ScalePercent,
+			LongEdge:     req.LongEdge,
+		})
+		if err != nil {
+			if errors.Is(err, output.ErrSizeExceeded) {
+				return Fail("OUTPUT_TOO_LARGE", err.Error())
+			}
+			return Fail("RESIZE_FAILED", err.Error())
+		}
 	}
 	if err := output.CheckImage(img); err != nil {
 		return Fail("OUTPUT_TOO_LARGE", err.Error())
+	}
+	if (format == "jpg" || format == "jpeg" || format == "bmp") && strings.TrimSpace(req.Background) != "" && !imageIsOpaque(img) {
+		img = compositeOnto(img, colorOrDefault(req.Background, color.NRGBA{R: 255, G: 255, B: 255, A: 255}))
 	}
 
 	quality := req.Quality
@@ -73,6 +137,7 @@ func Convert(req ConvertRequest) Result {
 	}
 	if err := codec.Save(img, target, codec.SaveOptions{
 		Quality:        quality,
+		Lossless:       req.Lossless && format == "webp",
 		IcoSizes:       req.IcoSizes,
 		KeepMetadata:   req.KeepMetadata,
 		MetadataSource: req.InputPath,
@@ -96,8 +161,11 @@ type ResizeSpec struct {
 	LongEdge     int
 }
 
-// applyResize returns a resized copy, or the original when no geometry applies.
 func applyResize(img image.Image, spec ResizeSpec) (image.Image, error) {
+	return applyResizeWithOptions(img, spec, false, "")
+}
+
+func applyResizeWithOptions(img image.Image, spec ResizeSpec, noUpscale bool, filterName string) (image.Image, error) {
 	b := img.Bounds()
 	w, h := float64(b.Dx()), float64(b.Dy())
 	nw, nh := w, h
@@ -153,7 +221,9 @@ func applyResize(img image.Image, spec ResizeSpec) (image.Image, error) {
 			nw, nh = float64(spec.Width), float64(spec.Height)
 		}
 	}
-	// 浮点阶段先检查，避免整数溢出及图像库提前分配超大画布。
+	if noUpscale && (nw > w || nh > h) {
+		return img, nil
+	}
 	if nw > output.MaxOutputSide || nh > output.MaxOutputSide || nw*nh > output.MaxOutputPixels {
 		return nil, fmt.Errorf("%w: %.0fx%.0f", output.ErrSizeExceeded, nw, nh)
 	}
@@ -163,7 +233,16 @@ func applyResize(img image.Image, spec ResizeSpec) (image.Image, error) {
 	if int(nw) == b.Dx() && int(nh) == b.Dy() {
 		return img, nil
 	}
-	return codec.ResizePixels(img, int(nw), int(nh)), nil
+	switch strings.ToLower(strings.TrimSpace(filterName)) {
+	case "nearest":
+		return imaging.Resize(img, int(nw), int(nh), imaging.NearestNeighbor), nil
+	case "linear":
+		return imaging.Resize(img, int(nw), int(nh), imaging.Linear), nil
+	case "catmullrom":
+		return imaging.Resize(img, int(nw), int(nh), imaging.CatmullRom), nil
+	default:
+		return codec.ResizePixels(img, int(nw), int(nh)), nil
+	}
 }
 
 // ensureExtension forces the output path to carry the target format suffix.

@@ -38,7 +38,7 @@ func TestRailRowsAlignOnOneAxis(t *testing.T) {
 	// measurable plate on this frame.
 	centre := func(name string) (int, bool) {
 		t.Helper()
-		info, ok := tt.Access(name)
+		info, ok := tt.AccessNamed(name)
 		if !ok {
 			return 0, false
 		}
@@ -104,6 +104,7 @@ func TestRailRowsAlignOnOneAxis(t *testing.T) {
 	// Collapsed: the labels are gone and the plates centre in the strip, one centre
 	// for every row. The footer action renames itself on the way.
 	a.railCollapsed = true
+	a.Sync()
 	for i := 0; i < 40; i++ {
 		tt.Advance(16 * time.Millisecond)
 		tt.Frame()

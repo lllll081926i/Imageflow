@@ -68,7 +68,7 @@ func TestRailPillTravelsBetweenRows(t *testing.T) {
 	// content space, and the scan reads window pixels, so the comparison uses the
 	// first row's own bounds to carry the offset rather than a hand-copied padding
 	// constant that a group header would invalidate.
-	firstRow, ok := tt.Access(a.Tools[0].Name())
+	firstRow, ok := tt.AccessNamed(a.Tools[0].Name())
 	if !ok {
 		t.Fatal("the first row is missing")
 	}
@@ -80,6 +80,7 @@ func TestRailPillTravelsBetweenRows(t *testing.T) {
 	// unambiguous.
 	dest := a.toolIndex(ToolCollage)
 	a.Active = dest
+	a.Sync()
 	tt.Frame()
 
 	// The planned top of the destination row is in the list's content space; the
@@ -106,7 +107,7 @@ func TestRailPillTravelsBetweenRows(t *testing.T) {
 	// The pill is drawn inside the scrolling list, so its window y carries the list's
 	// own offset. Comparing it with the destination row's committed top removes that
 	// offset and checks the one thing that matters: the pill is on its row.
-	if info, ok := tt.Access(a.Tools[dest].Name()); ok {
+	if info, ok := tt.AccessNamed(a.Tools[dest].Name()); ok {
 		if abs(settled-int(info.Bounds.Y)) > 4 {
 			t.Errorf("pill settled at %d, want the row top %v", settled, info.Bounds.Y)
 		}

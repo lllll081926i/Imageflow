@@ -10,6 +10,7 @@ package ui
 import (
 	"math"
 
+	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 )
 
@@ -18,10 +19,10 @@ import (
 // The dashes are laid along the perimeter, so their count grows with the panel
 // instead of the pattern stretching: a 200 DIP box and a 900 DIP one show the same
 // dash.
-func dashedFrame(p *myui.Painter, r myui.Rect, radius, width float32, c myui.Color) {
+func dashedFrame(p *myui.Painter, r myui.Rect, radius, width float32, c s.Color) {
 	const dash, gap = 5, 4
 	if r.W <= 2*radius+1 || r.H <= 2*radius+1 {
-		p.Stroke(r, c, radius, width)
+		p.Border(r, c, width, radius)
 		return
 	}
 	arc := math.Pi * float64(radius) / 2
@@ -35,52 +36,52 @@ func dashedFrame(p *myui.Painter, r myui.Rect, radius, width float32, c myui.Col
 	step = perimeter / float64(count)
 
 	// pointAt walks the perimeter from the top-left corner's end, clockwise.
-	pointAt := func(s float64) (float32, float32) {
+	pointAt := func(dist float64) (float32, float32) {
 		straightX := float64(r.W) - 2*float64(radius)
 		straightY := float64(r.H) - 2*float64(radius)
 		// top edge
-		if s < straightX {
-			return r.X + radius + float32(s), r.Y
+		if dist < straightX {
+			return r.X + radius + float32(dist), r.Y
 		}
-		s -= straightX
+		dist -= straightX
 		// top-right arc
-		if s < arc {
-			a := s / arc * (math.Pi / 2)
+		if dist < arc {
+			a := dist / arc * (math.Pi / 2)
 			return r.X + r.W - radius + float32(math.Sin(a))*radius,
 				r.Y + radius - float32(math.Cos(a))*radius
 		}
-		s -= arc
+		dist -= arc
 		// right edge
-		if s < straightY {
-			return r.X + r.W, r.Y + radius + float32(s)
+		if dist < straightY {
+			return r.X + r.W, r.Y + radius + float32(dist)
 		}
-		s -= straightY
+		dist -= straightY
 		// bottom-right arc
-		if s < arc {
-			a := s / arc * (math.Pi / 2)
+		if dist < arc {
+			a := dist / arc * (math.Pi / 2)
 			return r.X + r.W - radius + float32(math.Cos(a))*radius,
 				r.Y + r.H - radius + float32(math.Sin(a))*radius
 		}
-		s -= arc
+		dist -= arc
 		// bottom edge
-		if s < straightX {
-			return r.X + r.W - radius - float32(s), r.Y + r.H
+		if dist < straightX {
+			return r.X + r.W - radius - float32(dist), r.Y + r.H
 		}
-		s -= straightX
+		dist -= straightX
 		// bottom-left arc
-		if s < arc {
-			a := s / arc * (math.Pi / 2)
+		if dist < arc {
+			a := dist / arc * (math.Pi / 2)
 			return r.X + radius - float32(math.Sin(a))*radius,
 				r.Y + r.H - radius + float32(math.Cos(a))*radius
 		}
-		s -= arc
+		dist -= arc
 		// left edge
-		if s < straightY {
-			return r.X, r.Y + r.H - radius - float32(s)
+		if dist < straightY {
+			return r.X, r.Y + r.H - radius - float32(dist)
 		}
-		s -= straightY
+		dist -= straightY
 		// top-left arc
-		a := s / arc * (math.Pi / 2)
+		a := dist / arc * (math.Pi / 2)
 		return r.X + radius - float32(math.Cos(a))*radius,
 			r.Y + radius - float32(math.Sin(a))*radius
 	}

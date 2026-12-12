@@ -22,13 +22,13 @@ func TestUpscaleMouseZoomPanAndReset(t *testing.T) {
 	tool := &UpscaleTool{}
 	tool.resetComparison()
 	rect := myui.Rect{W: 800, H: 400}
-	tool.comparisonPointer(myui.InputEvent{Kind: myui.InputScroll, DY: -100}, rect)
+	tool.comparisonScroll(myui.ScrollEvent{DY: -100})
 	if tool.zoom != 300 {
 		t.Fatalf("滚轮未缩放：%v", tool.zoom)
 	}
-	tool.comparisonPointer(myui.InputEvent{Kind: myui.InputPointerDown, Button: 1, X: 400, Y: 200}, rect)
-	tool.comparisonPointer(myui.InputEvent{Kind: myui.InputPointerMove, X: 640, Y: 320}, rect)
-	tool.comparisonPointer(myui.InputEvent{Kind: myui.InputPointerUp, Button: 1}, rect)
+	tool.comparisonPointer(myui.PointerEvent{Kind: myui.PointerPress, Button: 1, X: 400, Y: 200}, rect)
+	tool.comparisonPointer(myui.PointerEvent{Kind: myui.PointerMove, X: 640, Y: 320}, rect)
+	tool.comparisonPointer(myui.PointerEvent{Kind: myui.PointerRelease, Button: 1}, rect)
 	if tool.centerX >= .5 || tool.centerY >= .5 || tool.split != .5 {
 		t.Fatal("右键未平移或错误移动了对比线")
 	}
@@ -38,7 +38,7 @@ func TestUpscaleMouseZoomPanAndReset(t *testing.T) {
 			t.Fatalf("缩放源区域越界：%+v", region)
 		}
 	}
-	tool.comparisonPointer(myui.InputEvent{Kind: myui.InputPointerDown, Clicks: 2}, rect)
+	tool.comparisonPointer(myui.PointerEvent{Kind: myui.PointerPress, Clicks: 2}, rect)
 	if tool.zoom != 100 || tool.centerX != .5 || tool.centerY != .5 || tool.split != .5 {
 		t.Fatal("双击未复位")
 	}
@@ -71,7 +71,7 @@ func TestUpscaleDividerDragShowsActualBeforeAndAfter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, shown := tester.Access("AI 对比画布")
+		_, shown := tester.AccessNamed("AI 对比画布")
 		if !busy && pair.after != nil && shown {
 			break
 		}
@@ -85,7 +85,7 @@ func TestUpscaleDividerDragShowsActualBeforeAndAfter(t *testing.T) {
 			t.Fatalf("画布仍有已移除的控件：%s", label)
 		}
 	}
-	canvas, ok := tester.Access("AI 对比画布")
+	canvas, ok := tester.AccessNamed("AI 对比画布")
 	if !ok {
 		t.Fatal("缺少对比画布")
 	}
@@ -100,9 +100,9 @@ func TestUpscaleDividerDragShowsActualBeforeAndAfter(t *testing.T) {
 	check(.25, false)
 	check(.75, true)
 	drag := func(from, to float32) {
-		tester.Press(rect.X+rect.W*from, rect.Y+rect.H/2)
+		tester.Press(myui.Point{X: rect.X + rect.W*from, Y: rect.Y + rect.H/2}, 0)
 		tester.Frame()
-		tester.Move(rect.X+rect.W*to, rect.Y+rect.H/2)
+		tester.MoveTo(myui.Point{X: rect.X + rect.W*to, Y: rect.Y + rect.H/2})
 		tester.Frame()
 		if tool.split < float64(to)-.01 || tool.split > float64(to)+.01 {
 			t.Fatalf("拖动期间分隔线未实时更新：期望 %.2f，实际 %.2f", to, tool.split)
@@ -113,7 +113,7 @@ func TestUpscaleDividerDragShowsActualBeforeAndAfter(t *testing.T) {
 		if to > .75 {
 			check(.75, false)
 		}
-		tester.Release(rect.X+rect.W*to, rect.Y+rect.H/2)
+		tester.Release(myui.Point{X: rect.X + rect.W*to, Y: rect.Y + rect.H/2})
 		tester.Frame()
 	}
 	drag(.5, .1)
@@ -126,15 +126,12 @@ func TestUpscaleDividerDragShowsActualBeforeAndAfter(t *testing.T) {
 	drag(0, 1)
 	check(.25, false)
 	check(.75, false)
-	tester.Scroll(rect.X+rect.W/2, rect.Y+rect.H/2, 0, -100)
+	tester.Scroll(myui.Point{X: rect.X + rect.W/2, Y: rect.Y + rect.H/2}, 0, -100)
 	tester.Frame()
 	if tool.zoom <= 100 {
 		t.Fatal("画布未接收滚轮缩放")
 	}
-	tester.Press(rect.X+rect.W/2, rect.Y+rect.H/2)
-	tester.Release(rect.X+rect.W/2, rect.Y+rect.H/2)
-	tester.Press(rect.X+rect.W/2, rect.Y+rect.H/2)
-	tester.Release(rect.X+rect.W/2, rect.Y+rect.H/2)
+	tester.ClickCount(myui.Point{X: rect.X + rect.W/2, Y: rect.Y + rect.H/2}, 2)
 	tester.Frame()
 	if tool.zoom != 100 {
 		t.Fatal("画布双击未复位缩放")

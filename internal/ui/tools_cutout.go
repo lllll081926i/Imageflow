@@ -11,7 +11,10 @@ import (
 	"fmt"
 	"image"
 	"strings"
+	"sync/atomic"
+	"time"
 
+	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 
@@ -41,12 +44,12 @@ type CutoutTool struct {
 	stateLoaded bool
 
 	// 下载任务：动态库与模型各自一个，互不阻塞。
-	libraryDownload studioJob[string]
-	libraryVersion  uint64
-	libraryApplied  uint64
-	modelDownload   studioJob[string]
-	modelVersion    uint64
-	modelApplied    uint64
+	libraryDownload  studioJob[string]
+	libraryVersion   uint64
+	libraryApplied   uint64
+	modelDownload    studioJob[string]
+	modelVersion     uint64
+	modelApplied     uint64
 	downloadProgress modelDownloadProgress
 	downloadStage    string
 
@@ -60,6 +63,17 @@ type CutoutTool struct {
 	previewKey   string
 	// verifiedModel 记住已通过哈希校验的模型路径，避免每张图重算一遍。
 	verifiedModel string
+
+	// 纯 Go 后期换底与证件照造型参数（复用 lastPreviewMask 毫秒级刷新，无需重跑 ONNX）。
+	bgMode       int // 0=透明, 1=纯色, 2=渐变
+	bgColor      s.Color
+	bgHex        string
+	bgToColor    s.Color
+	bgToHex      string
+	idPreset     int // 0=原尺寸, 1=1寸, 2=2寸, 3=电商方图
+	autoTrim     bool
+	outlineWidth float64
+	shadow       bool
 }
 
 // cutoutPreviewResult 是一次预览的产物。
@@ -85,7 +99,26 @@ func (t *CutoutTool) ensure() {
 		defaults := cutout.DefaultOptions()
 		t.feather = defaults.Feather
 		t.despill = defaults.Despill
+		t.bgHex = "#438EDB"
+		t.bgColor = colorOf(t.bgHex)
+		t.bgToHex = "#FFFFFF"
+		t.bgToColor = colorOf(t.bgToHex)
 		t.initialised = true
+	}
+}
+
+func (t *CutoutTool) styleOptions() engine.CutoutStyleOptions {
+	modes := []string{"transparent", "solid", "gradient"}
+	presets := []string{"", "1inch", "2inch", "square"}
+	return engine.CutoutStyleOptions{
+		BackgroundMode: modes[t.bgMode%len(modes)],
+		BackgroundHex:  t.bgHex,
+		BackgroundTo:   t.bgToHex,
+		IDPhotoPreset:  presets[t.idPreset%len(presets)],
+		AutoTrim:       t.autoTrim,
+		OutlineWidth:   int(t.outlineWidth),
+		OutlineHex:     "#FFFFFF",
+		Shadow:         t.shadow,
 	}
 }
 
@@ -93,22 +126,26 @@ func (t *CutoutTool) ensure() {
 func (t *CutoutTool) spec() (cutout.Spec, bool) { return cutout.Find(t.model) }
 
 // Panel 绘制参数区。
-func (t *CutoutTool) Panel(c *myui.Context, a *App) {
+func (t *CutoutTool) Panel(a *App) {
 	t.ensure()
-	t.refreshState(a)
-	t.applyDownloads(a)
-	st := styles(c)
-	t.applyPreview(a)
+	st := styles()
+	myui.Watch(func() uint64 {
+		_ = a.previewPathSig.Get()
+		return t.libraryDownload.changed() + t.modelDownload.changed() + t.probe.changed() + uint64(a.panelRev()) + a.itemsRevSig.Get()
+	}, func(_, _ uint64) {
+		t.refreshState(a)
+		t.applyDownloads(a)
+		t.applyPreview(a)
+	})
 
-	sectionCard(c, "模型", func() {
+	sectionCard("模型", func() {
 		models := cutout.Downloadable()
 		if len(models) == 0 {
-			warnAlert(c, "当前版本没有可下载的抠图模型")
+			warnAlert("当前版本没有可下载的抠图模型")
 			return
 		}
 		// 按档位分组展示：用户选模型时想的是「要多快」或「要多准」，而不是模型
 		// 文件名。每组一行分段控件，档位名在前，模型名在后。
-		current, _ := t.spec()
 		for _, tier := range []cutout.Tier{cutout.TierLight, cutout.TierBalanced, cutout.TierQuality, cutout.TierPortrait} {
 			group := cutout.ByTier(tier)
 			if len(group) == 0 {
@@ -122,89 +159,169 @@ func (t *CutoutTool) Panel(c *myui.Context, a *App) {
 			// 这种情况改成一行可点选的卡片：左档位名右模型名，选中时用品牌色描边。
 			if len(group) == 1 {
 				spec := group[0]
-				active := spec.Name == current.Name
-				card := myui.ButtonBase(c).FillWidth().Height(34).Radius(st.RadiusControl).
-					Cursor(myui.CursorPointer).PaddingX(12).
-					Tooltip(tier.Label() + " · " + spec.Purpose)
-				switch {
-				case active:
-					card = card.Background(st.BrandSoft).Border(1, st.Brand)
-				case card.Hovered():
-					card = card.Background(st.CardHover).Border(1, st.Brand)
-				default:
-					card = card.Background(st.Recessed).Border(1, st.Divider)
+				activeFn := func() bool {
+					_ = a.panelRev()
+					return spec.Name == t.model
 				}
-				tint := st.Text
-				if active {
-					tint = st.BrandText
-				}
-				button := card
-				button.OnClick(func() { t.model = spec.Name })
+				button := myui.ButtonBase().Style(
+					s.Width(s.Fill),
+					s.Height(34),
+					s.Radius(st.RadiusControl),
+					s.Cursor(s.CursorPointer),
+					s.Padding(0, 12, 0, 12),
+					s.BorderWidth(1),
+					s.Dynamic(func() s.Attr {
+						if activeFn() {
+							return s.Of(s.Background(st.BrandSoft), s.BorderColor(st.Brand))
+						}
+						return s.Of(
+							s.Background(st.Recessed),
+							s.BorderColor(st.Divider),
+							s.Hover(s.Background(st.CardHover), s.BorderColor(st.Brand)),
+						)
+					}),
+				).Tooltip(tier.Label() + " · " + spec.Purpose)
+				button.OnClick(func() {
+					t.model = spec.Name
+					a.bumpPanel()
+				})
 				button.Children(func() {
-					myui.Row(c).FillWidth().Gap(8).AlignItems(myui.Center).Children(func() {
-						myui.Text(c, tier.Label()).FontSize(11.5).TextColor(st.TextDim)
-						myui.Text(c, spec.Label).FontSize(12.5).FontWeight(600).TextColor(tint)
+					myui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+						myui.Text(tier.Label()).Style(s.FontSize(11.5), s.TextColor(st.TextDim))
+						myui.Text(spec.Label).Style(
+							s.FontSize(12.5),
+							s.FontWeight(600),
+							s.TextColor(func() s.Color {
+								if activeFn() {
+									return st.BrandText
+								}
+								return st.Text
+							}),
+						)
 					})
 				})
 				continue
 			}
 			// 只有当当前模型属于这一档时，本行才显示为选中项；否则给 -1。
-			//
-			// 不能每行都默认选第 0 个：那样最后一个非空档位会在每一帧里把模型改回
-			// 自己，用户选了其他档位也会被抢回去。
-			selected := -1
+			row := -1
 			for index, spec := range group {
-				if spec.Name == current.Name {
-					selected = index
+				if spec.Name == t.model {
+					row = index
 				}
 			}
-			row := selected
-			chosen := -1
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, tier.Label()+" · "+group[0].Purpose)
-				segmented(c, &row, labels)
-				// 控件写回 row；只有用户真正点了（row 与 selected 不同且 row 合法）
-				// 才切换模型。
-				if row >= 0 && row < len(group) && row != selected {
-					chosen = row
-				}
+			myui.Column().Style(s.Gap(5)).Children(func() {
+				label(tier.Label() + " · " + group[0].Purpose)
+				segmentedOn(&row, labels, func(chosen int) {
+					if chosen >= 0 && chosen < len(group) {
+						t.model = group[chosen].Name
+					}
+				})
 			})
-			if chosen >= 0 {
-				t.model = group[chosen].Name
-				current, _ = t.spec()
-			}
-		}
-		spec, _ := t.spec()
-		if spec.Note != "" {
-			myui.Text(c, spec.Note).FontSize(11).TextColor(st.TextDim)
-		}
-		t.statusCard(c, a, st, spec)
-	})
-
-	sectionCard(c, "边缘", func() {
-		sliderRow(c, "羽化", &t.feather, 0, 4, 0.5, "%.1f px")
-		switchField(c, &t.advanced, "高级选项（去白边与阈值）")
-		if t.advanced {
-			revealBlock(c, "cutout-advanced", func() {
-				sliderRow(c, "去白边", &t.despill, 0, 100, 5, "%.0f%%")
-				sliderRow(c, "二值化阈值", &t.threshold, 0, 255, 1, "%.0f")
-				if t.threshold > 0 {
-					warnAlert(c, "开启阈值将二值化边缘，可能损失发丝细节")
+			myui.Watch(func() int { return a.panelRev() }, func(_, _ int) {
+				next := -1
+				for i, spec := range group {
+					if spec.Name == t.model {
+						next = i
+						break
+					}
+				}
+				if row != next {
+					row = next
+					a.activePanelScope.syncAll()
 				}
 			})
 		}
+		myui.Dynamic(func() {
+			_ = a.panelRev()
+			_ = t.libraryDownload.changed()
+			_ = t.modelDownload.changed()
+			_ = a.settingsRevSig.Get()
+			spec, _ := t.spec()
+			if spec.Note != "" {
+				myui.Text(spec.Note).Style(s.FontSize(11), s.TextColor(st.TextDim))
+			}
+			t.statusCard(a, st, spec)
+		})
 	})
 
-	sectionCard(c, "输出", func() {
-		metricRow(c, st, "格式", "PNG（透明）")
-		if t.preview != nil {
-			metricRow(c, st, "主体占比", fmt.Sprintf("%.0f%%", t.preview.coverage*100))
-		}
+	sectionCard("边缘", func() {
+		sliderRow("羽化", &t.feather, 0, 4, 0.5, "%.1f px")
+		switchField(&t.advanced, "高级选项（去白边与阈值）")
+		myui.Show(func() bool { _ = a.panelRev(); return t.advanced }, func() {
+			revealBlock("cutout-advanced", func() {
+				sliderRow("去白边", &t.despill, 0, 100, 5, "%.0f%%")
+				sliderRow("二值化阈值", &t.threshold, 0, 255, 1, "%.0f")
+				myui.Show(func() bool { _ = a.panelRev(); return t.threshold > 0 }, func() {
+					warnAlert("开启阈值将二值化边缘，可能损失发丝细节")
+				})
+			})
+		})
+	})
+
+	sectionCard("换底与造型（实时纯 Go 合成）", func() {
+		segmented(&t.bgMode, []string{"透明", "纯色", "渐变"})
+		myui.Show(func() bool { _ = a.panelRev(); return t.bgMode > 0 }, func() {
+			revealBlock("cutout-bg-colors", func() {
+				// 证件照一键底色预设
+				idColors := []struct{ label, hex string }{
+					{"证件蓝", "#438EDB"}, {"证件红", "#D92121"}, {"纯白", "#FFFFFF"}, {"深灰", "#1F2937"},
+				}
+				myui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(4, s.Fr(1))), s.Gap(6)).Children(func() {
+					for _, ic := range idColors {
+						entry := ic
+						btn := myui.ButtonBase().Key("cutout-bg-"+entry.label).Style(
+							s.Width(s.Fill), s.Height(28), s.Radius(st.RadiusPill),
+							s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
+							s.Background(colorOf(entry.hex)), s.BorderWidth(1), s.BorderColor(st.Divider),
+							motionPressedScale(0.95), motionAttr(springTapAttr),
+						).Label(entry.label).OnClick(func() {
+							t.bgHex = entry.hex
+							t.bgColor = colorOf(entry.hex)
+							a.syncPanelControls()
+							a.bumpPanel()
+						})
+						btn.Children(func() {
+							fg := s.RGB(255, 255, 255)
+							if entry.hex == "#FFFFFF" {
+								fg = s.RGB(31, 41, 55)
+							}
+							myui.Text(entry.label).Style(s.FontSize(10.5), s.FontWeight(600), s.TextColor(fg))
+						})
+					}
+				})
+				colorFieldOn(&t.bgColor, func(_ s.Color, h string) { t.bgHex = h })
+				myui.Show(func() bool { _ = a.panelRev(); return t.bgMode == 2 }, func() {
+					colorFieldOn(&t.bgToColor, func(_ s.Color, h string) { t.bgToHex = h })
+				})
+			})
+		})
+		segmented(&t.idPreset, []string{"原尺寸", "1寸证件", "2寸证件", "电商方图"})
+		switchField(&t.autoTrim, "自动裁去透明留白")
+		switchField(&t.shadow, "柔和投影")
+		sliderRow("贴纸白边描边", &t.outlineWidth, 0, 20, 1, "%.0f px")
+	})
+
+	sectionCard("输出", func() {
+		myui.Dynamic(func() {
+			_ = a.panelRev()
+			fmtLabel := "PNG（透明）"
+			if t.bgMode > 0 {
+				fmtLabel = "PNG（已换底）"
+			}
+			metricRow(st, "格式", fmtLabel)
+		})
+		myui.Dynamic(func() {
+			_ = t.probe.changed()
+			_ = a.panelRev()
+			if t.preview != nil {
+				metricRow(st, "主体占比", fmt.Sprintf("%.0f%%", t.preview.coverage*100))
+			}
+		})
 	})
 }
 
 // statusCard 画安装状态与一键下载。
-func (t *CutoutTool) statusCard(c *myui.Context, a *App, st style, spec cutout.Spec) {
+func (t *CutoutTool) statusCard(a *App, st style, spec cutout.Spec) {
 	library, libraryErr := cutout.LibraryFor()
 	_, libraryBusy, _ := t.libraryDownload.snapshot()
 	_, modelBusy, _ := t.modelDownload.snapshot()
@@ -212,17 +329,17 @@ func (t *CutoutTool) statusCard(c *myui.Context, a *App, st style, spec cutout.S
 
 	switch {
 	case libraryErr != nil:
-		warnAlert(c, libraryErr.Error())
+		warnAlert(libraryErr.Error())
 		return
 	case ready:
-		metricRow(c, st, "状态", "已就绪")
-		metricRow(c, st, "ONNX Runtime", t.state.LibraryVersion)
-		metricRow(c, st, "模型大小", fmt.Sprintf("%.1f MB", float64(spec.Size)/(1<<20)))
+		metricRow(st, "状态", "已就绪")
+		metricRow(st, "ONNX Runtime", t.state.LibraryVersion)
+		metricRow(st, "模型大小", fmt.Sprintf("%.1f MB", float64(spec.Size)/(1<<20)))
 		return
 	}
 
-	metricRow(c, st, "状态", "组件未安装")
-	metricRow(c, st, "所需下载", t.downloadSummary(spec, library))
+	metricRow(st, "状态", "组件未安装")
+	metricRow(st, "所需下载", t.downloadSummary(spec, library))
 
 	// 进度：下载中显示阶段与已接收字节，结束后由 applyDownloads 清空。
 	if libraryBusy || modelBusy {
@@ -232,16 +349,14 @@ func (t *CutoutTool) statusCard(c *myui.Context, a *App, st style, spec cutout.S
 		if total > 0 {
 			message += fmt.Sprintf(" / %.1f MiB", float64(total)/(1<<20))
 		}
-		myui.Text(c, message).FontSize(11).TextColor(st.TextSub)
+		myui.Text(message).Style(s.FontSize(11), s.TextColor(st.TextSub))
 		return
 	}
 
-	myui.Row(c).FillWidth().Gap(8).Children(func() {
-		a.ghostButton(c, st, "一键下载", lucide.Download(), func() { t.download("", a, spec) })
+	myui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+		a.ghostButton(st, "一键下载", lucide.Download(), func() { t.download("", a, spec) })
 	})
-	// 只提示「落在 models/<档位模型>」，不拼绝对路径：在窄参数栏里绝对路径会折成
-	// 三四行。用户自定义了模型目录时，这行提示仍然准确（相对位置不变）。
-	myui.Text(c, "安装到 models/"+spec.Name).FontSize(11).TextColor(st.TextDim)
+	myui.Text("安装到 models/"+spec.Name).Style(s.FontSize(11), s.TextColor(st.TextDim))
 }
 
 // downloadSummary 是一行「要下载什么」。
@@ -312,19 +427,24 @@ func (t *CutoutTool) download(_ string, a *App, spec cutout.Spec) {
 	t.downloadProgress = modelDownloadProgress{}
 	t.libraryVersion++
 	version := t.libraryVersion
-	_ = options
 	t.libraryDownload.request(a, fmt.Sprint(version), func(ctx context.Context) (string, error) {
-		return cutout.DownloadLibrary(ctx, modelsDir, t.downloadOptions(a), t.reportProgress())
+		return cutout.DownloadLibrary(ctx, modelsDir, options, t.reportProgress(a))
 	})
 }
 
 // reportProgress 返回交给下载器的进度回调。
-func (t *CutoutTool) reportProgress() func(int64, int64) {
+func (t *CutoutTool) reportProgress(a *App) func(int64, int64) {
+	var lastTick atomic.Int64
 	return func(received, total int64) {
 		if total > 0 {
 			t.downloadProgress.total.Store(total)
 		}
 		t.downloadProgress.received.Store(received)
+		now := time.Now().UnixNano()
+		prev := lastTick.Load()
+		if now-prev >= int64(80*time.Millisecond) && lastTick.CompareAndSwap(prev, now) {
+			a.post(func() { a.bumpPanel() })
+		}
 	}
 }
 
@@ -354,7 +474,7 @@ func (t *CutoutTool) applyDownloads(a *App) {
 				options := t.downloadOptions(a)
 				modelsDir := a.Settings.AIModelsDir
 				t.modelDownload.request(a, fmt.Sprint(version), func(ctx context.Context) (string, error) {
-					return cutout.DownloadModel(ctx, modelsDir, name, options, t.reportProgress())
+					return cutout.DownloadModel(ctx, modelsDir, name, options, t.reportProgress(a))
 				})
 			}
 		}
@@ -428,8 +548,9 @@ func (t *CutoutTool) applyPreview(a *App) {
 	// 三个条件缺一不可：动态库就位、模型就位、当前选中了一张图。
 	ready := libraryPath != "" && t.state.LibraryReady && t.state.Models[spec.Name]
 	source := a.selectedPreviewPath()
-	key := fmt.Sprintf("%s|%s|%s|%.3f|%.1f|%.0f|%t",
-		source, libraryPath, modelPath, t.feather, t.despill, t.threshold, ready)
+	styleOpts := t.styleOptions()
+	key := fmt.Sprintf("%s|%s|%s|%.3f|%.1f|%.0f|%t|%#v",
+		source, libraryPath, modelPath, t.feather, t.despill, t.threshold, ready, styleOpts)
 
 	// key 只决定「要不要开一个新任务」。取结果必须每帧都做：旧实现在 key 相同时
 	// 直接返回，于是任务完成后永远没有人去读它的结果——预览永远停在「正在计算」。
@@ -440,15 +561,17 @@ func (t *CutoutTool) applyPreview(a *App) {
 			t.previewBusy = false
 			return
 		}
+		feather, despill, threshold := t.feather, t.despill, int(t.threshold)
 		if _, _, err := t.probe.request(a, key, func(ctx context.Context) (cutoutPreviewResult, error) {
 			image, coverage, previewErr := engine.CutoutPreview(ctx, engine.CutoutRequest{
 				InputPath:   source,
 				LibraryPath: libraryPath,
 				ModelPath:   modelPath,
 				ModelName:   spec.Name,
-				Feather:     t.feather,
-				Despill:     t.despill,
-				Threshold:   int(t.threshold),
+				Feather:     feather,
+				Despill:     despill,
+				Threshold:   threshold,
+				Style:       styleOpts,
 			})
 			if previewErr != nil {
 				return cutoutPreviewResult{}, previewErr
@@ -479,9 +602,10 @@ func (t *CutoutTool) applyPreview(a *App) {
 	if result.image != nil {
 		t.previewErr = ""
 		t.preview = &result
-		a.SetPreview(result.image)
+		a.setStudioPreview(ToolCutout, result.image)
 	}
 }
+
 // Run 是「开始处理」。输出固定为透明 PNG。
 func (t *CutoutTool) Run(a *App) {
 	t.ensure()
@@ -518,6 +642,7 @@ func (t *CutoutTool) Run(a *App) {
 		Feather:     t.feather,
 		Despill:     t.despill,
 		Threshold:   int(t.threshold),
+		Style:       t.styleOptions(),
 	}
 	a.runOutputBatchWithConcurrency("抠图", 1, func(index int, item batch.Item) (string, engine.Result) {
 		out, skipped := a.outputPathFor(item, "cutout", "png", index+1)
@@ -531,5 +656,3 @@ func (t *CutoutTool) Run(a *App) {
 		return engine.CutoutContext(ctx, one)
 	})
 }
-
-

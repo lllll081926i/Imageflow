@@ -97,4 +97,3 @@ func TestCutoutIsSearchable(t *testing.T) {
 		t.Fatal("搜索「去背景」找不到智能抠图")
 	}
 }
-

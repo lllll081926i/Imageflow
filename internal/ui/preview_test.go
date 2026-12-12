@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 )
 
@@ -60,11 +61,11 @@ func TestPreviewClickAndArrowKeys(t *testing.T) {
 func TestPreviewKeysDoNotStealTextInput(t *testing.T) {
 	a := newTestApp(t)
 	paths := seedInputs(t, a, 2)
-	value := "参数"
-	tt := myui.NewTester(func(c *myui.Context) {
-		myui.Row(c).Fill().Children(func() {
-			a.inputCard(c, newStyle(false))
-			myui.TextInput(c, &value).Width(200).Height(40).Label("参数文本")
+	value := myui.NewSignal("参数")
+	tt := myui.NewTester(func() {
+		myui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			a.inputCard(newStyle(false))
+			myui.TextInput(value).Style(s.Width(200), s.Height(40)).Label("参数文本")
 		})
 	}, 1000, 800)
 	if err := tt.Click("参数文本"); err != nil {
@@ -76,7 +77,7 @@ func TestPreviewKeysDoNotStealTextInput(t *testing.T) {
 	if a.selectedPreviewPath() != paths[0] {
 		t.Fatal("编辑参数时方向键切换了预览")
 	}
-	if value == "参数" {
+	if value.Peek() == "参数" {
 		t.Fatal("参数输入失去焦点")
 	}
 }

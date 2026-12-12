@@ -43,6 +43,115 @@ type RichTextRequest struct {
 	Theme        string          `json:"theme"`
 }
 
+// ParseMarkdownBlocks converts a clean Markdown document into structured RichTextBlocks
+// supporting headings (#..###), quotes (>), bullet/numbered lists, horizontal rules (---),
+// fenced code blocks (```), and paragraphs.
+func ParseMarkdownBlocks(md string) []RichTextBlock {
+	rawLines := strings.Split(strings.ReplaceAll(md, "\r\n", "\n"), "\n")
+	var blocks []RichTextBlock
+	var para []string
+	var listItems []string
+	listOrdered := false
+	inCode := false
+	var codeLines []string
+
+	flushPara := func() {
+		if len(para) > 0 {
+			blocks = append(blocks, RichTextBlock{Type: "paragraph", Text: strings.Join(para, "\n")})
+			para = nil
+		}
+	}
+	flushList := func() {
+		if len(listItems) > 0 {
+			blocks = append(blocks, RichTextBlock{Type: "list", Items: listItems, Ordered: listOrdered})
+			listItems = nil
+		}
+	}
+
+	for _, raw := range rawLines {
+		trimmed := strings.TrimSpace(raw)
+		if strings.HasPrefix(trimmed, "```") {
+			flushPara()
+			flushList()
+			if inCode {
+				blocks = append(blocks, RichTextBlock{Type: "code", Text: strings.Join(codeLines, "\n")})
+				codeLines = nil
+				inCode = false
+			} else {
+				inCode = true
+			}
+			continue
+		}
+		if inCode {
+			codeLines = append(codeLines, raw)
+			continue
+		}
+		if trimmed == "" {
+			flushPara()
+			flushList()
+			continue
+		}
+		if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+			flushPara()
+			flushList()
+			blocks = append(blocks, RichTextBlock{Type: "divider"})
+			continue
+		}
+		if strings.HasPrefix(trimmed, "### ") {
+			flushPara()
+			flushList()
+			blocks = append(blocks, RichTextBlock{Type: "heading", Level: 3, Text: strings.TrimSpace(trimmed[4:])})
+			continue
+		}
+		if strings.HasPrefix(trimmed, "## ") {
+			flushPara()
+			flushList()
+			blocks = append(blocks, RichTextBlock{Type: "heading", Level: 2, Text: strings.TrimSpace(trimmed[3:])})
+			continue
+		}
+		if strings.HasPrefix(trimmed, "# ") {
+			flushPara()
+			flushList()
+			blocks = append(blocks, RichTextBlock{Type: "heading", Level: 1, Text: strings.TrimSpace(trimmed[2:])})
+			continue
+		}
+		if strings.HasPrefix(trimmed, "> ") {
+			flushPara()
+			flushList()
+			blocks = append(blocks, RichTextBlock{Type: "quote", Text: strings.TrimSpace(trimmed[2:])})
+			continue
+		}
+		if strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ") {
+			flushPara()
+			if len(listItems) > 0 && listOrdered {
+				flushList()
+			}
+			listOrdered = false
+			listItems = append(listItems, strings.TrimSpace(trimmed[2:]))
+			continue
+		}
+		if dot := strings.Index(trimmed, ". "); dot > 0 && dot <= 3 {
+			if _, err := strconv.Atoi(trimmed[:dot]); err == nil {
+				flushPara()
+				if len(listItems) > 0 && !listOrdered {
+					flushList()
+				}
+				listOrdered = true
+				listItems = append(listItems, strings.TrimSpace(trimmed[dot+2:]))
+				continue
+			}
+		}
+		flushList()
+		para = append(para, trimmed)
+	}
+	if inCode && len(codeLines) > 0 {
+		blocks = append(blocks, RichTextBlock{Type: "code", Text: strings.Join(codeLines, "\n")})
+	}
+	flushPara()
+	flushList()
+	return blocks
+}
+
 var headingScales = map[int]float64{1: 1.9, 2: 1.5, 3: 1.25}
 
 // The four built-in colour themes of the rich-text canvas. Empty keeps the
@@ -195,6 +304,18 @@ func RenderRichTextImage(req RichTextRequest) (image.Image, error) {
 			if err := addWrapped(block.Text, int(float64(base)*1.05), textColor, false, float32(base)*1.2, true); err != nil {
 				return nil, err
 			}
+		case "code":
+			lines = append(lines, line{gap: float32(base) * 0.45})
+			codeSize := max(12, int(float64(base)*0.9))
+			if err := addWrapped(block.Text, codeSize, accent, false, float32(base)*0.9, true); err != nil {
+				return nil, err
+			}
+		case "divider":
+			lines = append(lines, line{gap: float32(base) * 0.55})
+			dw := max(1, int(contentWidth))
+			divImg := image.NewNRGBA(image.Rect(0, 0, dw, 2))
+			fillRect(divImg, 0, 0, float64(dw), 2, color.NRGBA{R: accent.R, G: accent.G, B: accent.B, A: 90})
+			lines = append(lines, line{text: "\x00image\x00", size: 2, indent: float32(dw), img: divImg})
 		case "image":
 			if strings.TrimSpace(block.Path) == "" {
 				continue

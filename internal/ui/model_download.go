@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync/atomic"
 
+	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lllll081926i/imageflow-go/internal/settings"
 	"github.com/lllll081926i/imageflow-go/internal/upscale"
@@ -17,37 +18,35 @@ type modelDownloadProgress struct {
 	total    atomic.Int64
 }
 
-func (a *App) modelDownloadSettings(c *myui.Context, st style, configuration *settings.Settings) {
-	settingsSection(c, st, lucide.Download(), "AI 模型下载", func() {
-		myui.Column(c).FillWidth().Gap(4).Children(func() {
-			label(c, "默认下载源")
+func (a *App) modelDownloadSettings(st style, configuration *settings.Settings) {
+	settingsSection(st, lucide.Download(), "AI 模型下载", func() {
+		myui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+			label("默认下载源")
 			sources := []string{"github", "mirror"}
 			source := max(0, indexOf(sources, configuration.AIModelSource))
-			segmented(c, &source, []string{"普通 GitHub", "国内加速直连"})
-			configuration.AIModelSource = sources[source]
+			segmentedOn(&source, []string{"普通 GitHub", "国内加速直连"}, func(i int) {
+				configuration.AIModelSource = sources[max(0, min(len(sources)-1, i))]
+			})
 		})
-		myui.Column(c).FillWidth().Gap(4).Children(func() {
-			label(c, "国内加速 HTTPS 前缀")
-			textField(c, &configuration.AIModelMirror, upscale.DefaultModelMirror)
+		myui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+			label("国内加速 HTTPS 前缀")
+			textField(&configuration.AIModelMirror, upscale.DefaultModelMirror)
 		})
-		myui.Column(c).FillWidth().Gap(4).Children(func() {
-			label(c, "下载代理")
+		myui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+			label("下载代理")
 			modes := []string{"system", "custom", "direct"}
 			mode := max(0, indexOf(modes, configuration.AIModelProxyMode))
-			segmented(c, &mode, []string{"系统代理", "自定义代理", "不使用代理"})
-			configuration.AIModelProxyMode = modes[mode]
+			segmentedOn(&mode, []string{"系统代理", "自定义代理", "不使用代理"}, func(i int) {
+				configuration.AIModelProxyMode = modes[max(0, min(len(modes)-1, i))]
+			})
 		})
-		myui.Column(c).FillWidth().Gap(4).Children(func() {
-			label(c, "代理地址（默认端口 7890）")
-			textField(c, &configuration.AIModelProxyURL, upscale.DefaultModelProxy)
+		myui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+			label("代理地址（默认端口 7890）")
+			textField(&configuration.AIModelProxyURL, upscale.DefaultModelProxy)
 		})
 	})
 }
 
-// modelLabel is the text the model menu shows for one model. The picture family a
-// model is trained for is the only fact that tells the entries apart, so it travels
-// with the name instead of living in a caption the user has to match against the
-// row above.
 func modelLabel(name string) string {
 	for _, model := range upscale.UpscaylModels() {
 		if model.Name == name && model.Purpose != "" {
@@ -57,15 +56,11 @@ func modelLabel(name string) string {
 	return name
 }
 
-// modelChoice is one row of the model menu: the identifier the engine runs, and the
-// text that names it.
 type modelChoice struct {
 	Name  string
 	Label string
 }
 
-// modelChoices is the menu: the downloadable registry first, then whatever the probe
-// found on disk, because a hand-installed model has no registry entry to name it.
 func (t *UpscaleTool) modelChoices() []modelChoice {
 	choices := make([]modelChoice, 0, 8)
 	seen := make(map[string]bool, 8)
@@ -97,9 +92,8 @@ func (t *UpscaleTool) applyModelDownload(a *App) {
 	}
 }
 
-func (t *UpscaleTool) downloadPanel(c *myui.Context, a *App, st style) {
-	model, downloading, downloadErr := t.modelDownload.snapshot()
-	sectionCard(c, "AI 模型", func() {
+func (t *UpscaleTool) downloadPanel(a *App, st style) {
+	sectionCard("AI 模型", func() {
 		if t.downloadModel == "" {
 			t.downloadModel = upscale.DownloadableModels()[0].Name
 		}
@@ -108,53 +102,71 @@ func (t *UpscaleTool) downloadPanel(c *myui.Context, a *App, st style) {
 		for _, choice := range choices {
 			labels = append(labels, choice.Label)
 		}
-		// The widget writes the chosen row's label back, so the selection is read back
-		// through the table: the page must keep running with the identifier, never with
-		// the decorated text.
 		current := modelLabel(t.downloadModel)
-		selectField(c, &current, labels)
-		for _, choice := range choices {
-			if choice.Label == current {
-				t.downloadModel = choice.Name
-				break
+		selectFieldOn(&current, labels, false, func(chosen string) {
+			for _, choice := range choices {
+				if choice.Label == chosen {
+					t.downloadModel = choice.Name
+					t.modelName = choice.Name
+					break
+				}
 			}
-		}
-		t.modelName = t.downloadModel
-		state := "已就绪"
-		if blocked := t.upscaleBlock(a); blocked != "" {
-			state = blocked
-		}
-		_, importing, _ := t.modelImport.snapshot()
-		canDownload := t.canDownloadModel()
-		status := t.selectedModelStatus()
-		disabled := downloading || importing || a.IsRunning() || !canDownload || status.Installed && status.HashOK && t.env.Available
-		myui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
-			a.ghostButtonState(c, st, "一键下载", lucide.Download(), disabled, false, func() { t.startModelDownload(a, a.Settings.AIModelSource) })
-			myui.Text(c, state).FontSize(11).TextColor(st.TextSub)
+			a.bumpPanel()
+		})
+
+		myui.Dynamic(func() {
+			_ = a.panelRev()
+			_ = t.modelDownload.changed()
+			_ = t.modelImport.changed()
+			_ = t.probe.changed()
+			_ = a.runningSig.Get()
+			for _, choice := range choices {
+				if choice.Label == current {
+					t.downloadModel = choice.Name
+					break
+				}
+			}
+			t.modelName = t.downloadModel
+			model, downloading, downloadErr := t.modelDownload.snapshot()
+			_, importing, _ := t.modelImport.snapshot()
+			state := "已就绪"
+			if blocked := t.upscaleBlock(a); blocked != "" {
+				state = blocked
+			}
+			canDownload := t.canDownloadModel()
+			status := t.selectedModelStatus()
+			disabled := downloading || importing || a.IsRunning() || !canDownload || status.Installed && status.HashOK && t.env.Available
+			myui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(8)).Children(func() {
+				a.ghostButtonState(st, "一键下载", lucide.Download(), disabled, false, func() { t.startModelDownload(a, a.Settings.AIModelSource) })
+				myui.Text(state).Style(s.FontSize(11), s.TextColor(st.TextSub))
+				if downloading {
+					a.ghostButtonState(st, "取消下载", lucide.X(), errors.Is(downloadErr, context.Canceled), false, func() {
+						t.modelDownload.cancelRequest()
+						t.modelDownload.bump(a)
+					})
+				}
+			})
+			if !downloading && !importing && !t.busy && status.Installed && !t.env.Available && t.env.Reason != "" {
+				warnAlert(t.env.Reason)
+			}
+			if !upscale.ComponentDownloadSupported() {
+				warnAlert("当前平台暂无可用的 Upscayl 组件")
+			}
 			if downloading {
-				a.ghostButtonState(c, st, "取消下载", lucide.X(), errors.Is(downloadErr, context.Canceled), false, t.modelDownload.cancelRequest)
+				received, total := t.downloadProgress.received.Load(), t.downloadProgress.total.Load()
+				message := fmt.Sprintf("正在下载 / 校验：%.1f MiB", float64(received)/(1<<20))
+				if total > 0 {
+					message += fmt.Sprintf(" / %.1f MiB", float64(total)/(1<<20))
+				}
+				myui.Text(message).Style(s.FontSize(11), s.TextColor(st.TextSub))
+			} else if errors.Is(downloadErr, context.Canceled) {
+				myui.Text("下载已取消").Style(s.FontSize(11), s.TextColor(st.TextDim))
+			} else if downloadErr != nil {
+				warnAlert("模型下载失败：" + downloadErr.Error())
+			} else if model.Name != "" {
+				myui.Text("已下载并校验："+model.Name).Style(s.FontSize(11), s.TextColor(st.Success))
 			}
 		})
-		if !downloading && !importing && !t.busy && status.Installed && !t.env.Available && t.env.Reason != "" {
-			warnAlert(c, t.env.Reason)
-		}
-		if !upscale.ComponentDownloadSupported() {
-			warnAlert(c, "当前平台暂无可用的 Upscayl 组件")
-		}
-		if downloading {
-			received, total := t.downloadProgress.received.Load(), t.downloadProgress.total.Load()
-			message := fmt.Sprintf("正在下载 / 校验：%.1f MiB", float64(received)/(1<<20))
-			if total > 0 {
-				message += fmt.Sprintf(" / %.1f MiB", float64(total)/(1<<20))
-			}
-			myui.Text(c, message).FontSize(11).TextColor(st.TextSub)
-		} else if errors.Is(downloadErr, context.Canceled) {
-			myui.Text(c, "下载已取消").FontSize(11).TextColor(st.TextDim)
-		} else if downloadErr != nil {
-			warnAlert(c, "模型下载失败："+downloadErr.Error())
-		} else if model.Name != "" {
-			myui.Text(c, "已下载并校验："+model.Name).FontSize(11).TextColor(st.Success)
-		}
 	})
 }
 
@@ -180,7 +192,9 @@ func (t *UpscaleTool) startModelDownload(a *App, source string) {
 		return upscale.DownloadComponent(ctx, root, name, options, func(received, total int64) {
 			progress.received.Store(received)
 			progress.total.Store(total)
+			t.modelDownload.bump(a)
 			a.Invalidate()
 		})
 	})
+	t.modelDownload.bump(a)
 }

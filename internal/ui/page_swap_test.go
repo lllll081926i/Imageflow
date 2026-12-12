@@ -17,12 +17,13 @@ func TestPageSwitchAnimates(t *testing.T) {
 	tt.Frame()
 
 	a.Active = 3
+	a.Sync()
 	tt.Frame()
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("switching tools asked for no further frames: the page swapped in place")
 	}
-	if a.pageEnter.Y <= 0 {
-		t.Errorf("moving down the rail should enter from positive Y, got %+v", a.pageEnter)
+	if a.pageEnterY <= 0 {
+		t.Errorf("moving down the rail should enter from positive Y, got %v", a.pageEnterY)
 	}
 
 	// Moving back up the sidebar reverses the enter direction.
@@ -31,12 +32,13 @@ func TestPageSwitchAnimates(t *testing.T) {
 		tt.Frame()
 	}
 	a.Active = 1
+	a.Sync()
 	tt.Frame()
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("switching up the rail asked for no further frames")
 	}
-	if a.pageEnter.Y >= 0 {
-		t.Errorf("moving up the rail should enter from negative Y, got %+v", a.pageEnter)
+	if a.pageEnterY >= 0 {
+		t.Errorf("moving up the rail should enter from negative Y, got %v", a.pageEnterY)
 	}
 
 	// Opening the settings is the same kind of change.
@@ -45,8 +47,9 @@ func TestPageSwitchAnimates(t *testing.T) {
 		tt.Frame()
 	}
 	a.ShowSettings = true
+	a.Sync()
 	tt.Frame()
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("opening the settings asked for no further frames")
 	}
 	for i := 0; i < 30; i++ {
@@ -71,6 +74,7 @@ func TestPageSwitchSettlesToFullWidth(t *testing.T) {
 	tt.Frame()
 
 	a.Active = 5
+	a.Sync()
 	for i := 0; i < 60; i++ {
 		tt.Advance(16 * time.Millisecond)
 		tt.Frame()
@@ -78,7 +82,7 @@ func TestPageSwitchSettlesToFullWidth(t *testing.T) {
 	tt.Advance(time.Second)
 	tt.Frame()
 
-	in, ok := tt.Access("输入卡")
+	in, ok := tt.AccessNamed("输入卡")
 	if !ok {
 		t.Fatalf("input card missing after the switch: %v", tt.Texts())
 	}

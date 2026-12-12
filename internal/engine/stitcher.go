@@ -110,21 +110,22 @@ func StitchContext(ctx context.Context, req StitchRequest) Result {
 		return out
 	}
 
-	type item struct {
-		img image.Image
-		w   int
-		h   int
+	type itemMeta struct {
+		path string
+		w    int
+		h    int
 	}
-	items := make([]item, len(paths))
-	workers := min(len(paths), runtime.GOMAXPROCS(0))
+	metas := make([]itemMeta, len(paths))
+	probeWorkers := min(len(paths), min(8, max(1, runtime.GOMAXPROCS(0))))
 	var (
 		mu      sync.Mutex
 		nextIdx int
 		failRes Result
 		wg      sync.WaitGroup
 	)
-	wg.Add(workers)
-	for range workers {
+	// Phase 1: probe image dimensions only (zero full-resolution pixel retention).
+	wg.Add(probeWorkers)
+	for range probeWorkers {
 		go func() {
 			defer wg.Done()
 			for {
@@ -145,17 +146,22 @@ func StitchContext(ctx context.Context, req StitchRequest) Result {
 					mu.Unlock()
 					return
 				}
-				opened, err := codec.OpenSRGB(p)
-				if err != nil {
-					mu.Lock()
-					if failRes.Error == "" {
-						failRes = Fail("READ_FAILED", err.Error())
+				w, h, _, err := codec.Probe(p)
+				if err != nil || w <= 0 || h <= 0 {
+					// Fall back to full open only if header probe cannot determine dimensions.
+					opened, oerr := codec.OpenSRGB(p)
+					if oerr != nil {
+						mu.Lock()
+						if failRes.Error == "" {
+							failRes = Fail("READ_FAILED", oerr.Error())
+						}
+						mu.Unlock()
+						return
 					}
-					mu.Unlock()
-					return
+					b := opened.Image.Bounds()
+					w, h = b.Dx(), b.Dy()
 				}
-				b := opened.Image.Bounds()
-				items[i] = item{img: opened.Image, w: b.Dx(), h: b.Dy()}
+				metas[i] = itemMeta{path: p, w: w, h: h}
 			}
 		}()
 	}
@@ -172,8 +178,8 @@ func StitchContext(ctx context.Context, req StitchRequest) Result {
 		targetLen = req.TargetWidth
 	}
 	if targetLen <= 0 {
-		lengths := make([]int, len(items))
-		for i, it := range items {
+		lengths := make([]int, len(metas))
+		for i, it := range metas {
 			if direction == "vertical" {
 				lengths[i] = it.w
 			} else {
@@ -184,32 +190,37 @@ func StitchContext(ctx context.Context, req StitchRequest) Result {
 	}
 	targetLen = clamp(targetLen, 1, output.MaxOutputSide)
 
-	type scaled struct {
-		img   image.Image
-		w     int
-		h     int
-		origW int
-		origH int
+	type placement struct {
+		path         string
+		rect         image.Rectangle
+		w, h         int
+		origW, origH int
 	}
-	sized := make([]scaled, len(items))
+	placements := make([]placement, len(metas))
 	total := 0
 	maxCross := 0
-	for i, it := range items {
+	cursor := 0
+	for i, it := range metas {
 		var sw, sh int
+		var rect image.Rectangle
 		if direction == "vertical" {
 			sw = targetLen
 			sh = max(1, int(float64(it.h)*float64(targetLen)/float64(it.w)))
+			rect = image.Rect(0, cursor, sw, cursor+sh)
+			cursor += sh + gap
 			total += sh
 			maxCross = max(maxCross, sw)
 		} else {
 			sh = targetLen
 			sw = max(1, int(float64(it.w)*float64(targetLen)/float64(it.h)))
+			rect = image.Rect(cursor, 0, cursor+sw, sh)
+			cursor += sw + gap
 			total += sw
 			maxCross = max(maxCross, sh)
 		}
-		sized[i] = scaled{img: it.img, w: sw, h: sh, origW: it.w, origH: it.h}
+		placements[i] = placement{path: it.path, rect: rect, w: sw, h: sh, origW: it.w, origH: it.h}
 	}
-	along := total + gap*(len(sized)-1)
+	along := total + gap*(len(placements)-1)
 
 	canvasW, canvasH := along, maxCross
 	if direction == "vertical" {
@@ -218,29 +229,52 @@ func StitchContext(ctx context.Context, req StitchRequest) Result {
 	if err := output.CheckSize(canvasW, canvasH); err != nil {
 		return Fail("STITCH_TOO_LARGE", err.Error())
 	}
-	parallelFrames(len(sized), func(i int) {
-		if ctx.Err() != nil {
-			return
-		}
-		if sized[i].w != sized[i].origW || sized[i].h != sized[i].origH {
-			sized[i].img = imaging.Resize(sized[i].img, sized[i].w, sized[i].h, imaging.Lanczos)
-		}
-	})
-	if ctx.Err() != nil {
-		return Fail("CANCELLED", "已取消")
-	}
+
 	final := image.NewNRGBA(image.Rect(0, 0, canvasW, canvasH))
 	draw.Draw(final, final.Bounds(), &image.Uniform{bg}, image.Point{}, draw.Src)
 
-	cursor := 0
-	for _, s := range sized {
-		if direction == "vertical" {
-			draw.Draw(final, image.Rect(0, cursor, s.w, cursor+s.h), s.img, s.img.Bounds().Min, draw.Over)
-			cursor += s.h + gap
-		} else {
-			draw.Draw(final, image.Rect(cursor, 0, cursor+s.w, s.h), s.img, s.img.Bounds().Min, draw.Over)
-			cursor += s.w + gap
-		}
+	// Phase 2: stream decode -> resize -> composite into disjoint canvas rects (bounded concurrency to cap RSS).
+	streamWorkers := min(len(placements), min(4, max(1, runtime.GOMAXPROCS(0))))
+	nextIdx = 0
+	wg.Add(streamWorkers)
+	for range streamWorkers {
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				if ctx.Err() != nil || failRes.Error != "" || nextIdx >= len(placements) {
+					mu.Unlock()
+					return
+				}
+				i := nextIdx
+				nextIdx++
+				mu.Unlock()
+				pl := placements[i]
+				opened, err := codec.OpenSRGB(pl.path)
+				if err != nil {
+					mu.Lock()
+					if failRes.Error == "" {
+						failRes = Fail("READ_FAILED", err.Error())
+					}
+					mu.Unlock()
+					return
+				}
+				img := opened.Image
+				b := img.Bounds()
+				if b.Dx() != pl.w || b.Dy() != pl.h {
+					img = imaging.Resize(img, pl.w, pl.h, imaging.Lanczos)
+				}
+				// Disjoint destination rects allow lock-free parallel compositing onto final.
+				draw.Draw(final, pl.rect, img, img.Bounds().Min, draw.Over)
+			}
+		}()
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return Fail("CANCELLED", "已取消")
+	}
+	if failRes.Error != "" {
+		return failRes
 	}
 	if err := codec.SaveContext(ctx, final, target, codec.SaveOptions{Quality: quality, SRGB: true}); err != nil {
 		if ctx.Err() != nil {
@@ -252,7 +286,7 @@ func StitchContext(ctx context.Context, req StitchRequest) Result {
 	out.OutputPath = target
 	out.Width = canvasW
 	out.Height = canvasH
-	out.Count = len(sized)
+	out.Count = len(placements)
 	out.Message = direction
 	return out
 }

@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"image"
-	"image/color"
-	"image/draw"
 	"math"
 	"os"
 	"path/filepath"
@@ -37,10 +35,50 @@ type PDFRequest struct {
 	// Landscape turns the paper sideways. It is the opt-in field rather than a
 	// Portrait one so a zero-value request means portrait, which is the default
 	// the original tool documents.
-	Landscape  bool   `json:"landscape"`
-	FitMode    string `json:"fit_mode"`
-	UserPasswd string `json:"user_password"`
-	Quality    int    `json:"quality"`
+	Landscape   bool   `json:"landscape"`
+	FitMode     string `json:"fit_mode"`
+	UserPasswd  string `json:"user_password"`
+	Quality     int    `json:"quality"`
+	PageNumbers bool   `json:"page_numbers,omitempty"`
+}
+
+// ExtractPDFImages losslessly extracts all embedded images from a PDF file using pure-Go pdfcpu.
+func ExtractPDFImages(pdfPath, outputDir string) Result {
+	if strings.TrimSpace(pdfPath) == "" || strings.TrimSpace(outputDir) == "" {
+		return Fail("PDF_BAD_REQUEST", "缺少 PDF 路径或输出目录")
+	}
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		return Fail("WRITE_FAILED", err.Error())
+	}
+	before := map[string]bool{}
+	if existing, rerr := os.ReadDir(outputDir); rerr == nil {
+		for _, e := range existing {
+			if !e.IsDir() {
+				before[e.Name()] = true
+			}
+		}
+	}
+	conf := pdfmodel.NewDefaultConfiguration()
+	conf.ValidationMode = pdfmodel.ValidationRelaxed
+	if err := api.ExtractImagesFile(context.Background(), pdfPath, outputDir, nil, conf); err != nil {
+		return Fail("PDF_EXTRACT_FAILED", err.Error())
+	}
+	entries, err := os.ReadDir(outputDir)
+	if err != nil {
+		return Fail("READ_FAILED", err.Error())
+	}
+	var outputs []string
+	for _, e := range entries {
+		if !e.IsDir() && !before[e.Name()] {
+			outputs = append(outputs, filepath.Join(outputDir, e.Name()))
+		}
+	}
+	res := OK()
+	res.OutputDir = outputDir
+	res.Outputs = outputs
+	res.Count = len(outputs)
+	res.Message = fmt.Sprintf("已无损提取 %d 张图片", len(outputs))
+	return res
 }
 
 type paperSize struct {
@@ -82,14 +120,18 @@ func GeneratePDFContext(ctx context.Context, req PDFRequest) Result {
 	if strings.TrimSpace(req.OutputPath) == "" {
 		return Fail("PDF_BAD_REQUEST", "缺少输出路径")
 	}
+	fitImagePage := strings.EqualFold(strings.TrimSpace(req.PageSize), "Fit") || strings.EqualFold(strings.TrimSpace(req.PageSize), "自适应")
 	page, ok := paperSizes[strings.TrimSpace(req.PageSize)]
 	if !ok {
 		page = paperSizes["A4"]
 	}
-	if req.Landscape {
+	if req.Landscape && !fitImagePage {
 		page.w, page.h = page.h, page.w
 	}
 	rows, cols := gridFor(req.Layout, req.CustomRows, req.CustomCols)
+	if fitImagePage {
+		rows, cols = 1, 1
+	}
 	margin := pdfMargin(req.Margin, page)
 
 	doc := &gopdf.GoPdf{}
@@ -129,7 +171,7 @@ func GeneratePDFContext(ctx context.Context, req PDFRequest) Result {
 		res Result
 	}
 	encoded := make([]encodedPage, len(paths))
-	workers := min(len(paths), runtime.GOMAXPROCS(0))
+	workers := min(len(paths), min(4, max(1, runtime.GOMAXPROCS(0))))
 	var (
 		mu      sync.Mutex
 		nextIdx int
@@ -155,14 +197,8 @@ func GeneratePDFContext(ctx context.Context, req PDFRequest) Result {
 					return
 				}
 				tmp := filepath.Join(tmpDir, fmt.Sprintf("p%04d.jpg", i))
-				var imgForJPEG image.Image = opened.Image
-				if !imageIsOpaque(opened.Image) {
-					paper := image.NewNRGBA(opened.Image.Bounds())
-					draw.Draw(paper, paper.Bounds(), &image.Uniform{color.White}, image.Point{}, draw.Src)
-					draw.Draw(paper, paper.Bounds(), opened.Image, opened.Image.Bounds().Min, draw.Over)
-					imgForJPEG = paper
-				}
-				if err := codec.Save(imgForJPEG, tmp, codec.SaveOptions{Quality: quality}); err != nil {
+				// codec.Save handles JPEG alpha flattening onto white internally; avoid redundant full-image copy.
+				if err := codec.Save(opened.Image, tmp, codec.SaveOptions{Quality: quality}); err != nil {
 					encoded[i].res = Fail("PDF_ENCODE_FAILED", err.Error())
 					return
 				}
@@ -179,6 +215,20 @@ func GeneratePDFContext(ctx context.Context, req PDFRequest) Result {
 	for i, ep := range encoded {
 		if ep.res.Error != "" {
 			return ep.res
+		}
+		if fitImagePage {
+			pw := max(72.0, float64(ep.w)*72.0/96.0)
+			ph := max(72.0, float64(ep.h)*72.0/96.0)
+			m := min(req.Margin, min(pw, ph)*0.25)
+			if m < 0 {
+				m = 0
+			}
+			doc.AddPageWithOption(gopdf.PageOption{PageSize: &gopdf.Rect{W: pw + m*2, H: ph + m*2}})
+			if err := doc.Image(ep.tmp, m, m, &gopdf.Rect{W: pw, H: ph}); err != nil {
+				return Fail("PDF_DRAW_FAILED", err.Error())
+			}
+			written++
+			continue
 		}
 		if i%perPage == 0 {
 			doc.AddPage()

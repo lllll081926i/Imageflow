@@ -25,6 +25,21 @@ func (a *App) CancelImport() {
 	a.importCancel = nil
 	a.importPending = 0
 	a.importMu.Unlock()
+	a.syncImporting()
+}
+
+func (a *App) syncImporting() {
+	if a.importingSig == nil {
+		return
+	}
+	a.post(func() {
+		if a.importingSig != nil {
+			imp := a.IsImporting()
+			if a.importingSig.Peek() != imp {
+				a.importingSig.Set(imp)
+			}
+		}
+	})
 }
 
 func (a *App) IsImporting() bool {
@@ -54,6 +69,7 @@ func (a *App) importPaths(raw []string, publish func(func())) {
 	ctx := a.importContext
 	a.importPending++
 	a.importMu.Unlock()
+	a.syncImporting()
 	inputs := append([]string(nil), raw...)
 	a.SetStatus("正在导入图片…")
 	go func() {
@@ -66,6 +82,8 @@ func (a *App) importPaths(raw []string, publish func(func())) {
 				}
 				pending := a.importPending
 				a.importMu.Unlock()
+				a.syncImporting()
+				a.syncItems()
 				if ctx.Err() == nil && pending == 0 {
 					a.SetStatus(fmt.Sprintf("导入完成：%d 张，跳过 %d 项", a.Session.Len(), failed.Load()))
 				}
@@ -101,7 +119,7 @@ func (a *App) importPaths(raw []string, publish func(func())) {
 				workers = len(expanded.Files)
 			}
 			var previewClaimed atomic.Bool
-			if a.Preview() != nil {
+			if a.hasRawPreview() {
 				previewClaimed.Store(true)
 			}
 
@@ -165,6 +183,7 @@ func (a *App) importPaths(raw []string, publish func(func())) {
 							a.setInitialPreview(it.file.Path, it.preview)
 						}
 					}
+					a.syncItems()
 					a.SetStatus(fmt.Sprintf("正在导入：已添加 %d 张", a.Session.Len()))
 				})
 			}

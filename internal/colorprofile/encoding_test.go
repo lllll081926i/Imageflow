@@ -71,3 +71,21 @@ func TestHDRNeutralGrayAndAlpha(t *testing.T) {
 		}
 	}
 }
+
+func TestSRGBEncode8NoWrapAndCMYKMismatchRejected(t *testing.T) {
+	srgbLUTOnce.Do(initSRGBLUT)
+	for _, v := range []float64{0.99, 0.998, 0.9999, 0.99999999, 1.0} {
+		got := srgbEncode8(v)
+		if got < 250 {
+			t.Fatalf("srgbEncode8(%v) = %d, wrapped or underflowed", v, got)
+		}
+	}
+	// CMYK pixels with an RGB ICC header must return an error rather than panicking.
+	fakeRGBICC := make([]byte, 128)
+	copy(fakeRGBICC[16:20], "RGB ")
+	copy(fakeRGBICC[36:40], "acsp")
+	cmyk := image.NewCMYK(image.Rect(0, 0, 4, 4))
+	if _, err := ToSRGB(cmyk, fakeRGBICC); err == nil {
+		t.Fatal("expected error when pairing CMYK pixels with RGB ICC profile")
+	}
+}

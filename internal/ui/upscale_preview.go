@@ -14,6 +14,7 @@ import (
 
 	"github.com/disintegration/imaging"
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/transfer"
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lllll081926i/imageflow-go/internal/output"
@@ -72,108 +73,159 @@ func (state *upscaleRunState) snapshot() (string, int, []string) {
 	return state.name, state.percent, append([]string(nil), state.lines...)
 }
 
-func (t *UpscaleTool) PreviewPanel(c *myui.Context, a *App) {
-	st := styles(c)
-	path := a.selectedPreviewPath()
-	if t.comparisonPath != path {
-		t.comparisonPath = path
-		t.draggingComparison, t.panningComparison = false, false
-		t.resetComparison()
-	}
-	var result upscaleResult
-	if value, ok := t.results.Load(path); ok {
-		result = value.(upscaleResult)
-	}
-	myui.Column(c).Fill().MinHeight(0).Clip().Gap(8).Padding(8).Radius(st.RadiusPanel).Background(st.Recessed).Children(func() {
-		if t.skipPreview {
-			myui.Spacer(c).Grow(1)
-			myui.Text(c, "已跳过结果预览").FontSize(12).TextColor(st.TextDim)
-			a.ghostButton(c, st, "恢复预览", lucide.Image(), func() { t.skipPreview = false })
-			myui.Spacer(c).Grow(1)
-			return
-		}
-		a.previewMu.Lock()
-		version := a.previewVersion
-		a.previewMu.Unlock()
-		key := fmt.Sprintf("%s/%d/%s/%d", path, version, result.report.OutputPath, result.report.Elapsed)
-		pair, busy, err := t.resultPreview.request(a, key, func(ctx context.Context) (upscalePair, error) {
-			return loadUpscalePair(ctx, path, result)
-		})
-		if busy {
-			myui.Text(c, "正在读取预览").FontSize(11).TextColor(st.TextDim)
-		}
-		if err != nil {
-			warnAlert(c, err.Error())
-		}
-		if pair.before == nil {
-			myui.Spacer(c).Grow(1)
-			return
-		}
-		if t.zoom < 100 {
-			t.resetComparison()
-		}
-		zoom, split, centerX, centerY := t.zoom/100, t.split, t.centerX, t.centerY
-		heading := "原图 · 放大后可滑动对比"
-		if pair.after != nil {
-			heading = fmt.Sprintf("左：原图 %d × %d  ·  右：结果 %d × %d", pair.width, pair.height, result.report.Width, result.report.Height)
-		}
-		myui.Row(c).FillWidth().AlignItems(myui.Center).Gap(8).Children(func() {
-			myui.Text(c, heading).FontSize(11).TextColor(st.TextSub).SingleLine().Tooltip(heading)
-			myui.Spacer(c).Grow(1)
-			if pair.after != nil {
-				statusPill(c, fmt.Sprintf("%.0f%%", t.zoom), st.Brand)
-			}
-		})
-		canvas := myui.Box(c).FillWidth().Grow(1).MinHeight(0).Clip().
-			Radius(st.RadiusControl).Background(st.Shell).Border(1, st.Divider).
-			Focusable().Label("AI 对比画布").Bind(&t.comparisonHandle).
-			OnShortcut(0, myui.KeyLeft, func() { a.movePreview(-1) }).
-			OnShortcut(0, myui.KeyRight, func() { a.movePreview(1) })
-		if pair.after != nil {
-			canvas.Cursor(myui.CursorResizeEW).Tooltip("拖动对比分隔线；滚轮缩放；右键拖动平移；双击复位")
-		}
-		canvas.HandleInput(func(event myui.InputEvent) bool {
-			bounds := t.comparisonHandle.Bounds(c)
-			rect := previewFitRect(myui.Rect{W: bounds.W, H: bounds.H}, pair.width, pair.height)
-			if pair.after == nil && event.Button == 0 && event.Kind == myui.InputPointerDown && event.Clicks < 2 {
-				return false
-			}
-			return t.comparisonPointer(event, rect)
-		})
-		canvas.Draw(func(painter *myui.Painter, bounds myui.Rect) {
-			rect := previewFitRect(bounds, pair.width, pair.height)
-			region := normalizedRegion(centerX, centerY, zoom)
-			draw := func(bitmap *myui.Bitmap, source myui.Rect, target myui.Rect) {
-				if bitmap == nil {
-					bitmap = pair.before
-				}
-				width, height := bitmap.Size()
-				painter.ImageRegion(bitmap, myui.Rect{X: source.X * float32(width), Y: source.Y * float32(height), W: source.W * float32(width), H: source.H * float32(height)}, target, myui.ImageOptions{})
-			}
-			draw(pair.before, region, rect)
-			if pair.after == nil {
+func (t *UpscaleTool) PreviewPanel(a *App) {
+	a.ensureSignals()
+	st := styles()
+	myui.Watch(func() uint64 { return t.clipboardImport.changed() }, func(_, _ uint64) {
+		t.applyClipboard(a)
+	})
+	myui.Column().Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.MinHeight(0),
+		s.Overflow(s.Clip),
+		s.Gap(8),
+		s.Padding(8),
+		s.Radius(st.RadiusPanel),
+		s.Background(st.Recessed),
+	).Children(func() {
+		myui.Dynamic(func() {
+			_ = a.panelRev()
+			_ = a.runningSig.Get()
+			if t.skipPreview {
+				myui.Spacer().Style(s.Grow(1))
+				myui.Text("已跳过结果预览").Style(s.FontSize(12), s.TextColor(st.TextDim))
+				a.ghostButton(st, "恢复预览", lucide.Image(), func() {
+					t.skipPreview = false
+					a.syncPanelControls()
+				})
+				myui.Spacer().Style(s.Grow(1))
 				return
 			}
-			boundary := rect.X + rect.W*float32(split)
-			painter.Clip(myui.Rect{X: boundary, Y: rect.Y, W: rect.W * (1 - float32(split)), H: rect.H}, 0, func() { draw(pair.after, region, rect) })
-			painter.Fill(myui.Rect{X: boundary - 1, Y: rect.Y, W: 2, H: rect.H}, st.Brand, 0)
-			handle := myui.Rect{X: boundary - 16, Y: rect.Y + rect.H/2 - 22, W: 32, H: 44}
-			painter.Fill(myui.Rect{X: handle.X, Y: handle.Y + 2, W: handle.W, H: handle.H}, myui.RGBA(0, 0, 0, 0.22), 16)
-			painter.Fill(handle, st.Card, 16)
-			painter.Stroke(handle, st.Brand, 16, 1.5)
-			for _, dx := range []float32{-4, 0, 4} {
-				painter.Fill(myui.Rect{X: boundary + dx - 1, Y: handle.Y + 14, W: 2, H: 16}, st.Brand, 1)
+			path := a.previewPathSig.Get()
+			if t.comparisonPath != path {
+				t.comparisonPath = path
+				t.draggingComparison, t.panningComparison = false, false
+				t.resetComparison()
+			}
+			var result upscaleResult
+			if value, ok := t.results.Load(path); ok {
+				result = value.(upscaleResult)
+			}
+			_ = a.previewRevSig.Get()
+			a.previewMu.Lock()
+			version := a.previewVersion
+			a.previewMu.Unlock()
+			key := fmt.Sprintf("%s/%d/%s/%d", path, version, result.report.OutputPath, result.report.Elapsed)
+			pair, busy, err := t.resultPreview.request(a, key, func(ctx context.Context) (upscalePair, error) {
+				return loadUpscalePair(ctx, path, result)
+			})
+			_ = t.resultPreview.changed()
+			if busy {
+				myui.Text("正在读取预览").Style(s.FontSize(11), s.TextColor(st.TextDim))
+			}
+			if err != nil {
+				warnAlert(err.Error())
+			}
+			if pair.before == nil {
+				myui.Spacer().Style(s.Grow(1))
+				return
+			}
+			if t.zoom < 100 {
+				t.resetComparison()
+			}
+			zoomSig := myui.NewSignal(t.zoom)
+			heading := "原图 · 放大后可滑动对比"
+			if pair.after != nil {
+				heading = fmt.Sprintf("左：原图 %d × %d  ·  右：结果 %d × %d", pair.width, pair.height, result.report.Width, result.report.Height)
+			}
+			myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+				myui.Text(heading).Style(s.FontSize(11), s.TextColor(st.TextSub), s.SingleLine(true)).Tooltip(heading)
+				myui.Spacer().Style(s.Grow(1))
+				if pair.after != nil {
+					myui.Dynamic(func() {
+						statusPill(fmt.Sprintf("%.0f%%", zoomSig.Get()), st.Brand)
+					})
+				}
+			})
+			canvasAttrs := []s.Attr{
+				s.Width(s.Fill),
+				s.Grow(1),
+				s.MinHeight(0),
+				s.Overflow(s.Clip),
+				s.Radius(st.RadiusControl),
+				s.Background(st.Shell),
+				s.BorderWidth(1),
+				s.BorderColor(st.Divider),
+			}
+			if pair.after != nil {
+				canvasAttrs = append(canvasAttrs, s.Cursor(s.CursorResizeEW))
+			}
+			canvas := myui.Box().Style(canvasAttrs...).
+				Focusable().Label("AI 对比画布").Ref(&t.comparisonHandle).
+				OnShortcut(0, myui.KeyLeft, func() { a.movePreview(-1) }).
+				OnShortcut(0, myui.KeyRight, func() { a.movePreview(1) })
+			if pair.after != nil {
+				canvas = canvas.Tooltip("拖动对比分隔线；滚轮缩放；右键拖动平移；双击复位")
+			}
+			canvas.OnScroll(func(ev myui.ScrollEvent) bool {
+				bounds := t.comparisonHandle.Bounds()
+				rect := previewFitRect(myui.Rect{W: bounds.W, H: bounds.H}, pair.width, pair.height)
+				if rect.W <= 0 || rect.H <= 0 {
+					return false
+				}
+				t.comparisonScroll(ev)
+				zoomSig.Set(t.zoom)
+				t.comparisonHandle.Repaint()
+				return true
+			})
+			canvas.OnPointer(func(ev myui.PointerEvent) {
+				bounds := t.comparisonHandle.Bounds()
+				rect := previewFitRect(myui.Rect{W: bounds.W, H: bounds.H}, pair.width, pair.height)
+				if pair.after == nil && ev.Button == 0 && ev.Kind == myui.PointerPress && ev.Clicks < 2 {
+					return
+				}
+				if t.comparisonPointer(ev, rect) {
+					zoomSig.Set(t.zoom)
+					t.comparisonHandle.Repaint()
+				}
+			})
+			canvas.Draw(func(painter *myui.Painter, bounds myui.Rect) {
+				zoom, split, centerX, centerY := t.zoom/100, t.split, t.centerX, t.centerY
+				rect := previewFitRect(bounds, pair.width, pair.height)
+				region := normalizedRegion(centerX, centerY, zoom)
+				draw := func(bitmap *myui.Bitmap, source myui.Rect, target myui.Rect) {
+					if bitmap == nil {
+						bitmap = pair.before
+					}
+					width, height := bitmap.Size()
+					painter.ImageRegion(bitmap, myui.Rect{X: source.X * float32(width), Y: source.Y * float32(height), W: source.W * float32(width), H: source.H * float32(height)}, target, myui.ImageOptions{})
+				}
+				draw(pair.before, region, rect)
+				if pair.after == nil {
+					return
+				}
+				boundary := rect.X + rect.W*float32(split)
+				painter.Clip(myui.Rect{X: boundary, Y: rect.Y, W: rect.W * (1 - float32(split)), H: rect.H}, 0, func() { draw(pair.after, region, rect) })
+				painter.Fill(myui.Rect{X: boundary - 1, Y: rect.Y, W: 2, H: rect.H}, st.Brand, 0)
+				handle := myui.Rect{X: boundary - 16, Y: rect.Y + rect.H/2 - 22, W: 32, H: 44}
+				painter.Fill(myui.Rect{X: handle.X, Y: handle.Y + 2, W: handle.W, H: handle.H}, s.RGBA(0, 0, 0, 0.22), 16)
+				painter.Fill(handle, st.Card, 16)
+				painter.Border(handle, st.Brand, 1.5, 16)
+				for _, dx := range []float32{-4, 0, 4} {
+					painter.Fill(myui.Rect{X: boundary + dx - 1, Y: handle.Y + 14, W: 2, H: 16}, st.Brand, 1)
+				}
+			})
+			if pair.after != nil {
+				canvas.Children(func() {
+					myui.Row().Style(s.Width(s.Fill), s.Padding(8)).Children(func() {
+						statusPill("原图", st.TextSub)
+						myui.Spacer().Style(s.Grow(1))
+						statusPill("放大后", st.Brand)
+					})
+				})
 			}
 		})
-		if pair.after != nil {
-			canvas.Children(func() {
-				myui.Row(c).FillWidth().Padding(8).Children(func() {
-					statusPill(c, "原图", st.TextSub)
-					myui.Spacer(c).Grow(1)
-					statusPill(c, "放大后", st.Brand)
-				})
-			})
-		}
 	})
 }
 
@@ -220,16 +272,17 @@ func (t *UpscaleTool) resetComparison() {
 	t.zoom, t.split, t.centerX, t.centerY = 100, .5, .5, .5
 }
 
-func (t *UpscaleTool) comparisonPointer(event myui.InputEvent, rect myui.Rect) bool {
+func (t *UpscaleTool) comparisonScroll(ev myui.ScrollEvent) {
+	t.zoom = max(100, min(1000, t.zoom-float64(ev.DY)*2))
+}
+
+func (t *UpscaleTool) comparisonPointer(event myui.PointerEvent, rect myui.Rect) bool {
 	if rect.W <= 0 || rect.H <= 0 {
 		return false
 	}
 	x, y := math.Max(0, math.Min(1, float64((event.X-rect.X)/rect.W))), math.Max(0, math.Min(1, float64((event.Y-rect.Y)/rect.H)))
 	switch event.Kind {
-	case myui.InputScroll:
-		t.zoom = max(100, min(1000, t.zoom-float64(event.DY)*2))
-		return true
-	case myui.InputPointerDown:
+	case myui.PointerPress:
 		if event.Button == 0 && event.Clicks == 2 {
 			t.resetComparison()
 			return true
@@ -240,7 +293,7 @@ func (t *UpscaleTool) comparisonPointer(event myui.InputEvent, rect myui.Rect) b
 			t.split = x
 		}
 		return true
-	case myui.InputPointerMove:
+	case myui.PointerMove:
 		if t.draggingComparison {
 			if t.panningComparison {
 				t.centerX = max(0, min(1, t.centerX-(x-t.pointerX)/(t.zoom/100)))
@@ -251,7 +304,10 @@ func (t *UpscaleTool) comparisonPointer(event myui.InputEvent, rect myui.Rect) b
 			t.pointerX, t.pointerY = x, y
 		}
 		return t.draggingComparison
-	case myui.InputPointerUp:
+	case myui.PointerRelease, myui.PointerCancel:
+		if !t.draggingComparison {
+			return false
+		}
 		t.draggingComparison, t.panningComparison = false, false
 		return true
 	}
@@ -395,11 +451,11 @@ func (t *UpscaleTool) primaryAction(a *App) (string, *myui.SVG, bool, func()) {
 	return "放大图片", lucide.Sparkles(), false, a.Start
 }
 
-func (t *UpscaleTool) pasteClipboard(a *App, services myui.Services) {
+func (t *UpscaleTool) pasteClipboard(a *App, cb myui.Clipboard) {
 	if a.IsRunning() || a.cacheCleaning.Load() {
 		return
 	}
-	data := services.ReadClipboardData(transfer.PNG)
+	data := cb.Data(transfer.PNG)
 	if _, ok := data.Preferred(transfer.PNG); !ok {
 		a.SetStatus("剪贴板中没有图片")
 		return
@@ -470,71 +526,96 @@ func (t *UpscaleTool) applyClipboard(a *App) {
 	}
 }
 
-func (t *UpscaleTool) advancedPanel(c *myui.Context, a *App, st style) {
-	imported, importing, importErr := t.modelImport.snapshot()
-	if t.importVersion != t.importApplied && !importing {
-		t.importApplied = t.importVersion
-		if importErr == nil && imported.Name != "" {
-			t.downloadModel, t.modelName, t.detected = imported.Name, imported.Name, false
-			a.SetStatus("已导入本地模型：" + imported.Name)
+func (t *UpscaleTool) advancedPanel(a *App, st style) {
+	myui.Watch(func() uint64 { return t.modelImport.changed() }, func(_, _ uint64) {
+		imported, importing, importErr := t.modelImport.snapshot()
+		if t.importVersion != t.importApplied && !importing {
+			t.importApplied = t.importVersion
+			if importErr == nil && imported.Name != "" {
+				t.downloadModel, t.modelName, t.detected = imported.Name, imported.Name, false
+				a.SetStatus("已导入本地模型：" + imported.Name)
+				a.syncPanelControls()
+				a.Invalidate()
+			}
 		}
-	}
-	icon := lucide.ChevronDown()
-	if t.advanced {
-		icon = lucide.ChevronUp()
-	}
-	a.ghostButton(c, st, "高级选项", icon, func() { t.advanced = !t.advanced })
-	if !t.advanced {
-		return
-	}
-	revealBlock(c, "upscale-advanced-panel", func() {
-		sectionCard(c, "推理设置", func() {
-			sliderRow(c, "Tile（0 = 自动）", &t.tile, 0, 512, 32, "%.0f")
-			switchField(c, &t.tta, "启用 TTA（提升画质，耗时增加）")
-			labeledText(c, "GPU ID", &t.gpuIDs, "自动，或 0,1")
+	})
+	myui.Dynamic(func() {
+		_ = a.panelRev()
+		icon := lucide.ChevronDown()
+		if t.advanced {
+			icon = lucide.ChevronUp()
+		}
+		a.ghostButton(st, "高级选项", icon, func() {
+			t.advanced = !t.advanced
+			a.bumpPanel()
 		})
-		sectionCard(c, "自定义模型", func() {
-			index := t.importScale - 2
-			if index < 0 || index > 2 {
-				index = 2
-			}
-			labeledSegmented(c, "模型原生倍率", &index, []string{"2×", "3×", "4×"})
-			t.importScale = index + 2
-			_, downloading, _ := t.modelDownload.snapshot()
-			a.ghostButtonState(c, st, "导入自定义模型", lucide.FolderOpen(), importing || downloading || a.IsRunning(), false, func() { t.chooseCustomModel(a) })
-			if importing {
-				a.ghostButton(c, st, "取消导入", lucide.X(), t.modelImport.cancelRequest)
-			}
-			if importErr != nil {
-				warnAlert(c, importErr.Error())
-			}
-		})
-		sectionCard(c, "偏好", func() {
-			switchField(c, &t.skipPreview, "跳过结果预览")
-			switchField(c, &t.notifyComplete, "完成通知")
-			a.ghostButtonState(c, st, "重置 AI 参数", lucide.RotateCcw(), a.IsRunning(), false, func() {
-				t.applyPreferences(settings.DefaultUpscale())
-				t.persistPreferences(a)
+	})
+	myui.Show(func() bool { _ = a.panelRev(); return t.advanced }, func() {
+		revealBlock("upscale-advanced-panel", func() {
+			sectionCard("推理设置", func() {
+				sliderRow("Tile（0 = 自动）", &t.tile, 0, 512, 32, "%.0f")
+				switchField(&t.tta, "启用 TTA（提升画质，耗时增加）")
+				labeledText("GPU ID", &t.gpuIDs, "自动，或 0,1")
 			})
-		})
-		stats := a.Session.SettingsSnapshot().UpscaleStats
-		_, _, lines := t.runState.snapshot()
-		if len(lines) > 0 {
-			sectionCard(c, "推理日志", func() {
-				for _, line := range lines {
-					myui.Text(c, line).FontSize(10).TextColor(st.TextDim).SingleLine().Tooltip(line)
+			sectionCard("自定义模型", func() {
+				index := t.importScale - 2
+				if index < 0 || index > 2 {
+					index = 2
+				}
+				labeledSegmentedOn("模型原生倍率", &index, []string{"2×", "3×", "4×"}, func(v int) {
+					t.importScale = v + 2
+				})
+				myui.Dynamic(func() {
+					_ = t.modelDownload.changed()
+					_ = t.modelImport.changed()
+					_ = a.runningSig.Get()
+					_, importing, importErr := t.modelImport.snapshot()
+					_, downloading, _ := t.modelDownload.snapshot()
+					a.ghostButtonState(st, "导入自定义模型", lucide.FolderOpen(), importing || downloading || a.IsRunning(), false, func() { t.chooseCustomModel(a) })
+					if importing {
+						a.ghostButton(st, "取消导入", lucide.X(), t.modelImport.cancelRequest)
+					}
+					if importErr != nil {
+						warnAlert(importErr.Error())
+					}
+				})
+			})
+			sectionCard("偏好", func() {
+				switchField(&t.skipPreview, "跳过结果预览")
+				switchField(&t.notifyComplete, "完成通知")
+				a.ghostButtonState(st, "重置 AI 参数", lucide.RotateCcw(), false, false, func() {
+					t.applyPreferences(settings.DefaultUpscale())
+					t.persistPreferences(a)
+					a.syncPanelControls()
+				}).Disabled(func() bool { return a.runningSig.Get() })
+			})
+			myui.Dynamic(func() {
+				_ = a.progressSig.Get()
+				_ = a.runningSig.Get()
+				_, _, lines := t.runState.snapshot()
+				if len(lines) > 0 {
+					sectionCard("推理日志", func() {
+						for _, line := range lines {
+							myui.Text(line).Style(s.FontSize(10), s.TextColor(st.TextDim), s.SingleLine(true)).Tooltip(line)
+						}
+					})
 				}
 			})
-		}
-		if stats.Images > 0 {
-			sectionCard(c, "本地统计", func() {
-				metricRow(c, st, "已处理", fmt.Sprintf("%d 张", stats.Images))
-				metricRow(c, st, "批量 / 双重", fmt.Sprintf("%d / %d 张", stats.BatchImages, stats.DoubleImages))
-				metricRow(c, st, "平均耗时", (time.Duration(stats.TotalMillis/max(1, stats.Images)) * time.Millisecond).Round(time.Millisecond).String())
-				metricRow(c, st, "上次耗时", (time.Duration(stats.LastMillis) * time.Millisecond).Round(time.Millisecond).String())
-				metricRow(c, st, "上次使用", stats.LastUsed)
+			myui.Dynamic(func() {
+				_ = a.settingsRevSig.Get()
+				_ = a.runningSig.Get()
+				stats := a.Session.SettingsSnapshot().UpscaleStats
+				if stats.Images > 0 {
+					sectionCard("本地统计", func() {
+						metricRow(st, "已处理", fmt.Sprintf("%d 张", stats.Images))
+						metricRow(st, "批量 / 双重", fmt.Sprintf("%d / %d 张", stats.BatchImages, stats.DoubleImages))
+						metricRow(st, "平均耗时", (time.Duration(stats.TotalMillis/max(1, stats.Images)) * time.Millisecond).Round(time.Millisecond).String())
+						metricRow(st, "上次耗时", (time.Duration(stats.LastMillis) * time.Millisecond).Round(time.Millisecond).String())
+						metricRow(st, "上次使用", stats.LastUsed)
+					})
+				}
 			})
-		}
+		})
 	})
 }
 

@@ -165,6 +165,8 @@ func loadMP4(ctx context.Context, path string, fps, outW, outH int) (*Animation,
 	// 时间戳的抖动不会累积，也不会在乱序时间戳上卡住。
 	nextAt := time.Duration(0)
 	boundsChecked := false
+	targetW, targetH := 0, 0
+	var decodeBuf *image.RGBA
 	// frameTimes 记录每一帧在抽样网格上的理想显示时间，用于按绝对时间点算延迟。
 	var frameTimes []time.Duration
 	for {
@@ -195,6 +197,11 @@ func loadMP4(ctx context.Context, path string, fps, outW, outH int) (*Animation,
 		}
 		// 延迟按抽样网格算，而不是按源帧时间戳：源视频可能是 15 fps（66.7 ms），
 		// 而 12 fps 的网格是 83.3 ms，抽到的帧在网格前后各摆约 40 ms。按时间戳
+		width, height := picture.CropW, picture.CropH
+		if width <= 0 || height <= 0 {
+			picture.Release()
+			continue
+		}
 		// 算会得到 6–13 cs 的跳动序列，播放时节奏不均。网格本身是精确的：
 		// 第 i 帧应在 i × 83.3 ms 显示，把它四舍五入到 10 ms 得到 8,8,9,8,8,9…
 		// 的均匀节奏，总时长与视频一致。
@@ -208,26 +215,33 @@ func loadMP4(ctx context.Context, path string, fps, outW, outH int) (*Animation,
 		if nextAt <= at {
 			nextAt = at + interval
 		}
-
-		width, height := picture.CropW, picture.CropH
-		if width <= 0 || height <= 0 {
-			picture.Release()
-			continue
-		}
 		if !boundsChecked {
 			if err := checkMP4Size(width, height); err != nil {
 				picture.Release()
 				return nil, err
 			}
-			out.Width, out.Height = width, height
+			targetW, targetH = mp4ResolvedTarget(width, height, outW, outH)
+			out.Width, out.Height = targetW, targetH
 			boundsChecked = true
 		}
-		rgba := image.NewRGBA(image.Rect(0, 0, width, height))
-		picture.ToRGBA(rgba)
-		picture.Release()
-		// H.264 frames are always opaque (A=255), so RGBA and NRGBA share identical bytes.
-		nrgba := &image.NRGBA{Pix: rgba.Pix, Stride: rgba.Stride, Rect: rgba.Rect}
-		out.Frames = append(out.Frames, Frame{Image: nrgba})
+		if targetW != width || targetH != height {
+			// 复用单张全分辨率解码缓冲，解码后立刻缩放到目标尺寸，避免百帧全分辨率堆内存爆炸。
+			if decodeBuf == nil || decodeBuf.Bounds().Dx() != width || decodeBuf.Bounds().Dy() != height {
+				decodeBuf = image.NewRGBA(image.Rect(0, 0, width, height))
+			}
+			picture.ToRGBA(decodeBuf)
+			picture.Release()
+			srcNRGBA := &image.NRGBA{Pix: decodeBuf.Pix, Stride: decodeBuf.Stride, Rect: decodeBuf.Rect}
+			resized := resizeImage(srcNRGBA, targetW, targetH)
+			out.Frames = append(out.Frames, Frame{Image: resized})
+		} else {
+			rgba := image.NewRGBA(image.Rect(0, 0, width, height))
+			picture.ToRGBA(rgba)
+			picture.Release()
+			// H.264 frames are always opaque (A=255), so RGBA and NRGBA share identical bytes.
+			nrgba := &image.NRGBA{Pix: rgba.Pix, Stride: rgba.Stride, Rect: rgba.Rect}
+			out.Frames = append(out.Frames, Frame{Image: nrgba})
+		}
 		if len(out.Frames) >= maxFrames {
 			break
 		}
@@ -244,13 +258,14 @@ func loadMP4(ctx context.Context, path string, fps, outW, outH int) (*Animation,
 	// 80、170、250 ms…，相邻点之差为 8,9,8,9…，总时长精确。
 	// 低于 2 cs 的帧很多播放器会当成 10 cs，所以下限为 2。
 	for i := range out.Frames {
-		gap := delay
+		gapCS := delay
 		if i+1 < len(frameTimes) {
-			gap = roundToCentisecond(frameTimes[i+1]) - roundToCentisecond(frameTimes[i])
+			gapCS = roundToCentisecond(frameTimes[i+1]) - roundToCentisecond(frameTimes[i])
 		} else if i > 0 {
-			gap = out.Frames[i-1].Delay
+			gapCS = out.Frames[i-1].Delay / 10
 		}
-		out.Frames[i].Delay = max(2, gap)
+		// Frame.Delay contract is milliseconds across GIF/APNG/WebP encoders (writeGIFContext divides by 10).
+		out.Frames[i].Delay = max(2, gapCS) * 10
 	}
 	return out, nil
 }
@@ -277,6 +292,23 @@ func mp4Duration(track *mp4.Track) time.Duration {
 // 与抠图的上限不同：这里的输出是 GIF，本来就会降到几十种颜色，但解码每帧仍要
 // 一张完整的 RGBA。1200 万像素（约 4000×3000）时单帧 48 MB，抽样后常驻的帧数
 // 由 mp4MaxFrames 与 step 共同约束。
+func mp4ResolvedTarget(srcW, srcH, outW, outH int) (int, int) {
+	if (outW <= 0 && outH <= 0) || srcW <= 0 || srcH <= 0 {
+		return srcW, srcH
+	}
+	w, h := outW, outH
+	if w <= 0 {
+		w = max(1, int(float64(srcW)*float64(h)/float64(srcH)+0.5))
+	}
+	if h <= 0 {
+		h = max(1, int(float64(srcH)*float64(w)/float64(srcW)+0.5))
+	}
+	if w*h >= srcW*srcH {
+		return srcW, srcH
+	}
+	return w, h
+}
+
 func checkMP4Size(width, height int) error {
 	if pixels := width * height; pixels > mp4MaxPixels {
 		return fmt.Errorf("视频为 %d×%d（%d 万像素），超过 %d 万像素上限",

@@ -73,14 +73,14 @@ func TestAuditAnnotationGesture(t *testing.T) {
 	for frame := 0; frame < 4; frame++ {
 		tester.Frame()
 	}
-	info, ok := tester.Access("标注画布")
+	info, ok := tester.AccessNamed("标注画布")
 	if !ok {
 		t.Fatal("找不到标注画布")
 	}
 	col, row := info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2
-	tester.Press(col, row)
+	tester.Press(myui.Point{X: col, Y: row}, 0)
 	tester.Frame()
-	tester.Release(col+20, row+20)
+	tester.Release(myui.Point{X: col + 20, Y: row + 20})
 	tester.Frame()
 	if len(tool.marks) == 0 {
 		t.Fatal("指针输入未创建标注")

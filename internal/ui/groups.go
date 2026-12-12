@@ -99,6 +99,7 @@ var toolGroupOf = map[string]string{
 	ToolCrop:     GroupCore,
 	ToolCompress: GroupCore,
 	ToolEdit:     GroupCore,
+	ToolMetadata: GroupCore,
 
 	ToolGrid:       GroupCreator,
 	ToolLayoutPage: GroupCreator,
@@ -114,6 +115,7 @@ var toolGroupOf = map[string]string{
 	ToolFilter:   GroupStudio,
 	ToolCompare:  GroupStudio,
 	ToolAnalysis: GroupStudio,
+	ToolDedupe:   GroupStudio,
 
 	ToolGIF:     GroupMedia,
 	ToolIcon:    GroupMedia,
@@ -135,6 +137,7 @@ var toolSummary = map[string]string{
 	ToolCrop:     "按比例与九宫锚点裁剪，支持圆角与填充",
 	ToolCompress: "调整编码质量或无损压缩，保持原像素尺寸",
 	ToolEdit:     "旋转、镜像、画布边距、边框圆角与基础调色",
+	ToolMetadata: "检视 EXIF、相机参数与 GPS 定位，一键无损清除隐私元数据",
 
 	ToolGrid:       "按 2×2 至 5×5 等分切图",
 	ToolLayoutPage: "按指定行列切分，支持先裁方后切图",
@@ -150,6 +153,7 @@ var toolSummary = map[string]string{
 	ToolFilter:   "黑白、复古、模糊、锐化、浮雕与像素化",
 	ToolCompare:  "像素对齐对比与 PSNR / SSIM / 差异图分析",
 	ToolAnalysis: "RGB、亮度及透明通道直方图与像素取样",
+	ToolDedupe:   "SHA-256 精确查重与 dHash 视觉相似图聚类去重",
 
 	ToolGIF:     "动图帧提取、倒放变速、体积压缩与跨格式互转",
 	ToolIcon:    "生成多尺寸 PNG、ICO、Favicon 与 SVG 图标",
@@ -172,6 +176,7 @@ var toolKeywords = map[string][]string{
 	ToolCrop:     {"裁剪", "剪切", "头像", "比例", "裁剪框"},
 	ToolCompress: {"压缩", "变小", "体积", "kb", "画质"},
 	ToolEdit:     {"编辑", "旋转", "翻转", "画布", "圆角", "边框", "投影", "模糊", "锐化"},
+	ToolMetadata: {"exif", "隐私", "脱敏", "元数据", "gps", "定位", "相机", "清除"},
 
 	ToolGrid:       {"宫格", "九宫格", "切九宫", "切图", "朋友圈"},
 	ToolLayoutPage: {"布局", "行列", "切分", "排版"},
@@ -187,6 +192,7 @@ var toolKeywords = map[string][]string{
 	ToolFilter:   {"滤镜", "特效", "复古", "黑白", "模糊", "锐化", "素描"},
 	ToolCompare:  {"对比", "比较", "差异", "psnr", "ssim"},
 	ToolAnalysis: {"分析", "直方图", "统计", "过曝", "色值"},
+	ToolDedupe:   {"查重", "重复", "去重", "相似", "哈希", "清理"},
 
 	ToolGIF:     {"动图", "gif", "apng", "webp", "帧", "倒放", "变速"},
 	ToolIcon:    {"图标", "ico", "favicon", "应用图标"},
@@ -217,6 +223,7 @@ func (a *App) toggleGroup(key string) {
 	}
 	a.collapsedGroups[key] = !a.collapsedGroups[key]
 	a.persistCollapsedGroups()
+	a.bumpRailOrder()
 	a.Invalidate()
 }
 

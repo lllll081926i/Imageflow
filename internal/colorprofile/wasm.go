@@ -21,10 +21,49 @@ var (
 	lcmsRuntime    wazero.Runtime
 	lcmsCompiled   wazero.CompiledModule
 	lcmsError      error
-	lcmsSlots      = make(chan *lcmsWorker, 4)
-	lcmsCreatedMu  sync.Mutex
+	lcmsMu         sync.Mutex
+	lcmsIdle       []*lcmsWorker
 	lcmsCreated    int
+	lcmsNotify     = make(chan struct{})
+	lcmsReapTimer  *time.Timer
 )
+
+const lcmsIdleTimeout = 45 * time.Second
+
+func notifyLCMSLocked() {
+	close(lcmsNotify)
+	lcmsNotify = make(chan struct{})
+}
+
+func scheduleLCMSReapLocked() {
+	if lcmsReapTimer != nil {
+		lcmsReapTimer.Reset(lcmsIdleTimeout)
+		return
+	}
+	lcmsReapTimer = time.AfterFunc(lcmsIdleTimeout, ReleaseIdleWorkers)
+}
+
+// ReleaseIdleWorkers closes idle WASM instances so linear memory does not stay resident indefinitely.
+func ReleaseIdleWorkers() {
+	lcmsMu.Lock()
+	if len(lcmsIdle) == 0 {
+		lcmsMu.Unlock()
+		return
+	}
+	toClose := lcmsIdle
+	lcmsIdle = nil
+	lcmsCreated -= len(toClose)
+	if lcmsCreated < 0 {
+		lcmsCreated = 0
+	}
+	notifyLCMSLocked()
+	lcmsMu.Unlock()
+	for _, w := range toClose {
+		if w != nil && w.m != nil {
+			_ = w.m.Close(context.Background())
+		}
+	}
+}
 
 type lcmsWorker struct {
 	m           api.Module
@@ -150,37 +189,46 @@ func acquireLCMS() (context.Context, *lcmsWorker, func(), error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	var w *lcmsWorker
-	select {
-	case w = <-lcmsSlots:
-	default:
-		lcmsCreatedMu.Lock()
-		canCreate := lcmsCreated < 4
-		if canCreate {
-			lcmsCreated++
+	for {
+		lcmsMu.Lock()
+		if n := len(lcmsIdle); n > 0 {
+			w = lcmsIdle[n-1]
+			lcmsIdle[n-1] = nil
+			lcmsIdle = lcmsIdle[:n-1]
+			lcmsMu.Unlock()
+			break
 		}
-		lcmsCreatedMu.Unlock()
-		if canCreate {
+		if lcmsCreated < 4 {
+			lcmsCreated++
+			lcmsMu.Unlock()
 			var err error
 			w, err = newLCMSWorker(ctx)
 			if err != nil {
-				lcmsCreatedMu.Lock()
+				lcmsMu.Lock()
 				lcmsCreated--
-				lcmsCreatedMu.Unlock()
+				notifyLCMSLocked()
+				lcmsMu.Unlock()
 				cancel()
 				return nil, nil, nil, err
 			}
-		} else {
-			select {
-			case w = <-lcmsSlots:
-			case <-ctx.Done():
-				cancel()
-				return nil, nil, nil, ctx.Err()
-			}
+			break
+		}
+		waitCh := lcmsNotify
+		lcmsMu.Unlock()
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			cancel()
+			return nil, nil, nil, ctx.Err()
 		}
 	}
 	release := func() {
 		if w != nil {
-			lcmsSlots <- w
+			lcmsMu.Lock()
+			lcmsIdle = append(lcmsIdle, w)
+			notifyLCMSLocked()
+			scheduleLCMSReapLocked()
+			lcmsMu.Unlock()
 		}
 		cancel()
 	}

@@ -21,10 +21,12 @@ import (
 	"sync"
 	"time"
 
+	mygostyle "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 
 	"github.com/lllll081926i/imageflow-go/internal/batch"
+	"github.com/lllll081926i/imageflow-go/internal/codec"
 	"github.com/lllll081926i/imageflow-go/internal/engine"
 	"github.com/lllll081926i/imageflow-go/internal/history"
 	"github.com/lllll081926i/imageflow-go/internal/output"
@@ -70,10 +72,10 @@ type EditTool struct {
 	canvasW   float64
 	canvasH   float64
 	anchor    int
-	bg        myui.Color
+	bg        mygostyle.Color
 	bgHex     string
 	border    float64
-	borderCol myui.Color
+	borderCol mygostyle.Color
 	borderHex string
 	radius    float64
 	shadow    bool
@@ -150,102 +152,118 @@ func (t *EditTool) record() {
 	t.steps.PushIfChanged(t.snapshot(), func(a, b editSnapshot) bool { return a == b })
 }
 
-func (t *EditTool) Panel(c *myui.Context, a *App) {
+func (t *EditTool) Panel(a *App) {
 	t.ensure()
-	st := styles(c)
-	sectionCard(c, "历史", func() {
-		myui.Row(c).FillWidth().Gap(8).AlignItems(myui.Center).Children(func() {
-			step, total := t.steps.Position()
-			label := "尚未编辑"
-			if total > 0 {
-				label = fmt.Sprintf("第 %d / %d 步", step, total)
-			}
-			myui.Text(c, label).FontSize(12).TextColor(st.TextSub)
-			myui.Spacer(c).Grow(1)
-			a.ghostButtonState(c, st, "撤销", lucide.Undo2(), !t.steps.CanUndo(), false, func() {
-				if prev, ok := t.steps.Undo(); ok {
-					t.apply(prev)
-					a.Invalidate()
-				}
-			})
-			a.ghostButtonState(c, st, "重做", lucide.Redo2(), !t.steps.CanRedo(), false, func() {
-				if next, ok := t.steps.Redo(); ok {
-					t.apply(next)
-					a.Invalidate()
-				}
-			})
-			a.ghostButton(c, st, "复位", lucide.RotateCcw(), func() {
-				t.apply(editSnapshot{Opacity: 100, BgHex: "#FFFFFF", BorderHex: "#E5E7EB"})
+	st := styles()
+	scope, restoreScope := ensurePanelScope(a)
+	defer restoreScope()
+	sectionCard("历史", func() {
+		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
+			myui.Dynamic(func() {
+				_ = a.panelRev()
+				t.bgHex = hexOf(t.bg)
+				t.borderHex = hexOf(t.borderCol)
 				t.record()
-				a.Invalidate()
-			})
-		})
-	})
-
-	sectionCard(c, "旋转与翻转", func() {
-		labels := []string{"0°", "90°", "180°", "270°"}
-		idx := t.rotation / 90
-		if idx < 0 || idx >= len(labels) {
-			idx = 0
-		}
-		selected := idx
-		segmented(c, &selected, labels)
-		t.rotation = selected * 90
-		grid2(c, func() {
-			switchField(c, &t.flipH, "左右镜像")
-			switchField(c, &t.flipV, "上下翻转")
-		})
-		sliderRow(c, "任意角度", &t.angle, -180, 180, 1, "%.0f°")
-		segmented(c, &t.angleMode, []string{"扩展画布", "裁去空白"})
-		t.record()
-	})
-
-	sectionCard(c, "画布", func() {
-		numberPair(c, "画布宽度（0 = 原尺寸）", &t.canvasW, 0, 16000, 8, "画布高度（0 = 原尺寸）", &t.canvasH, 0, 16000, 8)
-		labeledField(c, "图片位置", func() {
-			anchorSectionRow(c, st, anchorPosition(t.anchor), func(position string) {
-				t.anchor = indexOf(engine.CropAnchors, position)
-			})
-		})
-		before := t.bg
-		hexColorField(c, "空白填充色", &t.bg)
-		if t.bg != before {
-			t.bgHex = hexOf(t.bg)
-		}
-		t.record()
-	})
-
-	sectionCard(c, "描边与圆角", func() {
-		sliderRow(c, "边框宽度", &t.border, 0, 200, 1, "%.0f px")
-		if t.border > 0 {
-			revealBlock(c, "edit-border-color", func() {
-				before := t.borderCol
-				hexColorField(c, "边框颜色", &t.borderCol)
-				if t.borderCol != before {
-					t.borderHex = hexOf(t.borderCol)
+				step, total := t.steps.Position()
+				labelText := "尚未编辑"
+				if total > 0 {
+					labelText = fmt.Sprintf("第 %d / %d 步", step, total)
 				}
+				myui.Text(labelText).Style(mygostyle.FontSize(12), mygostyle.TextColor(st.TextSub))
+				myui.Spacer().Style(mygostyle.Grow(1))
+				a.ghostButtonState(st, "撤销", lucide.Undo2(), !t.steps.CanUndo(), false, func() {
+					if prev, ok := t.steps.Undo(); ok {
+						t.apply(prev)
+						a.syncPanelControls()
+						a.bumpPanel()
+						a.Invalidate()
+					}
+				})
+				a.ghostButtonState(st, "重做", lucide.Redo2(), !t.steps.CanRedo(), false, func() {
+					if next, ok := t.steps.Redo(); ok {
+						t.apply(next)
+						a.syncPanelControls()
+						a.bumpPanel()
+						a.Invalidate()
+					}
+				})
+				a.ghostButton(st, "复位", lucide.RotateCcw(), func() {
+					t.apply(editSnapshot{Opacity: 100, BgHex: "#FFFFFF", BorderHex: "#E5E7EB"})
+					t.record()
+					a.syncPanelControls()
+					a.bumpPanel()
+					a.Invalidate()
+				})
+			})
+		})
+	})
+
+	sectionCard("旋转与翻转", func() {
+		labels := []string{"0°", "90°", "180°", "270°"}
+		clampRot := func(deg int) int {
+			idx := deg / 90
+			if idx < 0 || idx >= len(labels) {
+				return 0
+			}
+			return idx
+		}
+		rotIdx := clampRot(t.rotation)
+		if scope != nil {
+			scope.addSyncer(func() {
+				rotIdx = clampRot(t.rotation)
 			})
 		}
-		sliderRow(c, "圆角（占短边 %）", &t.radius, 0, 50, 1, "%.0f%%")
-		switchField(c, &t.shadow, "投影")
-		sliderRow(c, "不透明度", &t.opacity, 0, 100, 1, "%.0f%%")
-		t.record()
+		segmentedOn(&rotIdx, labels, func(v int) {
+			t.rotation = v * 90
+		})
+		grid2(func() {
+			switchField(&t.flipH, "左右镜像")
+			switchField(&t.flipV, "上下翻转")
+		})
+		sliderRow("任意角度", &t.angle, -180, 180, 1, "%.0f°")
+		segmented(&t.angleMode, []string{"扩展画布", "裁去空白"})
 	})
 
-	sectionCard(c, "基础调整", func() {
-		sliderRow(c, "模糊半径", &t.blur, 0, 32, 1, "%.0f px")
-		sliderRow(c, "锐化强度", &t.sharpen, 0, 100, 1, "%.0f")
-		switchField(c, &t.grayscale, "灰度")
-		switchField(c, &t.invert, "反相")
-		t.record()
+	sectionCard("画布", func() {
+		numberPair("画布宽度（0 = 原尺寸）", &t.canvasW, 0, 16000, 8, "画布高度（0 = 原尺寸）", &t.canvasH, 0, 16000, 8)
+		labeledField("图片位置", func() {
+			myui.DynamicOn(func() int { _ = a.panelRev(); return t.anchor }, func(anc int) {
+				anchorSectionRow(st, anchorPosition(anc), func(position string) {
+					t.anchor = indexOf(engine.CropAnchors, position)
+					a.bumpPanel()
+				})
+			})
+		})
+		labeledColorFieldOn("空白填充色", &t.bg, func(_ mygostyle.Color, h string) { t.bgHex = h })
 	})
 
-	sectionCard(c, "输出", func() {
+	sectionCard("描边与圆角", func() {
+		sliderRow("边框宽度", &t.border, 0, 200, 1, "%.0f px")
+		myui.Show(func() bool { _ = a.panelRev(); return t.border > 0 }, func() {
+			restore := beginControlScope(scope)
+			defer restore()
+			revealBlock("edit-border-color", func() {
+				labeledColorFieldOn("边框颜色", &t.borderCol, func(_ mygostyle.Color, h string) { t.borderHex = h })
+			})
+		})
+		sliderRow("圆角（占短边 %）", &t.radius, 0, 50, 1, "%.0f%%")
+		switchField(&t.shadow, "投影")
+		sliderRow("不透明度", &t.opacity, 0, 100, 1, "%.0f%%")
+	})
+
+	sectionCard("基础调整", func() {
+		sliderRow("模糊半径", &t.blur, 0, 32, 1, "%.0f px")
+		sliderRow("锐化强度", &t.sharpen, 0, 100, 1, "%.0f")
+		switchField(&t.grayscale, "灰度")
+		switchField(&t.invert, "反相")
+	})
+
+	sectionCard("输出", func() {
 		opts := []string{"png", "jpg", "webp"}
-		segmented(c, &t.format, opts)
-		if t.format != 0 {
-			warnAlert(c, "非 PNG 输出将填充透明区域")
-		}
+		segmented(&t.format, opts)
+		myui.Show(func() bool { _ = a.panelRev(); return t.format != 0 }, func() {
+			warnAlert("非 PNG 输出将填充透明区域")
+		})
 	})
 }
 
@@ -311,7 +329,7 @@ type CollageStudioTool struct {
 	width      float64
 	height     float64
 	preset     string
-	bg         myui.Color
+	bg         mygostyle.Color
 	bgHex      string
 	layers     []engine.CanvasLayer
 	selected   int
@@ -345,26 +363,39 @@ func (t *CollageStudioTool) ensure() {
 	}
 }
 
-func (t *CollageStudioTool) Panel(c *myui.Context, a *App) {
+func (t *CollageStudioTool) Panel(a *App) {
 	t.ensure()
-	st := styles(c)
-	sectionCard(c, "画布", func() {
-		grid2(c, func() {
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "宽度")
-				numberField(c, &t.width, 64, 6000, 10, "1200")
+	st := styles()
+	scope := activeControlScope
+	layersRev := myui.NewSignal(0)
+	selectedSig := myui.NewSignal(t.selected)
+	var syncActiveLayer func()
+	bumpLayers := func() {
+		t.previewKey = ""
+		selectedSig.Set(t.selected)
+		layersRev.Set(layersRev.Peek() + 1)
+		a.bumpPanel()
+	}
+	myui.Watch(func() int { return a.panelRev() }, func(_, _ int) {
+		t.bgHex = hexOf(t.bg)
+		t.previewKey = ""
+		if syncActiveLayer != nil {
+			syncActiveLayer()
+		}
+	})
+
+	sectionCard("画布", func() {
+		grid2(func() {
+			myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+				label("宽度")
+				numberField(&t.width, 64, 6000, 10, "1200")
 			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "高度")
-				numberField(c, &t.height, 64, 6000, 10, "1200")
+			myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+				label("高度")
+				numberField(&t.height, 64, 6000, 10, "1200")
 			})
 		})
-		before := t.bg
-		hexColorField(c, "背景色", &t.bg)
-		if t.bg != before {
-			t.bgHex = hexOf(t.bg)
-			t.previewKey = ""
-		}
+		labeledColorFieldOn("背景色", &t.bg, func(_ mygostyle.Color, h string) { t.bgHex = h })
 		labels := make([]string, 0, len(engine.CanvasPresets)+1)
 		keys := make([]string, 0, len(engine.CanvasPresets)+1)
 		labels = append(labels, "自定义")
@@ -374,190 +405,241 @@ func (t *CollageStudioTool) Panel(c *myui.Context, a *App) {
 			keys = append(keys, p.Key)
 		}
 		idx := indexOf(keys, t.preset)
-		choiceGrid(c, &idx, labels, 3)
-		if idx > 0 && idx < len(keys) && keys[idx] != t.preset {
-			t.preset = keys[idx]
-			t.applyPreset(keys[idx])
-			t.previewKey = ""
-		} else if idx == 0 {
-			t.preset = ""
-		}
+		choiceGridOn(&idx, labels, 3, func(chosen int) {
+			if chosen > 0 && chosen < len(keys) && keys[chosen] != t.preset {
+				t.preset = keys[chosen]
+				t.applyPreset(keys[chosen])
+				bumpLayers()
+			} else if chosen == 0 {
+				t.preset = ""
+				t.previewKey = ""
+			}
+		})
 	})
 
-	sectionCard(c, "图层", func() {
-		if len(t.layers) == 0 {
-			myui.Row(c).FillWidth().Padding(10).Radius(st.RadiusPill).Gap(8).
-				AlignItems(myui.Center).Background(st.Recessed).Border(1, st.DividerTop).Children(func() {
-				myui.Icon(c, lucide.Layers()).Width(14).Height(14).TextColor(st.TextDim)
-				myui.Text(c, "暂无图层").FontSize(11.5).TextColor(st.TextSub)
-			})
-		}
-		for i := range t.layers {
-			index := i
-			layer := &t.layers[i]
-			row := myui.ButtonBase(c).Key(fmt.Sprintf("studio-layer-%d", i)).FillWidth().Height(34).PaddingX(8).
-				Radius(st.RadiusControl).AlignItems(myui.Center).Gap(8).
-				Cursor(myui.CursorPointer).Label(layerLabel(*layer)).
-				Transition(motion(springTap))
-			if t.selected == index {
-				row.Background(st.BrandSoft).Border(1, st.Brand)
-			} else if row.Hovered() {
-				row.Background(st.CardHover).Border(1, st.Divider)
-			} else {
-				row.Background(st.Recessed).Border(1, st.DividerTop)
+	sectionCard("图层", func() {
+		myui.DynamicOn(layersRev.Get, func(int) {
+			if len(t.layers) == 0 {
+				myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Padding(10), mygostyle.Radius(st.RadiusPill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center), mygostyle.Background(st.Recessed), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.DividerTop)).Children(func() {
+					myui.Icon(lucide.Layers()).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(st.TextDim))
+					myui.Text("暂无图层").Style(mygostyle.FontSize(11.5), mygostyle.TextColor(st.TextSub))
+				})
 			}
-			row = pressFeedback(row, row.Pressed(), 0.985)
-			row.Children(func() {
-				myui.Icon(c, layerIcon(*layer)).Width(14).Height(14).
-					TextColor(featureTint(a.Active, st))
-				myui.Text(c, truncate(layerLabel(*layer), 14)).FontSize(12).
-					TextColor(st.Text).SingleLine()
-				myui.Spacer(c).Grow(1)
-				if layer.Locked {
-					myui.Icon(c, lucide.Lock()).Width(12).Height(12).TextColor(st.TextDim)
-				}
-				if !layer.Visible {
-					myui.Icon(c, lucide.EyeOff()).Width(12).Height(12).TextColor(st.TextDim)
-				}
-			})
-			if row.Clicked() {
-				t.selected = index
+			for i := range t.layers {
+				index := i
+				layer := &t.layers[i]
+				row := myui.ButtonBase().Key(fmt.Sprintf("studio-layer-%d", i)).Style(
+					mygostyle.Width(mygostyle.Fill),
+					mygostyle.Height(34),
+					mygostyle.Padding(0, 8, 0, 8),
+					mygostyle.Radius(st.RadiusControl),
+					mygostyle.Align(mygostyle.Center),
+					mygostyle.Gap(8),
+					mygostyle.Cursor(mygostyle.CursorPointer),
+					motionAttr(springTapAttr),
+					mygostyle.Pressed(mygostyle.Scale(0.985)),
+					mygostyle.Dynamic(func() mygostyle.Attr {
+						if selectedSig.Get() == index {
+							return mygostyle.Of(
+								mygostyle.Background(st.BrandSoft),
+								mygostyle.BorderWidth(1),
+								mygostyle.BorderColor(st.Brand),
+							)
+						}
+						return mygostyle.Of(
+							mygostyle.Background(st.Recessed),
+							mygostyle.BorderWidth(1),
+							mygostyle.BorderColor(st.DividerTop),
+							mygostyle.Hover(
+								mygostyle.Background(st.CardHover),
+								mygostyle.BorderColor(st.Divider),
+							),
+						)
+					}),
+				).Label(layerLabel(*layer))
+				row.Children(func() {
+					myui.Dynamic(func() {
+						_ = a.panelRev()
+						myui.Icon(layerIcon(*layer)).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(featureTint(a.Active, st)))
+						myui.Text(truncate(layerLabel(*layer), 14)).Style(mygostyle.FontSize(12), mygostyle.TextColor(st.Text), mygostyle.SingleLine(true))
+						myui.Spacer().Style(mygostyle.Grow(1))
+						if layer.Locked {
+							myui.Icon(lucide.Lock()).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.TextColor(st.TextDim))
+						}
+						if !layer.Visible {
+							myui.Icon(lucide.EyeOff()).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.TextColor(st.TextDim))
+						}
+					})
+				})
+				row.OnClick(func() {
+					t.selected = index
+					selectedSig.Set(index)
+					a.bumpPanel()
+				})
 			}
-		}
-		myui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-			a.ghostButton(c, st, "加图片", lucide.ImagePlus(), func() {
+		})
+		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Wrap(true), mygostyle.Gap(6)).Children(func() {
+			a.ghostButton(st, "加图片", lucide.ImagePlus(), func() {
 				t.addLayer(engine.LayerImage)
 				t.layers[t.selected].Path = a.selectedPreviewPath()
+				bumpLayers()
 			})
-			a.ghostButton(c, st, "加文字", lucide.Type(), func() {
+			a.ghostButton(st, "加文字", lucide.Type(), func() {
 				t.addLayer(engine.LayerText)
+				bumpLayers()
 			})
-			a.ghostButton(c, st, "加形状", lucide.Square(), func() {
+			a.ghostButton(st, "加形状", lucide.Square(), func() {
 				t.addLayer(engine.LayerShape)
+				bumpLayers()
 			})
 		})
 	})
 
-	if t.selected >= 0 && t.selected < len(t.layers) {
-		layer := &t.layers[t.selected]
-		sectionCard(c, "选中图层", func() {
-			grid2(c, func() {
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "X")
-					numberField(c, &layer.X, -6000, 6000, 1, "0")
-				})
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "Y")
-					numberField(c, &layer.Y, -6000, 6000, 1, "0")
-				})
-			})
-			grid2(c, func() {
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "宽")
-					numberField(c, &layer.W, 1, 6000, 1, "400")
-				})
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "高")
-					numberField(c, &layer.H, 1, 6000, 1, "400")
-				})
-			})
-			sliderRow(c, "旋转", &layer.Rotation, -180, 180, 1, "%.0f°")
-			opacity := layer.Opacity * 100
-			if opacity <= 0 {
-				opacity = 100
-			}
-			sliderRow(c, "不透明度", &opacity, 1, 100, 1, "%.0f%%")
+	myui.Dynamic(func() {
+		sel := selectedSig.Get()
+		_ = layersRev.Get()
+		if sel < 0 || sel >= len(t.layers) {
+			syncActiveLayer = nil
+			return
+		}
+		restore := beginControlScope(scope)
+		defer restore()
+		layer := &t.layers[sel]
+		opacity := layer.Opacity * 100
+		if opacity <= 0 {
+			opacity = 100
+		}
+		radius := float64(layer.Radius)
+		size := float64(layer.FontSize)
+		stroke := float64(layer.StrokeWidth)
+		textCol := colorOf(layer.Color)
+		fillCol := colorOf(layer.Fill)
+		strokeCol := colorOf(layer.Stroke)
+		syncActiveLayer = func() {
 			layer.Opacity = opacity / 100
-			switchField(c, &layer.Locked, "锁定图层")
-			switchField(c, &layer.Visible, "显示图层")
 			switch layer.Kind {
 			case engine.LayerImage:
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "图片路径")
-					myui.Row(c).FillWidth().Gap(8).AlignItems(myui.Center).Children(func() {
-						myui.Box(c).Grow(1).MinWidth(0).Children(func() {
-							textField(c, &layer.Path, "选择一张图片")
+				layer.Radius = int(radius)
+			case engine.LayerText:
+				layer.FontSize = int(size)
+				layer.Color = hexOf(textCol)
+			case engine.LayerShape:
+				layer.Fill = hexOf(fillCol)
+				layer.StrokeWidth = int(stroke)
+				layer.Stroke = hexOf(strokeCol)
+			}
+		}
+
+		sectionCard("选中图层", func() {
+			grid2(func() {
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("X")
+					numberField(&layer.X, -6000, 6000, 1, "0")
+				})
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("Y")
+					numberField(&layer.Y, -6000, 6000, 1, "0")
+				})
+			})
+			grid2(func() {
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("宽")
+					numberField(&layer.W, 1, 6000, 1, "400")
+				})
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("高")
+					numberField(&layer.H, 1, 6000, 1, "400")
+				})
+			})
+			sliderRow("旋转", &layer.Rotation, -180, 180, 1, "%.0f°")
+			sliderRowOn("不透明度", &opacity, 1, 100, 1, "%.0f%%", func(v float64) {
+				layer.Opacity = v / 100
+			})
+			switchField(&layer.Locked, "锁定图层")
+			switchField(&layer.Visible, "显示图层")
+			switch layer.Kind {
+			case engine.LayerImage:
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("图片路径")
+					myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
+						myui.Box().Style(mygostyle.Grow(1), mygostyle.MinWidth(0)).Children(func() {
+							textField(&layer.Path, "选择一张图片")
 						})
-						a.ghostButton(c, st, "选择", lucide.FolderOpen(), func() {
-							a.pickImageInto(&layer.Path, func() { t.previewKey = "" })
+						a.ghostButton(st, "选择", lucide.FolderOpen(), func() {
+							a.pickImageInto(&layer.Path, func() {
+								t.previewKey = ""
+								a.syncPanelControls()
+								a.bumpPanel()
+							})
 						})
 					})
 				})
 				fits := []string{"cover", "contain", "stretch"}
 				fitIdx := indexOf(fits, layer.Fit)
-				segmented(c, &fitIdx, []string{"裁切填满", "等比留白", "拉伸"})
-				layer.Fit = fits[fitIdx]
-				radius := float64(layer.Radius)
-				sliderRow(c, "圆角", &radius, 0, 200, 1, "%.0f px")
-				layer.Radius = int(radius)
+				segmentedOn(&fitIdx, []string{"裁切填满", "等比留白", "拉伸"}, func(v int) {
+					layer.Fit = fits[v]
+				})
+				sliderRowOn("圆角", &radius, 0, 200, 1, "%.0f px", func(v float64) {
+					layer.Radius = int(v)
+				})
 			case engine.LayerText:
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "文字")
-					multiLine(c, &layer.Text, 2, 5, "输入文字")
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("文字")
+					multiLine(&layer.Text, 2, 5, "输入文字")
 				})
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "字体")
-					selectField(c, &layer.Font, fontOptions())
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("字体")
+					selectField(&layer.Font, fontOptions())
 				})
-				size := float64(layer.FontSize)
-				sliderRow(c, "字号", &size, 8, 200, 1, "%.0f")
-				layer.FontSize = int(size)
-				switchField(c, &layer.Bold, "加粗")
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "颜色")
-					col := colorOf(layer.Color)
-					before := col
-					colorField(c, &col)
-					if col != before {
-						layer.Color = hexOf(col)
-					}
+				sliderRowOn("字号", &size, 8, 200, 1, "%.0f", func(v float64) {
+					layer.FontSize = int(v)
+				})
+				switchField(&layer.Bold, "加粗")
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("颜色")
+					colorFieldOn(&textCol, func(_ mygostyle.Color, h string) { layer.Color = h })
 				})
 				aligns := []string{"left", "center", "right"}
 				alignIdx := indexOf(aligns, layer.Align)
-				segmented(c, &alignIdx, []string{"左对齐", "居中", "右对齐"})
-				layer.Align = aligns[alignIdx]
+				segmentedOn(&alignIdx, []string{"左对齐", "居中", "右对齐"}, func(v int) {
+					layer.Align = aligns[v]
+				})
 			case engine.LayerShape:
 				shapes := []string{engine.ShapeRect, engine.ShapeEllipse, engine.ShapeLine}
 				shapeIdx := indexOf(shapes, layer.Shape)
-				segmented(c, &shapeIdx, []string{"矩形", "椭圆", "直线"})
-				layer.Shape = shapes[shapeIdx]
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "填充")
-					col := colorOf(layer.Fill)
-					before := col
-					colorField(c, &col)
-					if col != before {
-						layer.Fill = hexOf(col)
-					}
+				segmentedOn(&shapeIdx, []string{"矩形", "椭圆", "直线"}, func(v int) {
+					layer.Shape = shapes[v]
 				})
-				stroke := float64(layer.StrokeWidth)
-				sliderRow(c, "描边宽度", &stroke, 0, 40, 1, "%.0f px")
-				layer.StrokeWidth = int(stroke)
-				if layer.StrokeWidth > 0 {
-					myui.Column(c).Gap(5).Children(func() {
-						label(c, "描边颜色")
-						col := colorOf(layer.Stroke)
-						before := col
-						colorField(c, &col)
-						if col != before {
-							layer.Stroke = hexOf(col)
-						}
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("填充")
+					colorFieldOn(&fillCol, func(_ mygostyle.Color, h string) { layer.Fill = h })
+				})
+				sliderRowOn("描边宽度", &stroke, 0, 40, 1, "%.0f px", func(v float64) { layer.StrokeWidth = int(v) })
+				myui.Show(func() bool { _ = a.panelRev(); return stroke > 0 }, func() {
+					restore := beginControlScope(scope)
+					defer restore()
+					myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+						label("描边颜色")
+						colorFieldOn(&strokeCol, func(_ mygostyle.Color, h string) { layer.Stroke = h })
 					})
-				}
+				})
 			}
-			myui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-				a.ghostButtonState(c, st, "上移一层", lucide.ArrowUp(), t.selected >= len(t.layers)-1, false, func() {
+			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Wrap(true), mygostyle.Gap(6)).Children(func() {
+				a.ghostButtonState(st, "上移一层", lucide.ArrowUp(), t.selected >= len(t.layers)-1, false, func() {
 					t.moveLayer(t.selected, 1)
+					bumpLayers()
 				})
-				a.ghostButtonState(c, st, "下移一层", lucide.ArrowDown(), t.selected <= 0, false, func() {
+				a.ghostButtonState(st, "下移一层", lucide.ArrowDown(), t.selected <= 0, false, func() {
 					t.moveLayer(t.selected, -1)
+					bumpLayers()
 				})
-				a.ghostButtonState(c, st, "删除", lucide.Trash2(), t.selected < 0, false, func() {
+				a.ghostButtonState(st, "删除", lucide.Trash2(), t.selected < 0, false, func() {
 					t.removeLayer(t.selected)
+					bumpLayers()
 				})
 			})
 		})
-	}
+	})
 	t.previewKey = ""
 }
 
@@ -741,19 +823,47 @@ func (a *App) reportWhole(res engine.Result, toolID string) {
 // AnnotateTool is the annotation page. It draws its own preview because the marks
 // are placed on the picture, not on a form.
 type AnnotateTool struct {
-	tool         int
-	color        myui.Color
-	colorHex     string
-	width        float64
-	text         string
-	size         float64
-	strength     float64
-	fill         bool
-	marks        []engine.AnnotateMark
-	selected     int
-	dragging     bool
-	steps        *history.Stack[[]engine.AnnotateMark]
-	canvasHandle myui.Handle
+	tool            int
+	color           mygostyle.Color
+	colorHex        string
+	width           float64
+	text            string
+	size            float64
+	strength        float64
+	fill            bool
+	marks           []engine.AnnotateMark
+	selected        int
+	dragging        bool
+	steps           *history.Stack[[]engine.AnnotateMark]
+	canvasHandle    myui.Element
+	canvasBitmap    *myui.Bitmap
+	canvasBitmapSrc image.Image
+	previewW        int
+	previewH        int
+	toolSig         *myui.Signal[int]
+	marksSig        *myui.Signal[uint64]
+}
+
+func (t *AnnotateTool) toolSignal() *myui.Signal[int] {
+	if t.toolSig == nil {
+		t.toolSig = myui.NewSignal(t.tool)
+	}
+	return t.toolSig
+}
+
+func (t *AnnotateTool) marksSignal() *myui.Signal[uint64] {
+	if t.marksSig == nil {
+		t.marksSig = myui.NewSignal(uint64(0))
+	}
+	return t.marksSig
+}
+
+func (t *AnnotateTool) bumpMarks(a *App) {
+	sig := t.marksSignal()
+	sig.Set(sig.Peek() + 1)
+	if a != nil {
+		a.Invalidate()
+	}
 }
 
 func (t *AnnotateTool) ID() string      { return ToolAnnotate }
@@ -834,127 +944,181 @@ func (t *AnnotateTool) record() {
 	t.steps.PushIfChanged(snapshot, marksEqual)
 }
 
-func (t *AnnotateTool) Panel(c *myui.Context, a *App) {
-	st := styles(c)
-	sectionCard(c, "工具", func() {
-		myui.Grid(c).FillWidth().Columns(4).Gap(6).Children(func() {
+func (t *AnnotateTool) Panel(a *App) {
+	t.ensure()
+	st := styles()
+	scope := activeControlScope
+	toolSig := t.toolSignal()
+	myui.Watch(func() int { return a.panelRev() }, func(_, _ int) {
+		if toolSig.Peek() != t.tool {
+			toolSig.Set(t.tool)
+		}
+	})
+	marksSig := t.marksSignal()
+	sectionCard("工具", func() {
+		myui.Box().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Columns(mygostyle.Repeat(4, mygostyle.Fr(1))), mygostyle.Gap(6)).Children(func() {
 			for i, tool := range annotateTools {
 				index := i
-				active := t.tool == index
-				btn := myui.ButtonBase(c).Key("annotate-tool-" + tool.Key).FillWidth().Height(46).Radius(st.RadiusControl).
-					Justify(myui.Center).AlignItems(myui.Center).Gap(2).
-					Cursor(myui.CursorPointer).Label(tool.Label).
-					Transition(motion(springTap))
-				col := st.TextSub
-				switch {
-				case active:
-					btn.Background(st.BrandSoft).Border(1, st.Brand)
-					col = st.Brand
-				case btn.Hovered():
-					btn.Background(st.CardHover).Border(1, st.Brand)
-					col = st.Text
-				default:
-					btn.Border(1, st.Divider).Background(st.Recessed)
-				}
-				btn = pressFeedback(btn, btn.Pressed(), 0.96)
-				btn.Children(func() {
-					myui.Icon(c, tool.Icon()).Width(15).Height(15).TextColor(col)
-					myui.Text(c, tool.Label).FontSize(10).FontWeight(500).TextColor(col).NoWrap()
+				entry := tool
+				btn := myui.ButtonBase().Key("annotate-tool-"+entry.Key).Style(
+					mygostyle.Width(mygostyle.Fill),
+					mygostyle.Height(46),
+					mygostyle.Radius(st.RadiusControl),
+					mygostyle.Justify(mygostyle.Center),
+					mygostyle.Align(mygostyle.Center),
+					mygostyle.Gap(2),
+					mygostyle.Cursor(mygostyle.CursorPointer),
+					motionAttr(springTapAttr),
+					mygostyle.Pressed(mygostyle.Scale(0.96)),
+					mygostyle.Dynamic(func() mygostyle.Attr {
+						if toolSig.Get() == index {
+							return mygostyle.Of(
+								mygostyle.Background(st.BrandSoft),
+								mygostyle.BorderWidth(1),
+								mygostyle.BorderColor(st.Brand),
+							)
+						}
+						return mygostyle.Of(
+							mygostyle.Background(st.Recessed),
+							mygostyle.BorderWidth(1),
+							mygostyle.BorderColor(st.Divider),
+							mygostyle.Hover(
+								mygostyle.Background(st.CardHover),
+								mygostyle.BorderColor(st.Brand),
+							),
+						)
+					}),
+				).Label(entry.Label)
+				textStyle := mygostyle.Dynamic(func() mygostyle.Attr {
+					if toolSig.Get() == index {
+						return mygostyle.TextColor(st.Brand)
+					}
+					return mygostyle.Of(
+						mygostyle.TextColor(st.TextSub),
+						mygostyle.Hover(mygostyle.TextColor(st.Text)),
+					)
 				})
-				if btn.Clicked() {
+				btn.Children(func() {
+					myui.Icon(entry.Icon()).Style(mygostyle.Width(15), mygostyle.Height(15), textStyle)
+					myui.Text(entry.Label).Style(mygostyle.FontSize(10), mygostyle.FontWeight(500), mygostyle.NoWrap(true), textStyle)
+				})
+				btn.OnClick(func() {
 					t.tool = index
-				}
+					toolSig.Set(index)
+					a.bumpPanel()
+				})
 			}
 		})
 		// The two distinct kinds of hiding must never read as the same control.
-		warnAlert(c, "隐私遮挡请使用「安全遮盖」")
+		warnAlert("隐私遮挡请使用「安全遮盖」")
 	})
 
-	sectionCard(c, "样式", func() {
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "颜色")
-			before := t.color
-			colorField(c, &t.color)
-			if t.color != before {
-				t.colorHex = hexOf(t.color)
+	sectionCard("样式", func() {
+		myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+			label("颜色")
+			colorField(&t.color)
+		})
+		myui.Watch(func() int { return a.panelRev() }, func(_, _ int) {
+			t.colorHex = hexOf(t.color)
+		})
+		myui.DynamicOn(toolSig.Get, func(toolIdx int) {
+			restore := beginControlScope(scope)
+			defer restore()
+			kind := annotateTools[toolIdx%len(annotateTools)].Key
+			if kind != engine.AnnotateMosaic && kind != engine.AnnotateBlur {
+				sliderRow("线宽", &t.width, 1, 40, 1, "%.0f px")
+			}
+			if kind == engine.AnnotateText || kind == engine.AnnotateNumber {
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("文字")
+					textField(&t.text, "标注内容")
+				})
+				sliderRow("字号", &t.size, 10, 200, 1, "%.0f")
+			}
+			if kind == engine.AnnotateMosaic || kind == engine.AnnotateBlur {
+				sliderRow("强度", &t.strength, 2, 64, 1, "%.0f")
+			}
+			if kind == engine.AnnotateRect || kind == engine.AnnotateEllipse {
+				switchField(&t.fill, "填充")
 			}
 		})
-		kind := annotateTools[t.tool%len(annotateTools)].Key
-		if kind != engine.AnnotateMosaic && kind != engine.AnnotateBlur {
-			sliderRow(c, "线宽", &t.width, 1, 40, 1, "%.0f px")
-		}
-		if kind == engine.AnnotateText || kind == engine.AnnotateNumber {
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "文字")
-				textField(c, &t.text, "标注内容")
-			})
-			sliderRow(c, "字号", &t.size, 10, 200, 1, "%.0f")
-		}
-		if kind == engine.AnnotateMosaic || kind == engine.AnnotateBlur {
-			sliderRow(c, "强度", &t.strength, 2, 64, 1, "%.0f")
-		}
-		if kind == engine.AnnotateRect || kind == engine.AnnotateEllipse {
-			switchField(c, &t.fill, "填充")
-		}
 	})
 
-	sectionCard(c, "标注列表", func() {
-		if len(t.marks) == 0 {
-			myui.Row(c).FillWidth().Padding(10).Radius(st.RadiusPill).Gap(8).
-				AlignItems(myui.Center).Background(st.Recessed).Border(1, st.DividerTop).Children(func() {
-				myui.Icon(c, lucide.PenTool()).Width(14).Height(14).TextColor(st.TextDim)
-				myui.Text(c, "暂无标注").FontSize(11.5).TextColor(st.TextSub)
-			})
-		}
-		for i, m := range t.marks {
-			index := i
-			row := myui.ButtonBase(c).Key(fmt.Sprintf("annotate-mark-%d", i)).FillWidth().Height(30).PaddingX(8).
-				Radius(st.RadiusPill).AlignItems(myui.Center).Gap(6).
-				Cursor(myui.CursorPointer).Label(m.Kind).
-				Transition(motion(springTap))
-			if t.selected == index {
-				row.Background(st.BrandSoft).Border(1, st.Brand)
-			} else if row.Hovered() {
-				row.Background(st.CardHover)
+	sectionCard("标注列表", func() {
+		myui.DynamicOn(marksSig.Get, func(uint64) {
+			if len(t.marks) == 0 {
+				myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Padding(10), mygostyle.Radius(st.RadiusPill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center), mygostyle.Background(st.Recessed), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.DividerTop)).Children(func() {
+					myui.Icon(lucide.PenTool()).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(st.TextDim))
+					myui.Text("暂无标注").Style(mygostyle.FontSize(11.5), mygostyle.TextColor(st.TextSub))
+				})
 			}
-			row.Children(func() {
-				myui.Text(c, fmt.Sprintf("%d. %s", index+1, annotateKindLabel(m.Kind))).
-					FontSize(11.5).TextColor(st.Text).SingleLine()
-				myui.Spacer(c).Grow(1)
-				if engine.IsIrreversible(m.Kind) {
-					statusPill(c, "不可逆", st.Success)
-				}
-			})
-			if row.Clicked() {
-				t.selected = index
+			for i, m := range t.marks {
+				index := i
+				mark := m
+				row := myui.ButtonBase().Key(fmt.Sprintf("annotate-mark-%d", i)).Style(
+					mygostyle.Width(mygostyle.Fill),
+					mygostyle.Height(30),
+					mygostyle.Padding(0, 8, 0, 8),
+					mygostyle.Radius(st.RadiusPill),
+					mygostyle.Align(mygostyle.Center),
+					mygostyle.Gap(6),
+					mygostyle.Cursor(mygostyle.CursorPointer),
+					motionAttr(springTapAttr),
+					mygostyle.Dynamic(func() mygostyle.Attr {
+						if t.selected == index {
+							return mygostyle.Of(
+								mygostyle.Background(st.BrandSoft),
+								mygostyle.BorderWidth(1),
+								mygostyle.BorderColor(st.Brand),
+							)
+						}
+						return mygostyle.Of(
+							mygostyle.Hover(mygostyle.Background(st.CardHover)),
+						)
+					}),
+				).Label(mark.Kind)
+				row.Children(func() {
+					myui.Textf("%d. %s", index+1, annotateKindLabel(mark.Kind)).
+						Style(mygostyle.FontSize(11.5), mygostyle.TextColor(st.Text), mygostyle.SingleLine(true))
+					myui.Spacer().Style(mygostyle.Grow(1))
+					if engine.IsIrreversible(mark.Kind) {
+						statusPill("不可逆", st.Success)
+					}
+				})
+				row.OnClick(func() {
+					t.selected = index
+					t.bumpMarks(a)
+				})
 			}
-		}
-		myui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-			a.ghostButtonState(c, st, "删除选中", lucide.Trash2(), t.selected < 0 || t.selected >= len(t.marks), false, func() {
-				if t.selected >= 0 && t.selected < len(t.marks) {
-					t.marks = append(t.marks[:t.selected], t.marks[t.selected+1:]...)
+			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Wrap(true), mygostyle.Gap(6)).Children(func() {
+				a.ghostButtonState(st, "删除选中", lucide.Trash2(), t.selected < 0 || t.selected >= len(t.marks), false, func() {
+					if t.selected >= 0 && t.selected < len(t.marks) {
+						t.marks = append(t.marks[:t.selected], t.marks[t.selected+1:]...)
+						t.selected = -1
+						t.record()
+						t.bumpMarks(a)
+					}
+				})
+				a.ghostButtonState(st, "清空", lucide.Eraser(), len(t.marks) == 0, false, func() {
+					t.marks = nil
 					t.selected = -1
 					t.record()
-				}
-			})
-			a.ghostButtonState(c, st, "清空", lucide.Eraser(), len(t.marks) == 0, false, func() {
-				t.marks = nil
-				t.selected = -1
-				t.record()
-			})
-			a.ghostButtonState(c, st, "撤销", lucide.Undo2(), !t.steps.CanUndo(), false, func() {
-				if prev, ok := t.steps.Undo(); ok {
-					t.marks = append([]engine.AnnotateMark(nil), prev...)
-					t.selected = len(t.marks) - 1
-					a.Invalidate()
-				}
-			})
-			a.ghostButtonState(c, st, "重做", lucide.Redo2(), !t.steps.CanRedo(), false, func() {
-				if next, ok := t.steps.Redo(); ok {
-					t.marks = append([]engine.AnnotateMark(nil), next...)
-					t.selected = len(t.marks) - 1
-					a.Invalidate()
-				}
+					t.bumpMarks(a)
+				})
+				a.ghostButtonState(st, "撤销", lucide.Undo2(), !t.steps.CanUndo(), false, func() {
+					if prev, ok := t.steps.Undo(); ok {
+						t.marks = append([]engine.AnnotateMark(nil), prev...)
+						t.selected = len(t.marks) - 1
+						t.bumpMarks(a)
+					}
+				})
+				a.ghostButtonState(st, "重做", lucide.Redo2(), !t.steps.CanRedo(), false, func() {
+					if next, ok := t.steps.Redo(); ok {
+						t.marks = append([]engine.AnnotateMark(nil), next...)
+						t.selected = len(t.marks) - 1
+						t.bumpMarks(a)
+					}
+				})
 			})
 		})
 	})
@@ -988,47 +1152,72 @@ func (t *AnnotateTool) PreviewCaption(a *App) string {
 
 // PreviewPanel draws the picture with the marks and takes pointer input to place
 // new ones.
-func (t *AnnotateTool) PreviewPanel(c *myui.Context, a *App) {
+func (t *AnnotateTool) PreviewPanel(a *App) {
 	t.ensure()
-	st := styles(c)
-	img := a.Preview()
-	if img == nil {
-		row := myui.Row(c).Fill().Children(func() {})
-		_ = row
-		return
+	a.ensureSignals()
+	st := styles()
+	toolSig := t.toolSignal()
+	hasImg := func() bool {
+		_ = a.previewRevSig.Get()
+		return a.Preview() != nil
 	}
-	box := myui.Column(c).Fill().Padding(12).Gap(8).Radius(st.RadiusPanel).
-		MinHeight(0).Clip().Background(st.Section).Border(1, st.DividerTop).Label("标注预览区")
-	box.Children(func() {
-		myui.Row(c).FillWidth().AlignItems(myui.Center).Gap(6).Children(func() {
-			myui.Icon(c, lucide.PenTool()).Width(13).Height(13).TextColor(st.TextDim)
-			myui.Text(c, annotateKindLabel(annotateTools[t.tool%len(annotateTools)].Key)).
-				FontSize(11).TextColor(st.TextSub)
-			myui.Spacer(c).Grow(1)
-			myui.Text(c, fmt.Sprintf("%d × %d", img.Bounds().Dx(), img.Bounds().Dy())).
-				FontSize(11).TextColor(st.TextDim)
-		})
-		myui.Row(c).FillWidth().Grow(1).MinHeight(0).Clip().Justify(myui.Center).AlignItems(myui.Center).Children(func() {
-			canvas := myui.Box(c).Fill().MinWidth(0).MinHeight(0).
-				Radius(st.RadiusControl).Background(st.Shell).Border(1, st.Divider).Clip().
-				Focusable().FocusRingColor(st.Brand).FocusRingOffset(2).
-				Cursor(myui.CursorCrosshair).Label("标注画布").Bind(&t.canvasHandle)
-			canvas.Draw(func(p *myui.Painter, r myui.Rect) {
-				drawCheckerboard(p, r, st.Dark)
+	myui.Show(hasImg, func() {
+		box := myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.Padding(12), mygostyle.Gap(8), mygostyle.Radius(st.RadiusPanel), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip), mygostyle.Background(st.Section), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.DividerTop)).Label("标注预览区")
+		box.Children(func() {
+			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Align(mygostyle.Center), mygostyle.Gap(6)).Children(func() {
+				myui.Icon(lucide.PenTool()).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(st.TextDim))
+				myui.Text(func() string {
+					return annotateKindLabel(annotateTools[toolSig.Get()%len(annotateTools)].Key)
+				}).Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextSub))
+				myui.Spacer().Style(mygostyle.Grow(1))
+				myui.Text(func() string {
+					_ = a.previewRevSig.Get()
+					img := a.Preview()
+					if img == nil {
+						return ""
+					}
+					return fmt.Sprintf("%d × %d", img.Bounds().Dx(), img.Bounds().Dy())
+				}).Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim))
 			})
-			canvas.HandleInput(func(ev myui.InputEvent) bool {
-				return t.pointer(c, a, ev, img)
-			})
-			canvas.Children(func() {
-				myui.Image(c, myui.NewBitmap(img)).Fill().Fit(myui.Contain)
+			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip), mygostyle.Justify(mygostyle.Center), mygostyle.Align(mygostyle.Center)).Children(func() {
+				// 永久挂载画布：拖动标注时不因 previewRev 拆毁重建，保证 pointer capture 与零重复 Bitmap 分配。
+				canvas := myui.Box().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.MinHeight(0), mygostyle.Radius(st.RadiusControl), mygostyle.Background(st.Shell), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.Divider), mygostyle.Overflow(mygostyle.Clip), mygostyle.Cursor(mygostyle.CursorCrosshair)).Focusable().FocusRingColor(st.Brand).FocusRingOffset(2).
+					Label("标注画布").Ref(&t.canvasHandle)
+				canvas.Draw(func(p *myui.Painter, r myui.Rect) {
+					drawCheckerboard(p, r, st.Dark)
+				})
+				canvas.OnPointer(func(ev myui.PointerEvent) {
+					img := a.Preview()
+					if img != nil && t.pointer(a, ev, img) {
+						t.bumpMarks(a)
+					}
+				})
+				canvas.Children(func() {
+					myui.Dynamic(func() {
+						_ = a.previewRevSig.Get()
+						img := a.Preview()
+						if img == nil {
+							return
+						}
+						if img != t.canvasBitmapSrc {
+							if t.canvasBitmap != nil {
+								t.canvasBitmap.Update(img)
+							} else {
+								t.canvasBitmap = myui.NewBitmap(img)
+							}
+							t.canvasBitmapSrc = img
+						}
+						myui.Image(t.canvasBitmap).Fit(myui.Contain).Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill))
+					})
+				})
 			})
 		})
 	})
 }
 
 // pointer places and sizes marks in source-pixel coordinates.
-func (t *AnnotateTool) pointer(c *myui.Context, a *App, ev myui.InputEvent, img image.Image) bool {
-	bounds := t.canvasHandle.Bounds(c)
+func (t *AnnotateTool) pointer(a *App, ev myui.PointerEvent, img image.Image) bool {
+	bounds := t.canvasHandle.Bounds()
 	if bounds.W <= 0 || bounds.H <= 0 {
 		return false
 	}
@@ -1043,10 +1232,11 @@ func (t *AnnotateTool) pointer(c *myui.Context, a *App, ev myui.InputEvent, img 
 	}
 	kind := annotateTools[t.tool%len(annotateTools)].Key
 	switch ev.Kind {
-	case myui.InputPointerDown:
+	case myui.PointerPress:
 		if ev.Button != 0 || ev.X < rect.X || ev.X > rect.X+rect.W || ev.Y < rect.Y || ev.Y > rect.Y+rect.H {
 			return false
 		}
+		t.previewW, t.previewH = img.Bounds().Dx(), img.Bounds().Dy()
 		x, y := toSource(ev.X, ev.Y)
 		mark := engine.AnnotateMark{
 			Kind: kind, X1: x, Y1: y, X2: x, Y2: y,
@@ -1057,13 +1247,19 @@ func (t *AnnotateTool) pointer(c *myui.Context, a *App, ev myui.InputEvent, img 
 			mark.Points = []engine.AnnotatePoint{{X: x, Y: y}}
 		}
 		if kind == engine.AnnotateNumber && mark.Text == "" {
-			mark.Text = fmt.Sprint(len(t.marks) + 1)
+			numCount := 0
+			for _, m := range t.marks {
+				if m.Kind == engine.AnnotateNumber {
+					numCount++
+				}
+			}
+			mark.Text = fmt.Sprint(numCount + 1)
 		}
 		t.marks = append(t.marks, mark)
 		t.selected = len(t.marks) - 1
 		t.dragging = true
 		return true
-	case myui.InputPointerMove:
+	case myui.PointerMove:
 		if !t.dragging || len(t.marks) == 0 {
 			return false
 		}
@@ -1075,7 +1271,7 @@ func (t *AnnotateTool) pointer(c *myui.Context, a *App, ev myui.InputEvent, img 
 			last.X2, last.Y2 = x, y
 		}
 		return true
-	case myui.InputPointerUp:
+	case myui.PointerRelease, myui.PointerCancel:
 		if !t.dragging {
 			return false
 		}
@@ -1098,9 +1294,49 @@ func (t *AnnotateTool) pointer(c *myui.Context, a *App, ev myui.InputEvent, img 
 	return false
 }
 
+func scaleAnnotateMarks(marks []engine.AnnotateMark, prevW, prevH, origW, origH int) []engine.AnnotateMark {
+	if prevW <= 0 || prevH <= 0 || origW <= 0 || origH <= 0 || (prevW == origW && prevH == origH) {
+		return marks
+	}
+	sx := float64(origW) / float64(prevW)
+	sy := float64(origH) / float64(prevH)
+	sAvg := (sx + sy) * 0.5
+	out := make([]engine.AnnotateMark, len(marks))
+	for i, m := range marks {
+		m.X1 *= sx
+		m.Y1 *= sy
+		m.X2 *= sx
+		m.Y2 *= sy
+		if m.Width > 0 {
+			m.Width = max(1, int(math.Round(float64(m.Width)*sAvg)))
+		}
+		if m.Size > 0 {
+			m.Size = max(8, int(math.Round(float64(m.Size)*sAvg)))
+		}
+		if m.Strength > 0 {
+			m.Strength = max(2, int(math.Round(float64(m.Strength)*sAvg)))
+		}
+		if len(m.Points) > 0 {
+			pts := make([]engine.AnnotatePoint, len(m.Points))
+			for j, pt := range m.Points {
+				pts[j] = engine.AnnotatePoint{X: pt.X * sx, Y: pt.Y * sy}
+			}
+			m.Points = pts
+		}
+		out[i] = m
+	}
+	return out
+}
+
 func (t *AnnotateTool) Run(a *App) {
 	t.ensure()
 	marks := append([]engine.AnnotateMark(nil), t.marks...)
+	prevW, prevH := t.previewW, t.previewH
+	if prevW <= 0 || prevH <= 0 {
+		if p := a.Preview(); p != nil {
+			prevW, prevH = p.Bounds().Dx(), p.Bounds().Dy()
+		}
+	}
 	a.runOutputBatch("标注", func(index int, item batch.Item) (string, engine.Result) {
 		ext := strings.TrimPrefix(strings.ToLower(itemPathExt(item.Path)), ".")
 		if ext == "" {
@@ -1112,8 +1348,15 @@ func (t *AnnotateTool) Run(a *App) {
 		}
 		return out, engine.OK()
 	}, func(_ context.Context, index int, item batch.Item, out string) engine.Result {
+		itemW, itemH := item.Width, item.Height
+		if itemW <= 0 || itemH <= 0 {
+			if pw, ph, _, perr := codec.Probe(item.Path); perr == nil {
+				itemW, itemH = pw, ph
+			}
+		}
+		scaled := scaleAnnotateMarks(marks, prevW, prevH, itemW, itemH)
 		return engine.Annotate(engine.AnnotateRequest{
-			InputPath: item.Path, OutputPath: out, Marks: marks, StripMetadata: true,
+			InputPath: item.Path, OutputPath: out, Marks: scaled, StripMetadata: true,
 		})
 	})
 }
@@ -1124,20 +1367,49 @@ func (t *AnnotateTool) Run(a *App) {
 
 // ScreenshotTool decorates a screenshot with a frame.
 type ScreenshotTool struct {
-	initialised bool
-	padding     float64
-	radius      float64
-	shadow      float64
-	border      float64
-	borderHex   string
-	bg1         myui.Color
-	bg1Hex      string
-	bg2         myui.Color
-	bg2Hex      string
-	useGrad     bool
-	gradient    float64
-	aspect      int
-	format      int
+	initialised   bool
+	padding       float64
+	radius        float64
+	frameRadius   float64
+	shadow        float64
+	shadowOpacity float64
+	border        float64
+	borderHex     string
+	bg1           mygostyle.Color
+	bg1Hex        string
+	bg2           mygostyle.Color
+	bg2Hex        string
+	useGrad       bool
+	gradient      float64
+	windowStyle   int
+	windowTitle   string
+	aspect        int
+	format        int
+}
+
+var screenshotWindowStyles = []struct {
+	Label string
+	Key   string
+}{
+	{"无顶栏", ""},
+	{"macOS 亮", "macos"},
+	{"macOS 暗", "macos_dark"},
+	{"浏览器", "browser"},
+}
+
+var screenshotGradPresets = []struct {
+	Label     string
+	From, To  string
+	Angle     float64
+}{
+	{"霜白", "#F5F5F7", "#E5E7EB", 135},
+	{"日落", "#FF7E5F", "#FEB47B", 135},
+	{"极光", "#38BDF8", "#818CF8", 135},
+	{"紫韵", "#8B5CF6", "#EC4899", 135},
+	{"海洋", "#0EA5E9", "#14B8A6", 135},
+	{"曜石", "#1F2937", "#111827", 135},
+	{"桃粉", "#FB7185", "#FBBF24", 135},
+	{"薄荷", "#34D399", "#3B82F6", 135},
 }
 
 func (t *ScreenshotTool) ID() string      { return ToolScreenshot }
@@ -1153,8 +1425,12 @@ func (t *ScreenshotTool) ensure() {
 	if !t.initialised {
 		t.padding = 72
 		t.radius = 18
+		t.shadowOpacity = 22
 		t.gradient = 135
 		t.initialised = true
+	}
+	if t.shadowOpacity <= 0 {
+		t.shadowOpacity = 22
 	}
 	if t.bg1Hex == "" {
 		t.bg1Hex = "#F5F5F7"
@@ -1169,54 +1445,108 @@ func (t *ScreenshotTool) ensure() {
 	}
 }
 
-func (t *ScreenshotTool) Panel(c *myui.Context, a *App) {
+func (t *ScreenshotTool) Panel(a *App) {
 	t.ensure()
-	sectionCard(c, "画布", func() {
-		sliderRow(c, "留白", &t.padding, 0, 400, 4, "%.0f px")
-		sliderRow(c, "图片圆角", &t.radius, 0, 120, 1, "%.0f px")
-		sliderRow(c, "阴影", &t.shadow, 0, 80, 1, "%.0f px")
+	scope := activeControlScope
+	borderCol := colorOf(t.borderHex)
+	myui.Watch(func() int { return a.panelRev() }, func(_, _ int) {
+		t.bg1Hex = hexOf(t.bg1)
+		t.bg2Hex = hexOf(t.bg2)
+		t.borderHex = hexOf(borderCol)
+	})
+	sectionCard("窗口装饰", func() {
+		winLabels := make([]string, len(screenshotWindowStyles))
+		for i, w := range screenshotWindowStyles {
+			winLabels[i] = w.Label
+		}
+		segmented(&t.windowStyle, winLabels)
+		myui.Show(func() bool { _ = a.panelRev(); return t.windowStyle > 0 }, func() {
+			restore := beginControlScope(scope)
+			defer restore()
+			revealBlock("screenshot-win-title", func() {
+				labeledText("窗口标题（可选）", &t.windowTitle, "ImageFlow Studio")
+			})
+		})
+	})
+
+	sectionCard("画布", func() {
+		sliderRow("留白", &t.padding, 0, 400, 4, "%.0f px")
+		sliderRow("图片圆角", &t.radius, 0, 120, 1, "%.0f px")
+		sliderRow("外框圆角", &t.frameRadius, 0, 120, 1, "%.0f px")
+		sliderRow("阴影扩散", &t.shadow, 0, 80, 1, "%.0f px")
+		myui.Show(func() bool { _ = a.panelRev(); return t.shadow > 0 }, func() {
+			restore := beginControlScope(scope)
+			defer restore()
+			revealBlock("screenshot-shadow-op", func() {
+				sliderRow("阴影浓度", &t.shadowOpacity, 5, 70, 1, "%.0f%%")
+			})
+		})
 		labels := make([]string, 0, len(screenshotAspects))
 		for _, aspect := range screenshotAspects {
 			labels = append(labels, aspect.Label)
 		}
-		choiceGrid(c, &t.aspect, labels, 3)
+		choiceGrid(&t.aspect, labels, 3)
 	})
 
-	sectionCard(c, "背景", func() {
-		switchField(c, &t.useGrad, "使用渐变")
-		before1 := t.bg1
-		hexColorField(c, "起始色", &t.bg1)
-		if t.bg1 != before1 {
-			t.bg1Hex = hexOf(t.bg1)
-		}
-		if t.useGrad {
-			revealBlock(c, "screenshot-grad", func() {
-				before2 := t.bg2
-				hexColorField(c, "结束色", &t.bg2)
-				if t.bg2 != before2 {
-					t.bg2Hex = hexOf(t.bg2)
-				}
-				sliderRow(c, "渐变角度", &t.gradient, 0, 360, 5, "%.0f°")
+	sectionCard("背景", func() {
+		st := styles()
+		myui.Box().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Columns(mygostyle.Repeat(4, mygostyle.Fr(1))), mygostyle.Gap(6)).Children(func() {
+			for _, preset := range screenshotGradPresets {
+				p := preset
+				btn := myui.ButtonBase().Key("ss-grad-"+p.Label).Style(
+					mygostyle.Width(mygostyle.Fill),
+					mygostyle.Height(30),
+					mygostyle.Radius(st.RadiusPill),
+					mygostyle.Align(mygostyle.Center),
+					mygostyle.Justify(mygostyle.Center),
+					mygostyle.Cursor(mygostyle.CursorPointer),
+					myui.GradientFill(myui.LinearGradient{From: colorOf(p.From), To: colorOf(p.To), Angle: float32(p.Angle), Oklab: true}),
+					mygostyle.BorderWidth(1),
+					mygostyle.BorderColor(st.Divider),
+					motionPressedScale(0.95),
+					motionAttr(springTapAttr),
+				).Label(p.Label).OnClick(func() {
+					t.useGrad = true
+					t.bg1Hex, t.bg2Hex = p.From, p.To
+					t.bg1, t.bg2 = colorOf(p.From), colorOf(p.To)
+					t.gradient = p.Angle
+					a.syncPanelControls()
+					a.bumpPanel()
+				})
+				btn.Children(func() {
+					fg := mygostyle.RGB(255, 255, 255)
+					if p.Label == "霜白" {
+						fg = mygostyle.RGB(31, 41, 55)
+					}
+					myui.Text(p.Label).Style(mygostyle.FontSize(10.5), mygostyle.FontWeight(600), mygostyle.TextColor(fg))
+				})
+			}
+		})
+		switchField(&t.useGrad, "使用渐变")
+		labeledColorFieldOn("起始色", &t.bg1, func(_ mygostyle.Color, h string) { t.bg1Hex = h })
+		myui.Show(func() bool { _ = a.panelRev(); return t.useGrad }, func() {
+			restore := beginControlScope(scope)
+			defer restore()
+			revealBlock("screenshot-grad", func() {
+				labeledColorFieldOn("结束色", &t.bg2, func(_ mygostyle.Color, h string) { t.bg2Hex = h })
+				sliderRow("渐变角度", &t.gradient, 0, 360, 5, "%.0f°")
 			})
-		}
+		})
 	})
 
-	sectionCard(c, "描边", func() {
-		sliderRow(c, "宽度", &t.border, 0, 20, 1, "%.0f px")
-		if t.border > 0 {
-			revealBlock(c, "screenshot-border-color", func() {
-				col := colorOf(t.borderHex)
-				before := col
-				hexColorField(c, "颜色", &col)
-				if col != before {
-					t.borderHex = hexOf(col)
-				}
+	sectionCard("描边", func() {
+		sliderRow("宽度", &t.border, 0, 20, 1, "%.0f px")
+		myui.Show(func() bool { _ = a.panelRev(); return t.border > 0 }, func() {
+			restore := beginControlScope(scope)
+			defer restore()
+			revealBlock("screenshot-border-color", func() {
+				labeledColorFieldOn("颜色", &borderCol, func(_ mygostyle.Color, h string) { t.borderHex = h })
 			})
-		}
+		})
 	})
 
-	sectionCard(c, "输出", func() {
-		segmented(c, &t.format, []string{"png", "jpg", "webp"})
+	sectionCard("输出", func() {
+		segmented(&t.format, []string{"png", "jpg", "webp"})
 	})
 }
 
@@ -1227,12 +1557,14 @@ func (t *ScreenshotTool) PreviewCaption(a *App) string {
 func (t *ScreenshotTool) request() engine.ScreenshotRequest {
 	t.ensure()
 	aspect := screenshotAspects[t.aspect%len(screenshotAspects)]
+	win := screenshotWindowStyles[t.windowStyle%len(screenshotWindowStyles)].Key
 	req := engine.ScreenshotRequest{
-		Padding: int(t.padding), Radius: int(t.radius),
-		ShadowDistance: int(t.shadow), ShadowOpacity: 0.22,
+		Padding: int(t.padding), Radius: int(t.radius), FrameRadius: int(t.frameRadius),
+		ShadowDistance: int(t.shadow), ShadowOpacity: t.shadowOpacity / 100.0,
 		BorderWidth: int(t.border), BorderColor: t.borderHex,
 		Background: t.bg1Hex, GradientAngle: t.gradient,
 		AspectW: aspect.W, AspectH: aspect.H,
+		WindowStyle: win, WindowTitle: t.windowTitle,
 	}
 	if t.useGrad {
 		req.BackgroundTo = t.bg2Hex
@@ -1281,6 +1613,8 @@ type GradeTool struct {
 	inputGamma    float64
 	inputWhite    float64
 	curveMiddle   float64
+	curveLowY     float64
+	curveHighY    float64
 	lutPath       string
 	lutStrength   float64
 	lut           *engine.LUT3D
@@ -1298,6 +1632,8 @@ func (t *GradeTool) ensure() {
 		t.inputWhite = 255
 		t.inputGamma = 1
 		t.curveMiddle = 128
+		t.curveLowY = 0
+		t.curveHighY = 255
 		t.lutStrength = 100
 		t.initialised = true
 	}
@@ -1317,9 +1653,9 @@ func (t *GradeTool) params() engine.GradeParams {
 		Temperature: t.temperature, Tint: t.tint,
 		InputBlack: t.inputBlack, InputGamma: t.inputGamma, InputWhite: t.inputWhite,
 	}
-	if t.curveMiddle != 128 {
+	if t.curveMiddle != 128 || t.curveLowY != 0 || t.curveHighY != 255 {
 		p.Curve = engine.Curve{Points: []engine.CurvePoint{
-			{X: 0, Y: 0}, {X: 128, Y: t.curveMiddle}, {X: 255, Y: 255},
+			{X: 0, Y: t.curveLowY}, {X: 128, Y: t.curveMiddle}, {X: 255, Y: t.curveHighY},
 		}}
 	}
 	if t.lut != nil {
@@ -1328,123 +1664,158 @@ func (t *GradeTool) params() engine.GradeParams {
 	return p
 }
 
-func (t *GradeTool) Panel(c *myui.Context, a *App) {
+func (t *GradeTool) Panel(a *App) {
 	t.ensure()
-	st := styles(c)
-	sectionCard(c, "预设", func() {
+	st := styles()
+	scope := activeControlScope
+	lutRev := myui.NewSignal(0)
+	sectionCard("预设", func() {
 		labels := make([]string, 0, len(engine.GradePresets))
 		for _, p := range engine.GradePresets {
 			labels = append(labels, p.Label)
 		}
-		choiceGrid(c, &t.preset, labels, 4)
-		if t.preset != t.appliedPreset && t.preset >= 0 && t.preset < len(engine.GradePresets) {
-			t.appliedPreset = t.preset
-			t.applyPreset(engine.GradePresets[t.preset].Params)
-		}
+		choiceGridOn(&t.preset, labels, 4, func(chosen int) {
+			if chosen != t.appliedPreset && chosen >= 0 && chosen < len(engine.GradePresets) {
+				t.appliedPreset = chosen
+				t.applyPreset(engine.GradePresets[chosen].Params)
+				a.syncPanelControls()
+			}
+		})
 	})
 
-	sectionCard(c, "曝光与对比", func() {
-		sliderRow(c, "曝光 EV", &t.exposure, -3, 3, 0.05, "%.2f")
-		sliderRow(c, "亮度", &t.brightness, -100, 100, 1, "%.0f")
-		sliderRow(c, "对比度", &t.contrast, -100, 100, 1, "%.0f")
+	sectionCard("曝光与对比", func() {
+		sliderRow("曝光 EV", &t.exposure, -3, 3, 0.05, "%.2f")
+		sliderRow("亮度", &t.brightness, -100, 100, 1, "%.0f")
+		sliderRow("对比度", &t.contrast, -100, 100, 1, "%.0f")
 	})
 
-	sectionCard(c, "明暗区域", func() {
-		sliderRow(c, "高光", &t.highlights, -100, 100, 1, "%.0f")
-		sliderRow(c, "阴影", &t.shadows, -100, 100, 1, "%.0f")
-		sliderRow(c, "白色色阶", &t.whites, -100, 100, 1, "%.0f")
-		sliderRow(c, "黑色色阶", &t.blacks, -100, 100, 1, "%.0f")
+	sectionCard("明暗区域", func() {
+		sliderRow("高光", &t.highlights, -100, 100, 1, "%.0f")
+		sliderRow("阴影", &t.shadows, -100, 100, 1, "%.0f")
+		sliderRow("白色色阶", &t.whites, -100, 100, 1, "%.0f")
+		sliderRow("黑色色阶", &t.blacks, -100, 100, 1, "%.0f")
 	})
 
-	sectionCard(c, "颜色", func() {
-		sliderRow(c, "饱和度", &t.saturation, -100, 100, 1, "%.0f")
-		sliderRow(c, "自然饱和度", &t.vibrance, -100, 100, 1, "%.0f")
-		sliderRow(c, "色温", &t.temperature, -100, 100, 1, "%.0f")
-		sliderRow(c, "色调", &t.tint, -100, 100, 1, "%.0f")
+	sectionCard("颜色", func() {
+		sliderRow("饱和度", &t.saturation, -100, 100, 1, "%.0f")
+		sliderRow("自然饱和度", &t.vibrance, -100, 100, 1, "%.0f")
+		sliderRow("色温", &t.temperature, -100, 100, 1, "%.0f")
+		sliderRow("色调", &t.tint, -100, 100, 1, "%.0f")
 	})
 
-	sectionCard(c, "色阶与曲线", func() {
-		sliderRow(c, "输入黑点", &t.inputBlack, 0, 200, 1, "%.0f")
-		sliderRow(c, "输入 Gamma", &t.inputGamma, 0.2, 3, 0.05, "%.2f")
-		sliderRow(c, "输入白点", &t.inputWhite, 60, 255, 1, "%.0f")
-		sliderRow(c, "曲线中点", &t.curveMiddle, 0, 255, 1, "%.0f")
+	sectionCard("色阶与曲线", func() {
+		sliderRow("输入黑点", &t.inputBlack, 0, 200, 1, "%.0f")
+		sliderRow("输入 Gamma", &t.inputGamma, 0.2, 3, 0.05, "%.2f")
+		sliderRow("输入白点", &t.inputWhite, 60, 255, 1, "%.0f")
+		sliderRow("曲线中点", &t.curveMiddle, 0, 255, 1, "%.0f")
 	})
 
-	sectionCard(c, "LUT", func() {
-		lutLabel := "未导入 .cube 文件"
-		lutTint := st.TextDim
-		if strings.TrimSpace(t.lutPath) != "" {
-			lutLabel = truncate(filepath.Base(t.lutPath), 22)
-			lutTint = st.TextSub
-		}
-		myui.Row(c).FillWidth().Gap(8).AlignItems(myui.Center).Children(func() {
-			myui.Text(c, lutLabel).FontSize(11.5).
-				TextColor(lutTint).SingleLine()
-			myui.Spacer(c).Grow(1)
-			a.ghostButton(c, st, "导入 .cube", lucide.Upload(), func() {
-				a.pickLUT(&t.lutPath, func() {
-					t.lut = nil
-					t.lutErr = ""
+	sectionCard("LUT", func() {
+		myui.Dynamic(func() {
+			_ = lutRev.Get()
+			_ = t.lutJob.changed()
+			restore := beginControlScope(scope)
+			defer restore()
+			lutLabel := "未导入 .cube 文件"
+			lutTint := st.TextDim
+			if strings.TrimSpace(t.lutPath) != "" {
+				lutLabel = truncate(filepath.Base(t.lutPath), 22)
+				lutTint = st.TextSub
+			}
+			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
+				myui.Text(lutLabel).Style(mygostyle.FontSize(11.5), mygostyle.TextColor(lutTint), mygostyle.SingleLine(true))
+				myui.Spacer().Style(mygostyle.Grow(1))
+				a.ghostButton(st, "导入 .cube", lucide.Upload(), func() {
+					a.pickLUT(&t.lutPath, func() {
+						t.lut = nil
+						t.lutErr = ""
+						lutRev.Set(lutRev.Peek() + 1)
+						a.bumpPanel()
+						a.Invalidate()
+					})
+				})
+				if t.lutPath != "" {
+					a.ghostButton(st, "清除", lucide.Eraser(), func() {
+						t.lutPath = ""
+						t.lut = nil
+						t.lutErr = ""
+						lutRev.Set(lutRev.Peek() + 1)
+						a.bumpPanel()
+					})
+				}
+			})
+			if t.lutPath != "" {
+				path := t.lutPath
+				lut, busy, err := t.lutJob.request(a, path, func(context.Context) (*engine.LUT3D, error) { return engine.LoadLUT(path) })
+				if busy {
+					myui.Text("正在读取 LUT").Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim))
+				} else {
+					t.lut, t.lutErr = lut, ""
+					if err != nil {
+						t.lutErr = err.Error()
+					}
+				}
+			}
+			if t.lutErr != "" {
+				warnAlert(t.lutErr)
+			}
+			if t.lut != nil {
+				myui.Textf("%d³ 表 · %s", t.lut.Size, truncate(t.lut.Title, 20)).
+					Style(mygostyle.FontSize(10.5), mygostyle.TextColor(st.TextDim))
+				sliderRow("强度", &t.lutStrength, 0, 100, 1, "%.0f%%")
+			}
+		})
+	})
+
+	sectionCard("历史", func() {
+		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
+			myui.Dynamic(func() {
+				_ = a.panelRev()
+				t.steps.PushIfChanged(t.params(), gradeParamsEqual)
+				step, total := t.steps.Position()
+				myui.Textf("第 %d / %d 步", step, total).Style(mygostyle.FontSize(12), mygostyle.TextColor(st.TextSub))
+				myui.Spacer().Style(mygostyle.Grow(1))
+				a.ghostButtonState(st, "撤销", lucide.Undo2(), !t.steps.CanUndo(), false, func() {
+					if prev, ok := t.steps.Undo(); ok {
+						t.applyParams(prev)
+						a.syncPanelControls()
+						a.bumpPanel()
+						a.Invalidate()
+					}
+				})
+				a.ghostButtonState(st, "重做", lucide.Redo2(), !t.steps.CanRedo(), false, func() {
+					if next, ok := t.steps.Redo(); ok {
+						t.applyParams(next)
+						a.syncPanelControls()
+						a.bumpPanel()
+						a.Invalidate()
+					}
+				})
+				a.ghostButton(st, "自动调色", lucide.Sparkles(), func() {
+					if img := a.SourcePreview(); img != nil {
+						t.preset = 0
+						t.appliedPreset = -1
+						t.applyParams(engine.AutoGradeParams(img))
+						a.syncPanelControls()
+						a.bumpPanel()
+						a.Invalidate()
+					}
+				})
+				a.ghostButton(st, "复位", lucide.RotateCcw(), func() {
+					t.preset = 0
+					t.appliedPreset = -1
+					t.applyParams(engine.GradeParams{})
+					a.syncPanelControls()
+					a.bumpPanel()
 					a.Invalidate()
 				})
 			})
-			if t.lutPath != "" {
-				a.ghostButton(c, st, "清除", lucide.Eraser(), func() {
-					t.lutPath = ""
-					t.lut = nil
-					t.lutErr = ""
-				})
-			}
-		})
-		if t.lutPath != "" {
-			path := t.lutPath
-			lut, busy, err := t.lutJob.request(a, path, func(context.Context) (*engine.LUT3D, error) { return engine.LoadLUT(path) })
-			if busy {
-				myui.Text(c, "正在读取 LUT").FontSize(11).TextColor(st.TextDim)
-			} else {
-				t.lut, t.lutErr = lut, ""
-				if err != nil {
-					t.lutErr = err.Error()
-				}
-			}
-		}
-		if t.lutErr != "" {
-			warnAlert(c, t.lutErr)
-		}
-		if t.lut != nil {
-			myui.Text(c, fmt.Sprintf("%d³ 表 · %s", t.lut.Size, truncate(t.lut.Title, 20))).
-				FontSize(10.5).TextColor(st.TextDim)
-			sliderRow(c, "强度", &t.lutStrength, 0, 100, 1, "%.0f%%")
-		}
-	})
-
-	sectionCard(c, "历史", func() {
-		myui.Row(c).FillWidth().Gap(8).AlignItems(myui.Center).Children(func() {
-			step, total := t.steps.Position()
-			myui.Text(c, fmt.Sprintf("第 %d / %d 步", step, total)).FontSize(12).TextColor(st.TextSub)
-			myui.Spacer(c).Grow(1)
-			a.ghostButtonState(c, st, "撤销", lucide.Undo2(), !t.steps.CanUndo(), false, func() {
-				if prev, ok := t.steps.Undo(); ok {
-					t.applyParams(prev)
-				}
-			})
-			a.ghostButtonState(c, st, "重做", lucide.Redo2(), !t.steps.CanRedo(), false, func() {
-				if next, ok := t.steps.Redo(); ok {
-					t.applyParams(next)
-				}
-			})
-			a.ghostButton(c, st, "复位", lucide.RotateCcw(), func() {
-				t.applyParams(engine.GradeParams{})
-			})
 		})
 	})
 
-	sectionCard(c, "输出", func() {
-		segmented(c, &t.format, []string{"png", "jpg", "webp"})
+	sectionCard("输出", func() {
+		segmented(&t.format, []string{"png", "jpg", "webp"})
 	})
-	// Every frame records the parameter set; duplicates are dropped by the
-	// comparison, so a still slider does not grow the history.
-	t.steps.PushIfChanged(t.params(), gradeParamsEqual)
 }
 
 // applyPreset copies a built-in look into the editable fields.
@@ -1466,10 +1837,17 @@ func (t *GradeTool) applyParams(p engine.GradeParams) {
 	if p.InputWhite == 0 {
 		t.inputWhite = 255
 	}
+	t.curveLowY = 0
 	t.curveMiddle = 128
+	t.curveHighY = 255
 	for _, pt := range p.Curve.Points {
-		if pt.X == 128 {
+		switch pt.X {
+		case 0:
+			t.curveLowY = pt.Y
+		case 128:
 			t.curveMiddle = pt.Y
+		case 255:
+			t.curveHighY = pt.Y
 		}
 	}
 }
@@ -1584,10 +1962,12 @@ func (t *FilterTool) ensure() {
 	}
 }
 
-func (t *FilterTool) Panel(c *myui.Context, a *App) {
+func (t *FilterTool) Panel(a *App) {
 	t.ensure()
-	st := styles(c)
-	sectionCard(c, "滤镜库", func() {
+	st := styles()
+	scope := activeControlScope
+	kindSig := myui.NewSignal(t.kind)
+	sectionCard("滤镜库", func() {
 		groups := []string{"基础", "纹理", "算法", "风格"}
 		for _, group := range groups {
 			items := make([]engine.FilterKind, 0, 4)
@@ -1599,64 +1979,88 @@ func (t *FilterTool) Panel(c *myui.Context, a *App) {
 			if len(items) == 0 {
 				continue
 			}
-			label(c, group)
+			label(group)
 			// Four per row in a uniform grid so lone items on a partial row never stretch full-width.
-			myui.Grid(c).FillWidth().Columns(4).Gap(6).Children(func() {
+			myui.Box().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Columns(mygostyle.Repeat(4, mygostyle.Fr(1))), mygostyle.Gap(6)).Children(func() {
 				for _, item := range items {
 					key := item.Key
 					name := item.Label
-					active := t.kind == key
-					btn := myui.ButtonBase(c).Key("filter-" + key).FillWidth().Height(33).Radius(st.RadiusControl).
-						Justify(myui.Center).AlignItems(myui.Center).
-						Cursor(myui.CursorPointer).Label(name).
-						Transition(motion(springTap))
-					col := st.TextSub
-					switch {
-					case active:
-						btn.Gradient(st.Brand, st.BrandGradientTo, 90).
-							Shadow(0, 2, 6, 0, st.BrandGlow)
-						col = myui.RGB(255, 255, 255)
-					case btn.Hovered():
-						btn.Background(st.CardHover).Border(1, st.Brand)
-						col = st.Text
-					default:
-						btn.Border(1, st.Divider).Background(st.Recessed)
-					}
-					btn = pressFeedback(btn, btn.Pressed(), 0.97)
+					btn := myui.ButtonBase().Key("filter-"+key).Style(
+						mygostyle.Width(mygostyle.Fill),
+						mygostyle.Height(33),
+						mygostyle.Radius(st.RadiusControl),
+						mygostyle.Justify(mygostyle.Center),
+						mygostyle.Align(mygostyle.Center),
+						mygostyle.Cursor(mygostyle.CursorPointer),
+						motionAttr(springTapAttr),
+						mygostyle.Pressed(mygostyle.Scale(0.97)),
+						mygostyle.Dynamic(func() mygostyle.Attr {
+							if kindSig.Get() == key {
+								return mygostyle.Of(
+									myui.GradientFill(myui.LinearGradient{From: st.Brand, To: st.BrandGradientTo, Angle: 90}),
+									mygostyle.Shadow(mygostyle.BoxShadow{X: 0, Y: 2, Blur: 6, Spread: 0, Color: st.BrandGlow}),
+								)
+							}
+							return mygostyle.Of(
+								mygostyle.Background(st.Recessed),
+								mygostyle.BorderWidth(1),
+								mygostyle.BorderColor(st.Divider),
+								mygostyle.Hover(
+									mygostyle.Background(st.CardHover),
+									mygostyle.BorderColor(st.Brand),
+								),
+							)
+						}),
+					).Label(name)
 					btn.Children(func() {
-						weight := 500
-						if active {
-							weight = 600
-						}
-						myui.Text(c, name).FontSize(11).FontWeight(weight).TextColor(col).NoWrap()
+						myui.Text(name).Style(
+							mygostyle.FontSize(11),
+							mygostyle.NoWrap(true),
+							mygostyle.Dynamic(func() mygostyle.Attr {
+								if kindSig.Get() == key {
+									return mygostyle.Of(mygostyle.FontWeight(mygostyle.Weight(600)), mygostyle.TextColor(mygostyle.RGB(255, 255, 255)))
+								}
+								return mygostyle.Of(
+									mygostyle.FontWeight(mygostyle.Weight(500)),
+									mygostyle.TextColor(st.TextSub),
+									mygostyle.Hover(mygostyle.TextColor(st.Text)),
+								)
+							}),
+						)
 					})
-					if btn.Clicked() {
+					btn.OnClick(func() {
 						t.kind = key
-					}
+						kindSig.Set(key)
+						a.bumpPanel()
+					})
 				}
 			})
 		}
 	})
 
-	sectionCard(c, "参数", func() {
-		sliderRow(c, "强度", &t.strength, 0, 100, 1, "%.0f%%")
-		switch t.kind {
-		case "grain", "sharpen":
-			sliderRow(c, "幅度", &t.amount, 0, 100, 1, "%.0f")
-		case "vignette":
-			sliderRow(c, "暗角", &t.amount, 0, 100, 1, "%.0f")
-		case "blur", "pixelate":
-			sliderRow(c, "半径", &t.radius, 1, 64, 1, "%.0f px")
-		case "motion":
-			sliderRow(c, "半径", &t.radius, 1, 64, 1, "%.0f px")
-			sliderRow(c, "角度", &t.angle, 0, 360, 5, "%.0f°")
-		case "posterize":
-			sliderRow(c, "色阶数", &t.levels, 2, 16, 1, "%.0f")
-		}
+	sectionCard("参数", func() {
+		sliderRow("强度", &t.strength, 0, 100, 1, "%.0f%%")
+		myui.DynamicOn(kindSig.Get, func(kind string) {
+			restore := beginControlScope(scope)
+			defer restore()
+			switch kind {
+			case "grain", "sharpen":
+				sliderRow("幅度", &t.amount, 0, 100, 1, "%.0f")
+			case "vignette":
+				sliderRow("暗角", &t.amount, 0, 100, 1, "%.0f")
+			case "blur", "pixelate":
+				sliderRow("半径", &t.radius, 1, 64, 1, "%.0f px")
+			case "motion":
+				sliderRow("半径", &t.radius, 1, 64, 1, "%.0f px")
+				sliderRow("角度", &t.angle, 0, 360, 5, "%.0f°")
+			case "posterize":
+				sliderRow("色阶数", &t.levels, 2, 16, 1, "%.0f")
+			}
+		})
 	})
 
-	sectionCard(c, "输出", func() {
-		segmented(c, &t.format, []string{"png", "jpg", "webp"})
+	sectionCard("输出", func() {
+		segmented(&t.format, []string{"png", "jpg", "webp"})
 	})
 }
 
@@ -1712,10 +2116,60 @@ type CompareTool struct {
 	align            int
 	gain             float64
 	showDiff         bool
+	viewMode         int // 0=结果图, 1=差异图, 2=热力图
 	metrics          engine.CompareResult
 	diff             image.Image
+	heatmap          image.Image
 	busy             bool
 	err              string
+	revSig           *myui.Signal[uint64]
+	tileBitmaps      map[string]*compareBitmapSlot
+}
+
+type compareBitmapSlot struct {
+	src image.Image
+	bmp *myui.Bitmap
+}
+
+func (t *CompareTool) cachedBitmap(key string, img image.Image) *myui.Bitmap {
+	if t.tileBitmaps == nil {
+		t.tileBitmaps = map[string]*compareBitmapSlot{}
+	}
+	slot := t.tileBitmaps[key]
+	if slot == nil {
+		slot = &compareBitmapSlot{}
+		t.tileBitmaps[key] = slot
+	}
+	if slot.src != img {
+		if slot.bmp != nil {
+			slot.bmp.Update(img)
+		} else {
+			slot.bmp = myui.NewBitmap(img)
+		}
+		slot.src = img
+	}
+	return slot.bmp
+}
+
+func (t *CompareTool) revSignal() *myui.Signal[uint64] {
+	if t.revSig == nil {
+		t.revSig = myui.NewSignal(uint64(0))
+	}
+	return t.revSig
+}
+
+func (t *CompareTool) changed() uint64 {
+	return t.revSignal().Get()
+}
+
+func (t *CompareTool) bump(a *App) {
+	sig := t.revSignal()
+	update := func() { sig.Set(sig.Peek() + 1) }
+	if a != nil && a.postUI != nil {
+		a.postUI(update)
+		return
+	}
+	update()
 }
 
 func (t *CompareTool) ID() string      { return ToolCompare }
@@ -1733,82 +2187,99 @@ func (t *CompareTool) ensure() {
 	}
 }
 
-func (t *CompareTool) Panel(c *myui.Context, a *App) {
+func (t *CompareTool) Panel(a *App) {
 	t.ensure()
-	st := styles(c)
-	rows := a.Session.Snapshot()
-	sectionCard(c, "对比对象", func() {
-		fileRowActions(c, st,
-			"参考图（原图）", pathLabel(t.reference, "尚未选择"),
-			[]rowAction{
-				{Label: "用首张", Icon: lucide.Image(), OnClick: func() {
-					if len(rows) > 0 {
-						t.reference = rows[0].Path
-						t.recompute(a)
-					}
-				}},
-				{Label: "选择", Icon: lucide.FolderOpen(), OnClick: func() {
-					a.pickImageInto(&t.reference, func() { t.recompute(a) })
-				}},
-			})
-		fileRowActions(c, st,
-			"结果图（处理后）", pathLabel(t.result, "尚未选择"),
-			[]rowAction{
-				{Label: "用第二张", Icon: lucide.Image(), OnClick: func() {
-					if len(rows) > 1 {
-						t.result = rows[1].Path
-						t.recompute(a)
-					}
-				}},
-				{Label: "选择", Icon: lucide.FolderOpen(), OnClick: func() {
-					a.pickImageInto(&t.result, func() { t.recompute(a) })
-				}},
-			})
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "尺寸不一致时")
-			previous := t.align
-			segmented(c, &t.align, []string{"不对齐", "拉伸对齐", "等比适配"})
-			if previous != t.align {
-				t.recompute(a)
-			}
+	a.ensureSignals()
+	st := styles()
+	scope := activeControlScope
+	lastGain := t.gain
+	myui.Watch(func() int { return a.panelRev() }, func(_, _ int) {
+		if t.gain != lastGain {
+			lastGain = t.gain
+			t.recompute(a)
+		}
+	})
+	sectionCard("对比对象", func() {
+		myui.Dynamic(func() {
+			_ = a.itemsRevSig.Get()
+			_ = t.changed()
+			rows := a.Session.Snapshot()
+			fileRowActions(st,
+				"参考图（原图）", pathLabel(t.reference, "尚未选择"),
+				[]rowAction{
+					{Label: "用首张", Icon: lucide.Image(), OnClick: func() {
+						if len(rows) > 0 {
+							t.reference = rows[0].Path
+							t.recompute(a)
+						}
+					}},
+					{Label: "选择", Icon: lucide.FolderOpen(), OnClick: func() {
+						a.pickImageInto(&t.reference, func() { t.recompute(a) })
+					}},
+				})
+			fileRowActions(st,
+				"结果图（处理后）", pathLabel(t.result, "尚未选择"),
+				[]rowAction{
+					{Label: "用第二张", Icon: lucide.Image(), OnClick: func() {
+						if len(rows) > 1 {
+							t.result = rows[1].Path
+							t.recompute(a)
+						}
+					}},
+					{Label: "选择", Icon: lucide.FolderOpen(), OnClick: func() {
+						a.pickImageInto(&t.result, func() { t.recompute(a) })
+					}},
+				})
 		})
-		myui.Row(c).FillWidth().Gap(8).Children(func() {
-			missing := t.reference == "" || t.result == ""
-			a.ghostButtonState(c, st, "交换两图", lucide.ArrowLeftRight(), missing, false, func() {
-				t.reference, t.result = t.result, t.reference
+		myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+			label("尺寸不一致时")
+			segmentedOn(&t.align, []string{"不对齐", "拉伸对齐", "等比适配"}, func(int) {
 				t.recompute(a)
 			})
-			a.ghostButtonState(c, st, "计算指标", lucide.Activity(), missing || t.busy, false, func() { t.recompute(a) })
+		})
+		myui.Dynamic(func() {
+			_ = t.changed()
+			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8)).Children(func() {
+				missing := t.reference == "" || t.result == ""
+				a.ghostButtonState(st, "交换两图", lucide.ArrowLeftRight(), missing, false, func() {
+					t.reference, t.result = t.result, t.reference
+					t.recompute(a)
+				})
+				a.ghostButtonState(st, "计算指标", lucide.Activity(), missing || t.busy, false, func() { t.recompute(a) })
+			})
 		})
 	})
 
-	sectionCard(c, "指标", func() {
-		if t.busy {
-			myui.Text(c, "正在计算…").FontSize(11).TextColor(st.TextDim)
-			return
-		}
-		if t.err != "" {
-			warnAlert(c, t.err)
-		}
-		if !t.metrics.Computable {
-			reason := t.metrics.Reason
-			if reason == "" {
-				reason = "选择两张图片后计算"
+	sectionCard("指标", func() {
+		myui.Dynamic(func() {
+			_ = t.changed()
+			restore := beginControlScope(scope)
+			defer restore()
+			if t.busy {
+				myui.Text("正在计算…").Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim))
+				return
 			}
-			warnAlert(c, reason)
-			return
-		}
-		metricRow(c, st, "PSNR", psnrText(t.metrics))
-		metricRow(c, st, "SSIM", fmt.Sprintf("%.4f", t.metrics.SSIM))
-		metricRow(c, st, "最大通道差", fmt.Sprintf("%d", t.metrics.MaxChannelDelta))
-		metricRow(c, st, "平均通道差", fmt.Sprintf("%.2f", t.metrics.MeanDelta))
-		metricRow(c, st, "对齐方式", compareAlignLabel(t.metrics.Align))
-		previous := t.gain
-		sliderRow(c, "差异放大", &t.gain, 1, 10, 1, "%.0f×")
-		if previous != t.gain {
-			t.recompute(a)
-		}
-		switchField(c, &t.showDiff, "显示差异图")
+			if t.err != "" {
+				warnAlert(t.err)
+			}
+			if !t.metrics.Computable {
+				reason := t.metrics.Reason
+				if reason == "" {
+					reason = "选择两张图片后计算"
+				}
+				warnAlert(reason)
+				return
+			}
+			metricRow(st, "PSNR", psnrText(t.metrics))
+			metricRow(st, "SSIM", fmt.Sprintf("%.4f", t.metrics.SSIM))
+			metricRow(st, "最大通道差", fmt.Sprintf("%d", t.metrics.MaxChannelDelta))
+			metricRow(st, "平均通道差", fmt.Sprintf("%.2f", t.metrics.MeanDelta))
+			metricRow(st, "对齐方式", compareAlignLabel(t.metrics.Align))
+			sliderRow("差异放大", &t.gain, 1, 10, 1, "%.0f×")
+			segmentedOn(&t.viewMode, []string{"结果图", "差异图", "热力图"}, func(v int) {
+				t.showDiff = v == 1
+			})
+		})
 	})
 }
 
@@ -1833,28 +2304,26 @@ type rowAction struct {
 // The name goes in its own box under the caption rather than beside the buttons: a
 // path and two buttons in one 420 DIP row left the label squeezed to nothing, and a
 // squeezed file name is exactly the information the row exists to show.
-func fileRowActions(c *myui.Context, st style, caption, value string, actions []rowAction) {
-	myui.Column(c).FillWidth().Gap(6).Children(func() {
-		myui.Text(c, caption).FontSize(12).FontWeight(500).TextColor(st.TextSub)
-		myui.Row(c).FillWidth().Gap(8).AlignItems(myui.Center).Children(func() {
-			myui.Row(c).Grow(1).Height(32).PaddingX(10).Radius(st.RadiusControl).
-				AlignItems(myui.Center).Background(st.Recessed).
-				Border(1, st.Divider).Children(func() {
-				myui.Text(c, value).FontSize(11.5).TextColor(st.TextSub).SingleLine()
+func fileRowActions(st style, caption, value string, actions []rowAction) {
+	myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(6)).Children(func() {
+		myui.Text(caption).Style(mygostyle.FontSize(12), mygostyle.FontWeight(500), mygostyle.TextColor(st.TextSub))
+		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
+			myui.Row().Style(mygostyle.Grow(1), mygostyle.Height(32), mygostyle.Padding(0, 10, 0, 10), mygostyle.Radius(st.RadiusControl), mygostyle.Align(mygostyle.Center), mygostyle.Background(st.Recessed), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.Divider)).Children(func() {
+				myui.Text(value).Style(mygostyle.FontSize(11.5), mygostyle.TextColor(st.TextSub), mygostyle.SingleLine(true))
 			})
 			for _, action := range actions {
 				action := action
-				ghostButtonOf(c, st, action.Label, action.Icon, action.OnClick)
+				ghostButtonOf(st, action.Label, action.Icon, action.OnClick)
 			}
 		})
 	})
 }
 
-func metricRow(c *myui.Context, st style, name, value string) {
-	myui.Row(c).FillWidth().Height(24).AlignItems(myui.Center).Children(func() {
-		myui.Text(c, name).FontSize(11.5).TextColor(st.TextDim)
-		myui.Spacer(c).Grow(1)
-		myui.Text(c, value).FontSize(11.5).FontWeight(600).TextColor(st.Text)
+func metricRow(st style, name, value string) {
+	myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(24), mygostyle.Align(mygostyle.Center)).Children(func() {
+		myui.Text(name).Style(mygostyle.FontSize(11.5), mygostyle.TextColor(st.TextDim))
+		myui.Spacer().Style(mygostyle.Grow(1))
+		myui.Text(value).Style(mygostyle.FontSize(11.5), mygostyle.FontWeight(600), mygostyle.TextColor(st.Text))
 	})
 }
 
@@ -1891,11 +2360,13 @@ func (t *CompareTool) recompute(a *App) {
 	ref, res := t.reference, t.result
 	if ref == "" || res == "" {
 		t.err = "需要两张图片"
+		t.bump(a)
 		return
 	}
 	align := compareAligns[t.align%len(compareAligns)]
 	gain := t.gain
 	t.busy = true
+	t.bump(a)
 	go func() {
 		refImg, err := openSRGB(ref)
 		var resImg image.Image
@@ -1904,11 +2375,12 @@ func (t *CompareTool) recompute(a *App) {
 		}
 		req := engine.CompareRequest{Reference: refImg, Result: resImg, Align: align}
 		var metrics engine.CompareResult
-		var diff image.Image
+		var diff, heat image.Image
 		if err == nil {
 			metrics = engine.Compare(req)
 			if metrics.Computable {
 				diff, _ = engine.DiffImage(req, gain)
+				heat, _ = engine.HeatmapImage(req)
 			}
 		}
 		publish := func() {
@@ -1926,6 +2398,8 @@ func (t *CompareTool) recompute(a *App) {
 			}
 			t.metrics = metrics
 			t.diff = diff
+			t.heatmap = heat
+			t.bump(a)
 			a.Invalidate()
 		}
 		a.publishStudio(publish)
@@ -1940,57 +2414,61 @@ func (t *CompareTool) PreviewCaption(a *App) string {
 }
 
 // PreviewPanel shows the two pictures; the diff replaces the result when asked.
-func (t *CompareTool) PreviewPanel(c *myui.Context, a *App) {
+func (t *CompareTool) PreviewPanel(a *App) {
 	t.ensure()
-	st := styles(c)
-	box := myui.Column(c).Fill().Padding(12).Gap(8).Radius(st.RadiusPanel).
-		MinHeight(0).Clip().Background(st.Recessed).Label("对比区")
+	a.ensureSignals()
+	st := styles()
+	box := myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.Padding(12), mygostyle.Gap(8), mygostyle.Radius(st.RadiusPanel), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip), mygostyle.Background(st.Recessed)).Label("对比区")
 	box.Children(func() {
-		myui.Row(c).FillWidth().AlignItems(myui.Center).Gap(6).Children(func() {
-			myui.Icon(c, lucide.ScanEye()).Width(13).Height(13).TextColor(st.TextDim)
-			myui.Text(c, "左：参考图 · 右：结果图").FontSize(11).TextColor(st.TextSub)
-			myui.Spacer(c).Grow(1)
-			if t.busy {
-				loadingIcon(c, 12, st.Brand)
-			}
+		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Align(mygostyle.Center), mygostyle.Gap(6)).Children(func() {
+			myui.Icon(lucide.ScanEye()).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(st.TextDim))
+			myui.Text("左：参考图 · 右：结果图").Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextSub))
+			myui.Spacer().Style(mygostyle.Grow(1))
+			myui.Show(func() bool { _ = t.changed(); return t.busy }, func() {
+				loadingIcon(12, st.Brand)
+			})
 		})
-		grid := myui.Grid(c).FillWidth().Grow(1).MinHeight(0).Clip().Columns(2).GapX(8).Children(func() {
-			t.showTile(c, a, st, "参考图", t.reference, &t.referencePreview)
-			if t.showDiff && t.diff != nil {
-				t.showImage(c, st, "差异图", t.diff)
-			} else {
-				t.showTile(c, a, st, "结果图", t.result, &t.resultPreview)
-			}
+		grid := myui.Box().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip), mygostyle.Columns(mygostyle.Repeat(2, mygostyle.Fr(1))), mygostyle.GapX(8)).Children(func() {
+			myui.Dynamic(func() {
+				_ = t.changed()
+				_ = a.panelRev()
+				t.showTile(a, st, "参考图", t.reference, &t.referencePreview)
+				if (t.viewMode == 2) && t.heatmap != nil {
+					t.showImage(st, "误差热力图", t.heatmap)
+				} else if (t.viewMode == 1 || t.showDiff) && t.diff != nil {
+					t.showImage(st, "差异图", t.diff)
+				} else {
+					t.showTile(a, st, "结果图", t.result, &t.resultPreview)
+				}
+			})
 		})
 		_ = grid
 	})
 }
 
 // showTile loads and shows one path in a letterboxed box.
-func (t *CompareTool) showTile(c *myui.Context, a *App, st style, caption, path string, job *studioJob[image.Image]) {
-	holder := myui.Column(c).Fill().MinHeight(0).Clip().Gap(6).Radius(st.RadiusControl).
-		Background(st.Card).Border(1, st.Divider).Padding(8).Children(func() {
-		myui.Text(c, caption).FontSize(10.5).FontWeight(500).TextColor(st.TextSub)
+func (t *CompareTool) showTile(a *App, st style, caption, path string, job *studioJob[image.Image]) {
+	holder := myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip), mygostyle.Gap(6), mygostyle.Radius(st.RadiusControl), mygostyle.Background(st.Card), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.Divider), mygostyle.Padding(8)).Children(func() {
+		myui.Text(caption).Style(mygostyle.FontSize(10.5), mygostyle.FontWeight(500), mygostyle.TextColor(st.TextSub))
 		if path == "" {
-			myui.Column(c).FillWidth().Grow(1).Justify(myui.Center).AlignItems(myui.Center).Gap(6).
-				Radius(st.RadiusPill).Background(st.Recessed).Children(func() {
-				myui.Icon(c, lucide.Image()).Width(22).Height(22).TextColor(st.TextDim)
-				myui.Text(c, "尚未选择"+caption).FontSize(11).TextColor(st.TextDim)
+			myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.Justify(mygostyle.Center), mygostyle.Align(mygostyle.Center), mygostyle.Gap(6), mygostyle.Radius(st.RadiusPill), mygostyle.Background(st.Recessed)).Children(func() {
+				myui.Icon(lucide.Image()).Style(mygostyle.Width(22), mygostyle.Height(22), mygostyle.TextColor(st.TextDim))
+				myui.Text("尚未选择"+caption).Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim))
 			})
 			return
 		}
 		img, busy, err := job.request(a, path, func(context.Context) (image.Image, error) { return loadPreviewImage(path) })
+		_ = job.changed()
 		if img != nil {
-			myui.Image(c, myui.NewBitmap(img)).FillWidth().Grow(1).MinHeight(0).Clip().Fit(myui.Contain).
-				Radius(st.RadiusPill)
+			myui.Image(t.cachedBitmap(caption, img)).Fit(myui.Contain).Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip), mygostyle.Radius(st.RadiusPill))
 		} else if busy {
-			myui.Column(c).FillWidth().Grow(1).Justify(myui.Center).AlignItems(myui.Center).Gap(6).Children(func() {
-				loadingIcon(c, 18, st.Brand)
-				myui.Text(c, "正在读取").FontSize(11).TextColor(st.TextDim)
+			myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.Justify(mygostyle.Center), mygostyle.Align(mygostyle.Center), mygostyle.Gap(6)).Children(func() {
+				loadingIcon(18, st.Brand)
+				myui.Text("正在读取").Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim))
 			})
 		} else if err != nil {
-			myui.Column(c).FillWidth().Grow(1).Justify(myui.Center).AlignItems(myui.Center).Children(func() {
-				myui.Text(c, "无法读取").FontSize(11).TextColor(st.Danger)
+			myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.Justify(mygostyle.Center), mygostyle.Align(mygostyle.Center)).Children(func() {
+				myui.Text("无法读取").Style(mygostyle.FontSize(11), mygostyle.TextColor(st.Danger))
 			})
 		}
 	})
@@ -1998,12 +2476,10 @@ func (t *CompareTool) showTile(c *myui.Context, a *App, st style, caption, path 
 }
 
 // showImage shows an already-decoded picture in a labelled box.
-func (t *CompareTool) showImage(c *myui.Context, st style, caption string, img image.Image) {
-	myui.Column(c).Fill().MinHeight(0).Clip().Gap(6).Radius(st.RadiusControl).Background(st.Card).
-		Border(1, st.Divider).Padding(8).Children(func() {
-		myui.Text(c, caption).FontSize(10.5).FontWeight(500).TextColor(st.TextSub)
-		myui.Image(c, myui.NewBitmap(img)).FillWidth().Grow(1).MinHeight(0).Clip().Fit(myui.Contain).
-			Radius(st.RadiusPill)
+func (t *CompareTool) showImage(st style, caption string, img image.Image) {
+	myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip), mygostyle.Gap(6), mygostyle.Radius(st.RadiusControl), mygostyle.Background(st.Card), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.Divider), mygostyle.Padding(8), motionAttr(springCardMotionAttr)).Children(func() {
+		myui.Text(caption).Style(mygostyle.FontSize(10.5), mygostyle.FontWeight(500), mygostyle.TextColor(st.TextSub))
+		myui.Image(t.cachedBitmap(caption, img)).Fit(myui.Contain).Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip), mygostyle.Radius(st.RadiusPill))
 	})
 }
 
@@ -2059,6 +2535,28 @@ type AnalysisTool struct {
 	busy        bool
 	err         string
 	initialised bool
+	revSig      *myui.Signal[uint64]
+}
+
+func (t *AnalysisTool) revSignal() *myui.Signal[uint64] {
+	if t.revSig == nil {
+		t.revSig = myui.NewSignal(uint64(0))
+	}
+	return t.revSig
+}
+
+func (t *AnalysisTool) changed() uint64 {
+	return t.revSignal().Get()
+}
+
+func (t *AnalysisTool) bump(a *App) {
+	sig := t.revSignal()
+	update := func() { sig.Set(sig.Peek() + 1) }
+	if a != nil && a.postUI != nil {
+		a.postUI(update)
+		return
+	}
+	update()
 }
 
 func (t *AnalysisTool) ID() string      { return ToolAnalysis }
@@ -2073,182 +2571,219 @@ func (t *AnalysisTool) ensure() {
 	}
 }
 
-func (t *AnalysisTool) Panel(c *myui.Context, a *App) {
+func (t *AnalysisTool) Panel(a *App) {
 	t.ensure()
-	st := styles(c)
-	sectionCard(c, "取样", func() {
-		fileRowActions(c, st, "图片来源", pathLabel(t.path, "尚未选择图片"), []rowAction{
-			{Label: "分析选中", Icon: lucide.Image(), OnClick: func() {
-				if path := a.selectedPreviewPath(); path != "" {
-					t.analyse(a, path)
-				}
-			}},
-			{Label: "选择", Icon: lucide.FolderOpen(), OnClick: func() {
-				a.pickImageInto(&t.path, func() { t.analyse(a, t.path) })
-			}},
+	a.ensureSignals()
+	st := styles()
+	scope := activeControlScope
+	maskSig := myui.NewSignal(t.channelMask)
+	sectionCard("取样", func() {
+		myui.Dynamic(func() {
+			_ = t.changed()
+			fileRowActions(st, "图片来源", pathLabel(t.path, "尚未选择图片"), []rowAction{
+				{Label: "分析选中", Icon: lucide.Image(), OnClick: func() {
+					if path := a.selectedPreviewPath(); path != "" {
+						t.analyse(a, path)
+					}
+				}},
+				{Label: "选择", Icon: lucide.FolderOpen(), OnClick: func() {
+					a.pickImageInto(&t.path, func() { t.analyse(a, t.path) })
+				}},
+			})
 		})
-		switchField(c, &t.logY, "对数纵轴")
+		switchField(&t.logY, "对数纵轴")
 	})
 
-	sectionCard(c, "直方图", func() {
-		if t.busy {
-			myui.Text(c, "正在分析…").FontSize(11).TextColor(st.TextDim)
-			return
-		}
-		if t.err != "" {
-			warnAlert(c, t.err)
-			return
-		}
-		if t.result.Width == 0 {
-			warnAlert(c, "选择一张图片后分析")
-			return
-		}
-		type channelEntry struct {
-			bit  uint8
-			name string
-			tint myui.Color
-			hist engine.Histogram
-		}
-		channels := []channelEntry{
-			{1 << 0, "亮度", st.Text, t.result.Luma},
-			{1 << 1, "R", myui.RGB(239, 68, 68), t.result.Red},
-			{1 << 2, "G", myui.RGB(34, 197, 94), t.result.Green},
-			{1 << 3, "B", myui.RGB(59, 130, 246), t.result.Blue},
-		}
-		if t.result.HasAlpha {
-			channels = append(channels, channelEntry{1 << 4, "A", st.TextSub, t.result.Alpha})
-		}
-		myui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-			for _, ch := range channels {
-				c.Key("hist-ch-" + ch.name)
-				active := t.channelMask&ch.bit != 0
-				btn := myui.ButtonBase(c).Height(26).PaddingX(10).Radius(999).
-					AlignItems(myui.Center).Gap(5).Cursor(myui.CursorPointer).
-					Label(ch.name).Transition(motion(springTap))
-				if active {
-					btn.Background(Tint(ch.tint, 0.16)).Border(1, ch.tint)
-				} else {
-					btn.Background(st.Recessed).Border(1, st.Divider)
-				}
-				bit := ch.bit
-				btn.OnClick(func() { t.channelMask ^= bit })
-				btn.Children(func() {
-					dot := myui.Row(c).Size(7, 7).Radius(4).Background(ch.tint)
-					if !active {
-						dot.Opacity(0.35)
-					}
+	sectionCard("直方图", func() {
+		myui.Dynamic(func() {
+			_ = t.changed()
+			_ = a.panelRev()
+			mask := maskSig.Get()
+			if t.busy {
+				myui.Text("正在分析…").Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim))
+				return
+			}
+			if t.err != "" {
+				warnAlert(t.err)
+				return
+			}
+			if t.result.Width == 0 {
+				warnAlert("选择一张图片后分析")
+				return
+			}
+			type channelEntry struct {
+				bit  uint8
+				name string
+				tint mygostyle.Color
+				hist engine.Histogram
+			}
+			channels := []channelEntry{
+				{1 << 0, "亮度", st.Text, t.result.Luma},
+				{1 << 1, "R", mygostyle.RGB(239, 68, 68), t.result.Red},
+				{1 << 2, "G", mygostyle.RGB(34, 197, 94), t.result.Green},
+				{1 << 3, "B", mygostyle.RGB(59, 130, 246), t.result.Blue},
+			}
+			if t.result.HasAlpha {
+				channels = append(channels, channelEntry{1 << 4, "A", st.TextSub, t.result.Alpha})
+			}
+			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Wrap(true), mygostyle.Gap(6)).Children(func() {
+				for _, ch := range channels {
+					entry := ch
+					active := mask&entry.bit != 0
+					bg := st.Recessed
+					border := st.Divider
+					dotOpacity := float32(0.35)
 					txtColor := st.TextSub
 					if active {
+						bg = Tint(entry.tint, 0.16)
+						border = entry.tint
+						dotOpacity = 1
 						txtColor = st.Text
 					}
-					myui.Text(c, ch.name).FontSize(11).FontWeight(500).TextColor(txtColor)
-				})
-			}
-		})
-
-		type series struct {
-			data engine.Histogram
-			tint myui.Color
-			peak int
-		}
-		var activeSeries []series
-		globalPeak := 0
-		for _, ch := range channels {
-			if t.channelMask&ch.bit == 0 {
-				continue
-			}
-			d := ch.hist
-			if t.logY {
-				d = d.LogScaled()
-			}
-			pk := d.HistogramPeak()
-			if pk > globalPeak {
-				globalPeak = pk
-			}
-			activeSeries = append(activeSeries, series{data: d, tint: ch.tint, peak: pk})
-		}
-		myui.Box(c).FillWidth().Height(120).Radius(st.RadiusControl).
-			Background(st.Recessed).Border(1, st.DividerTop).Clip().
-			Draw(func(p *myui.Painter, r myui.Rect) {
-				if globalPeak <= 0 || len(activeSeries) == 0 || r.W <= 0 || r.H <= 0 {
-					return
-				}
-				padY := float32(4)
-				availH := r.H - padY
-				binW := r.W / 256
-				for _, s := range activeSeries {
-					fill := Tint(s.tint, 0.28)
-					capTint := Tint(s.tint, 0.85)
-					for bin := 0; bin < 256; bin++ {
-						h := float32(s.data[bin]) / float32(globalPeak) * availH
-						if h <= 0.4 {
-							continue
-						}
-						x := r.X + float32(bin)*binW
-						y := r.Y + r.H - h
-						w := max(binW, float32(1))
-						p.Fill(myui.Rect{X: x, Y: y, W: w, H: h}, fill, 0)
-						p.Fill(myui.Rect{X: x, Y: y, W: w, H: 1.5}, capTint, 0)
-					}
+					btn := myui.ButtonBase().Key("hist-ch-"+entry.name).Style(
+						mygostyle.Height(26),
+						mygostyle.Padding(0, 10, 0, 10),
+						mygostyle.Radius(999),
+						mygostyle.Align(mygostyle.Center),
+						mygostyle.Gap(5),
+						mygostyle.Cursor(mygostyle.CursorPointer),
+						mygostyle.Background(bg),
+						mygostyle.BorderWidth(1),
+						mygostyle.BorderColor(border),
+						motionAttr(springTapAttr),
+					).Label(entry.name)
+					btn.OnClick(func() {
+						t.channelMask ^= entry.bit
+						maskSig.Set(t.channelMask)
+					})
+					btn.Children(func() {
+						myui.Row().Style(
+							mygostyle.Width(7),
+							mygostyle.Height(7),
+							mygostyle.Radius(4),
+							mygostyle.Background(entry.tint),
+							mygostyle.Opacity(dotOpacity),
+						)
+						myui.Text(entry.name).Style(mygostyle.FontSize(11), mygostyle.FontWeight(500), mygostyle.TextColor(txtColor))
+					})
 				}
 			})
-	})
 
-	sectionCard(c, "像素取样", func() {
-		if t.busy || t.err != "" {
-			return
-		}
-		if t.result.Width == 0 {
-			warnAlert(c, "先分析一张图片")
-			return
-		}
-		maxX := float64(t.result.Width - 1)
-		maxY := float64(t.result.Height - 1)
-		if t.probeX > maxX {
-			t.probeX = maxX
-		}
-		if t.probeY > maxY {
-			t.probeY = maxY
-		}
-		sliderRow(c, "X", &t.probeX, 0, maxX, 1, "%.0f")
-		sliderRow(c, "Y", &t.probeY, 0, maxY, 1, "%.0f")
-		img := t.sample
-		if img != nil {
-			if probe, ok := engine.SamplePixel(img, int(t.probeX), int(t.probeY)); ok {
-				swatch := myui.RGBA(probe.R, probe.G, probe.B, 1)
-				myui.Row(c).FillWidth().AlignItems(myui.Center).Gap(8).Children(func() {
-					myui.ColorWell(c, &swatch).Size(28, 28).
-						Radius(st.RadiusPill).Border(1, st.Divider)
-					myui.Text(c, fmt.Sprintf("#%02X%02X%02X · RGBA(%d,%d,%d,%d)",
-						probe.R, probe.G, probe.B, probe.R, probe.G, probe.B, probe.A)).
-						FontSize(11).TextColor(st.TextSub).SingleLine()
-				})
-				metricRow(c, st, "叠加白底后对比度",
-					fmt.Sprintf("%.2f:1", engine.ContrastRatio(probe, color.NRGBA{R: 255, G: 255, B: 255, A: 255})))
+			type series struct {
+				data engine.Histogram
+				tint mygostyle.Color
+				peak int
 			}
-		}
+			var activeSeries []series
+			globalPeak := 0
+			for _, ch := range channels {
+				if mask&ch.bit == 0 {
+					continue
+				}
+				d := ch.hist
+				if t.logY {
+					d = d.LogScaled()
+				}
+				pk := d.HistogramPeak()
+				if pk > globalPeak {
+					globalPeak = pk
+				}
+				activeSeries = append(activeSeries, series{data: d, tint: ch.tint, peak: pk})
+			}
+			myui.Box().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(120), mygostyle.Radius(st.RadiusControl), mygostyle.Background(st.Recessed), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.DividerTop), mygostyle.Overflow(mygostyle.Clip)).
+				Draw(func(p *myui.Painter, r myui.Rect) {
+					if globalPeak <= 0 || len(activeSeries) == 0 || r.W <= 0 || r.H <= 0 {
+						return
+					}
+					padY := float32(4)
+					availH := r.H - padY
+					binW := r.W / 256
+					for _, s := range activeSeries {
+						fill := Tint(s.tint, 0.28)
+						capTint := Tint(s.tint, 0.85)
+						for bin := 0; bin < 256; bin++ {
+							h := float32(s.data[bin]) / float32(globalPeak) * availH
+							if h <= 0.4 {
+								continue
+							}
+							x := r.X + float32(bin)*binW
+							y := r.Y + r.H - h
+							w := max(binW, float32(1))
+							p.Fill(myui.Rect{X: x, Y: y, W: w, H: h}, fill, 0)
+							p.Fill(myui.Rect{X: x, Y: y, W: w, H: 1.5}, capTint, 0)
+						}
+					}
+				})
+		})
 	})
 
-	sectionCard(c, "统计", func() {
-		if t.result.Width == 0 {
-			return
-		}
-		scope := "全量统计"
-		if t.result.Sampled {
-			scope = "采样统计"
-		}
-		metricRow(c, st, "统计范围", scope)
-		metricRow(c, st, "尺寸", fmt.Sprintf("%d × %d", t.result.Width, t.result.Height))
-		metricRow(c, st, "取样像素", fmt.Sprintf("%d", t.result.SampledPixels))
-		metricRow(c, st, "平均亮度", fmt.Sprintf("%.1f", t.result.MeanLuma))
-		metricRow(c, st, "过曝像素", fmt.Sprintf("%d", t.result.OverexposedPixels))
-		metricRow(c, st, "纯黑像素", fmt.Sprintf("%d", t.result.UnderexposedPixels))
-		metricRow(c, st, "半透明像素", fmt.Sprintf("%d", t.result.TransparentPixels))
-		unique := fmt.Sprintf("%d", t.result.UniqueColors)
-		if t.result.UniqueColors < 0 {
-			unique = "100 万+"
-		}
-		metricRow(c, st, "不同颜色数", unique)
+	sectionCard("像素取样", func() {
+		myui.Dynamic(func() {
+			_ = t.changed()
+			restore := beginControlScope(scope)
+			defer restore()
+			if t.busy || t.err != "" {
+				return
+			}
+			if t.result.Width == 0 {
+				warnAlert("先分析一张图片")
+				return
+			}
+			maxX := float64(t.result.Width - 1)
+			maxY := float64(t.result.Height - 1)
+			if t.probeX > maxX {
+				t.probeX = maxX
+			}
+			if t.probeY > maxY {
+				t.probeY = maxY
+			}
+			sliderRow("X", &t.probeX, 0, maxX, 1, "%.0f")
+			sliderRow("Y", &t.probeY, 0, maxY, 1, "%.0f")
+			myui.Dynamic(func() {
+				_ = a.panelRev()
+				img := t.sample
+				if img == nil {
+					return
+				}
+				if probe, ok := engine.SamplePixel(img, int(t.probeX), int(t.probeY)); ok {
+					swatchSig := myui.NewSignal(mygostyle.RGBA(probe.R, probe.G, probe.B, 1))
+					myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Align(mygostyle.Center), mygostyle.Gap(8)).Children(func() {
+						myui.ColorWell(swatchSig).
+							Style(mygostyle.Width(28), mygostyle.Height(28), mygostyle.Radius(st.RadiusPill), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.Divider))
+						myui.Textf("#%02X%02X%02X · RGBA(%d,%d,%d,%d)",
+							probe.R, probe.G, probe.B, probe.R, probe.G, probe.B, probe.A).
+							Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextSub), mygostyle.SingleLine(true))
+					})
+					metricRow(st, "叠加白底后对比度",
+						fmt.Sprintf("%.2f:1", engine.ContrastRatio(probe, color.NRGBA{R: 255, G: 255, B: 255, A: 255})))
+				}
+			})
+		})
+	})
+
+	sectionCard("统计", func() {
+		myui.Dynamic(func() {
+			_ = t.changed()
+			if t.result.Width == 0 {
+				return
+			}
+			scopeText := "全量统计"
+			if t.result.Sampled {
+				scopeText = "采样统计"
+			}
+			metricRow(st, "统计范围", scopeText)
+			metricRow(st, "尺寸", fmt.Sprintf("%d × %d", t.result.Width, t.result.Height))
+			metricRow(st, "取样像素", fmt.Sprintf("%d", t.result.SampledPixels))
+			metricRow(st, "平均亮度", fmt.Sprintf("%.1f", t.result.MeanLuma))
+			metricRow(st, "过曝像素", fmt.Sprintf("%d", t.result.OverexposedPixels))
+			metricRow(st, "纯黑像素", fmt.Sprintf("%d", t.result.UnderexposedPixels))
+			metricRow(st, "半透明像素", fmt.Sprintf("%d", t.result.TransparentPixels))
+			unique := fmt.Sprintf("%d", t.result.UniqueColors)
+			if t.result.UniqueColors < 0 {
+				unique = "100 万+"
+			}
+			metricRow(st, "不同颜色数", unique)
+		})
 	})
 }
 
@@ -2265,6 +2800,7 @@ func (t *AnalysisTool) analyse(a *App, path string) {
 		return
 	}
 	t.busy = true
+	t.bump(a)
 	a.SetStatus("正在分析：" + filepath.Base(path))
 	go func() {
 		img, err := openSRGB(path)
@@ -2287,6 +2823,7 @@ func (t *AnalysisTool) analyse(a *App, path string) {
 				t.sample = img
 				a.SetStatus("已分析：" + filepath.Base(path))
 			}
+			t.bump(a)
 			a.Invalidate()
 		}
 		a.publishStudio(publish)
@@ -2332,6 +2869,8 @@ type PixelTool struct {
 	blackHex      string
 	whiteHex      string
 	bgHex         string
+	palettePreset int // 0=自适应, 1=Game Boy, 2=PICO-8, 3=三色墨水屏
+	exportScale   int // 0=1x, 1=2x, 2=4x, 3=8x
 	format        int
 }
 
@@ -2371,100 +2910,106 @@ func (t *PixelTool) ensure() {
 	}
 }
 
-func (t *PixelTool) Panel(c *myui.Context, a *App) {
+func (t *PixelTool) Panel(a *App) {
 	t.ensure()
-	sectionCard(c, "预设", func() {
+	scope := activeControlScope
+	levels := float64(t.colors)
+	if scope != nil {
+		scope.addSyncer(func() {
+			levels = float64(t.colors)
+		})
+	}
+	blackCol := colorOf(t.blackHex)
+	whiteCol := colorOf(t.whiteHex)
+	bgCol := colorOf(t.bgHex)
+	sectionCard("预设", func() {
 		labels := make([]string, 0, len(pixelPresets))
 		for _, p := range pixelPresets {
 			labels = append(labels, p.Label)
 		}
-		choiceGrid(c, &t.preset, labels, 3)
-		if t.preset != t.appliedPreset && t.preset >= 0 && t.preset < len(pixelPresets) {
-			t.appliedPreset = t.preset
-			p := pixelPresets[t.preset]
-			if p.W > 0 {
-				t.width, t.height = float64(p.W), float64(p.H)
+		choiceGridOn(&t.preset, labels, 3, func(chosen int) {
+			if chosen >= 0 && chosen < len(pixelPresets) {
+				t.appliedPreset = chosen
+				p := pixelPresets[chosen]
+				if p.W > 0 {
+					t.width, t.height = float64(p.W), float64(p.H)
+				}
+				if chosen == 0 {
+					t.strict, t.gray = true, true
+				}
+				a.syncPanelControls()
 			}
-			if t.preset == 0 {
-				t.strict, t.gray = true, true
-			}
-		}
+		})
 	})
 
-	sectionCard(c, "尺寸与适配", func() {
-		grid2(c, func() {
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "宽度")
-				numberField(c, &t.width, 8, 4000, 8, "400")
+	sectionCard("尺寸与适配", func() {
+		grid2(func() {
+			myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+				label("宽度")
+				numberField(&t.width, 8, 4000, 8, "400")
 			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "高度")
-				numberField(c, &t.height, 8, 4000, 8, "300")
+			myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+				label("高度")
+				numberField(&t.height, 8, 4000, 8, "300")
 			})
 		})
-		segmented(c, &t.fit, []string{"裁切填满", "等比留白", "拉伸"})
-		if t.width*4 > 4000 && t.height*4 > 4000 {
-			warnAlert(c, "目标尺寸较大时预览会变慢")
-		}
+		segmented(&t.fit, []string{"裁切填满", "等比留白", "拉伸"})
+		myui.Show(func() bool { _ = a.panelRev(); return t.width*4 > 4000 && t.height*4 > 4000 }, func() {
+			warnAlert("目标尺寸较大时预览会变慢")
+		})
 	})
 
-	sectionCard(c, "颜色与抖动", func() {
-		switchField(c, &t.strict, "严格黑白")
-		if !t.strict {
-			revealBlock(c, "pixel-multicolor", func() {
-				levels := float64(t.colors)
-				sliderRow(c, "色数", &levels, 2, 16, 1, "%.0f")
-				t.colors = int(levels)
-				switchField(c, &t.gray, "灰阶调色板")
+	sectionCard("颜色与抖动", func() {
+		switchField(&t.strict, "严格黑白")
+		myui.Show(func() bool { _ = a.panelRev(); return !t.strict }, func() {
+			restore := beginControlScope(scope)
+			defer restore()
+			revealBlock("pixel-multicolor", func() {
+				segmented(&t.palettePreset, []string{"自适应", "Game Boy", "PICO-8", "三色墨水"})
+				myui.Show(func() bool { _ = a.panelRev(); return t.palettePreset == 0 }, func() {
+					restore2 := beginControlScope(scope)
+					defer restore2()
+					sliderRowOn("色数", &levels, 2, 64, 1, "%.0f", func(v float64) { t.colors = int(v) })
+					switchField(&t.gray, "灰阶调色板")
+				})
 			})
-		}
-		sliderRow(c, "强度", &t.strength, 0, 100, 1, "%.0f%%")
+		})
+		sliderRow("强度", &t.strength, 0, 100, 1, "%.0f%%")
 		labels := make([]string, 0, len(engine.DitherLabels))
 		labels = append(labels, engine.DitherLabels...)
-		choiceGrid(c, &t.dither, labels, 2)
-		sliderRow(c, "亮度阈值", &t.threshold, 0, 255, 1, "%.0f")
-		switchField(c, &t.invert, "反相")
+		choiceGrid(&t.dither, labels, 2)
+		sliderRow("亮度阈值", &t.threshold, 0, 255, 1, "%.0f")
+		switchField(&t.invert, "反相")
 	})
 
-	sectionCard(c, "黑白编码", func() {
-		switchField(c, &t.trueBit, "1-bit PNG")
-		if t.trueBit && !t.strict {
-			warnAlert(c, "1-bit 编码需要严格黑/白模式")
-		}
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "黑色")
-			col := colorOf(t.blackHex)
-			before := col
-			colorField(c, &col)
-			if col != before {
-				t.blackHex = hexOf(col)
-			}
+	sectionCard("黑白编码", func() {
+		switchField(&t.trueBit, "1-bit PNG")
+		myui.Show(func() bool { _ = a.panelRev(); return t.trueBit && !t.strict }, func() {
+			warnAlert("1-bit 编码需要严格黑/白模式")
 		})
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "白色")
-			col := colorOf(t.whiteHex)
-			before := col
-			colorField(c, &col)
-			if col != before {
-				t.whiteHex = hexOf(col)
-			}
+		myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+			label("黑色")
+			colorFieldOn(&blackCol, func(_ mygostyle.Color, h string) { t.blackHex = h })
+		})
+		myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+			label("白色")
+			colorFieldOn(&whiteCol, func(_ mygostyle.Color, h string) { t.whiteHex = h })
 		})
 	})
 
-	sectionCard(c, "透明合成与输出", func() {
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "透明像素先合成到")
-			col := colorOf(t.bgHex)
-			before := col
-			colorField(c, &col)
-			if col != before {
-				t.bgHex = hexOf(col)
-			}
+	sectionCard("透明合成与输出", func() {
+		myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+			label("透明像素先合成到")
+			colorFieldOn(&bgCol, func(_ mygostyle.Color, h string) { t.bgHex = h })
 		})
-		segmented(c, &t.format, []string{"png", "gif", "webp"})
-		if t.trueBit && t.format != 0 {
-			warnAlert(c, "1-bit 编码只能写 PNG")
-		}
+		myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+			label("锐利放大倍率（像素分享）")
+			segmented(&t.exportScale, []string{"1×", "2×", "4×", "8×"})
+		})
+		segmented(&t.format, []string{"png", "gif", "webp"})
+		myui.Show(func() bool { _ = a.panelRev(); return t.trueBit && t.format != 0 }, func() {
+			warnAlert("1-bit 编码只能写 PNG")
+		})
 	})
 }
 
@@ -2479,13 +3024,17 @@ func (t *PixelTool) PreviewCaption(a *App) string {
 func (t *PixelTool) request() engine.PixelRequest {
 	t.ensure()
 	fitModes := []string{"cover", "contain", "stretch"}
+	palKeys := []string{"", "gameboy", "pico8", "eink3"}
+	scales := []int{1, 2, 4, 8}
 	return engine.PixelRequest{
 		Width: int(t.width), Height: int(t.height), FitMode: fitModes[t.fit%3],
 		Colors: t.colors, Gray: t.gray, StrictBlackWhite: t.strict,
 		Black: t.blackHex, White: t.whiteHex, TrueBitDepth: t.trueBit,
-		Dither:   engine.DitherModes[t.dither%len(engine.DitherModes)],
-		Strength: t.strength, Threshold: int(t.threshold), Invert: t.invert,
-		Background: t.bgHex,
+		Dither:        engine.DitherModes[t.dither%len(engine.DitherModes)],
+		Strength:      t.strength, Threshold: int(t.threshold), Invert: t.invert,
+		Background:    t.bgHex,
+		PalettePreset: palKeys[t.palettePreset%len(palKeys)],
+		ExportScale:   scales[t.exportScale%len(scales)],
 	}
 }
 
@@ -2522,19 +3071,21 @@ type EmoteTool struct {
 	center      string
 	font        string
 	size        float64
-	color       myui.Color
+	color       mygostyle.Color
 	colorHex    string
 	stroke      float64
-	strokeCol   myui.Color
+	strokeCol   mygostyle.Color
 	strokeHex   string
 	shadow      bool
-	bubble      myui.Color
-	bubbleHex   string
-	start       float64
-	end         float64
-	applyLoop   bool
-	loop        float64
-	format      int
+	bubble        mygostyle.Color
+	bubbleHex     string
+	stickerBorder float64
+	platformSize  int // 0=原尺寸, 1=微信240, 2=Telegram512, 3=Discord320
+	start         float64
+	end           float64
+	applyLoop     bool
+	loop          float64
+	format        int
 }
 
 func (t *EmoteTool) ID() string      { return ToolEmote }
@@ -2544,7 +3095,12 @@ func (t *EmoteTool) Icon() *myui.SVG { return lucide.SmilePlus() }
 var emoteTemplates = []struct {
 	Label string
 	Key   string
-}{{"上下字幕", engine.EmoteTopBottom}, {"居中大字", engine.EmoteCenter}, {"对话气泡", engine.EmoteBubble}}
+}{
+	{"上下字幕", engine.EmoteTopBottom},
+	{"居中大字", engine.EmoteCenter},
+	{"对话气泡", engine.EmoteBubble},
+	{"白边配文", engine.EmoteTopBar},
+}
 
 func (t *EmoteTool) ensure() {
 	if !t.initialised {
@@ -2569,95 +3125,113 @@ func (t *EmoteTool) ensure() {
 	}
 }
 
-func (t *EmoteTool) Panel(c *myui.Context, a *App) {
+func (t *EmoteTool) Panel(a *App) {
 	t.ensure()
-	sectionCard(c, "模板", func() {
+	scope := activeControlScope
+	templateSig := myui.NewSignal(t.template)
+	myui.Watch(func() int { return a.panelRev() }, func(_, _ int) {
+		t.bubbleHex = hexOf(t.bubble)
+		t.colorHex = hexOf(t.color)
+		t.strokeHex = hexOf(t.strokeCol)
+	})
+	sectionCard("模板", func() {
 		labels := make([]string, 0, len(emoteTemplates))
 		for _, tpl := range emoteTemplates {
 			labels = append(labels, tpl.Label)
 		}
-		segmented(c, &t.template, labels)
-		key := emoteTemplates[t.template%len(emoteTemplates)].Key
-		switch key {
-		case engine.EmoteTopBottom:
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "上字幕")
-				textField(c, &t.top, "可选")
-			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "下字幕")
-				textField(c, &t.bottom, "可选")
-			})
-		case engine.EmoteCenter:
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "居中文字")
-				textField(c, &t.center, "输入文字")
-			})
-		case engine.EmoteBubble:
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "气泡文字")
-				textField(c, &t.center, "输入台词")
-			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "气泡底色")
-				before := t.bubble
-				colorField(c, &t.bubble)
-				if t.bubble != before {
-					t.bubbleHex = hexOf(t.bubble)
-				}
-			})
-		}
-	})
-
-	sectionCard(c, "文字样式", func() {
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "字体")
-			selectField(c, &t.font, fontOptions())
+		segmentedOn(&t.template, labels, func(v int) {
+			templateSig.Set(v)
 		})
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "填充色")
-			before := t.color
-			colorField(c, &t.color)
-			if t.color != before {
-				t.colorHex = hexOf(t.color)
+		myui.DynamicOn(templateSig.Get, func(idx int) {
+			restore := beginControlScope(scope)
+			defer restore()
+			key := emoteTemplates[idx%len(emoteTemplates)].Key
+			switch key {
+			case engine.EmoteTopBottom:
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("上字幕")
+					textField(&t.top, "可选")
+				})
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("下字幕")
+					textField(&t.bottom, "可选")
+				})
+			case engine.EmoteCenter:
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("居中文字")
+					textField(&t.center, "输入文字")
+				})
+			case engine.EmoteBubble:
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("气泡文字")
+					textField(&t.center, "输入台词")
+				})
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("气泡底色")
+					colorFieldOn(&t.bubble, func(_ mygostyle.Color, h string) { t.bubbleHex = h })
+				})
+			case engine.EmoteTopBar:
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("顶部配文")
+					textField(&t.top, "输入顶部配文")
+				})
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("顶栏底色")
+					colorFieldOn(&t.bubble, func(_ mygostyle.Color, h string) { t.bubbleHex = h })
+				})
 			}
 		})
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "描边色")
-			before := t.strokeCol
-			colorField(c, &t.strokeCol)
-			if t.strokeCol != before {
-				t.strokeHex = hexOf(t.strokeCol)
-			}
-		})
-		sliderRow(c, "描边", &t.stroke, 0, 20, 1, "%.0f")
-		switchField(c, &t.shadow, "投影")
 	})
 
-	sectionCard(c, "动图帧区间", func() {
-		grid2(c, func() {
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "起始帧（0 = 第一帧）")
-				numberField(c, &t.start, 0, 9999, 1, "0")
+	sectionCard("文字与贴纸样式", func() {
+		myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+			label("字体")
+			selectField(&t.font, fontOptions())
+		})
+		sliderRow("字号（0 = 自动）", &t.size, 0, 140, 2, "%.0f")
+		myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+			label("填充色")
+			colorFieldOn(&t.color, func(_ mygostyle.Color, h string) { t.colorHex = h })
+		})
+		myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+			label("描边色")
+			colorFieldOn(&t.strokeCol, func(_ mygostyle.Color, h string) { t.strokeHex = h })
+		})
+		sliderRow("文字描边", &t.stroke, 0, 20, 1, "%.0f")
+		sliderRow("透明主体贴纸白边", &t.stickerBorder, 0, 24, 1, "%.0f px")
+		switchField(&t.shadow, "投影")
+	})
+
+	sectionCard("动图帧区间", func() {
+		grid2(func() {
+			myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+				label("起始帧（0 = 第一帧）")
+				numberField(&t.start, 0, 9999, 1, "0")
 			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "结束帧（0 = 末帧）")
-				numberField(c, &t.end, 0, 9999, 1, "0")
+			myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+				label("结束帧（0 = 末帧）")
+				numberField(&t.end, 0, 9999, 1, "0")
 			})
 		})
-		switchField(c, &t.applyLoop, "设置循环次数")
-		if t.applyLoop {
-			revealBlock(c, "emote-loop", func() {
-				myui.Column(c).Gap(5).Children(func() {
-					label(c, "循环次数（0 = 无限）")
-					numberField(c, &t.loop, 0, 100, 1, "0")
+		switchField(&t.applyLoop, "设置循环次数")
+		myui.Show(func() bool { _ = a.panelRev(); return t.applyLoop }, func() {
+			restore := beginControlScope(scope)
+			defer restore()
+			revealBlock("emote-loop", func() {
+				myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+					label("循环次数（0 = 无限）")
+					numberField(&t.loop, 0, 100, 1, "0")
 				})
 			})
-		}
+		})
 	})
 
-	sectionCard(c, "输出", func() {
-		segmented(c, &t.format, []string{"gif", "apng", "webp"})
+	sectionCard("尺寸与输出", func() {
+		myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+			label("平台规格")
+			segmented(&t.platformSize, []string{"原尺寸", "微信 240", "TG 512", "DC 320"})
+		})
+		segmented(&t.format, []string{"gif", "apng", "webp", "png", "jpg"})
 	})
 }
 
@@ -2667,20 +3241,23 @@ func (t *EmoteTool) PreviewCaption(a *App) string {
 
 func (t *EmoteTool) request() engine.EmoteRequest {
 	t.ensure()
+	maxSides := []int{0, 240, 512, 320}
 	return engine.EmoteRequest{
 		Template: emoteTemplates[t.template%len(emoteTemplates)].Key,
 		TopText:  t.top, BottomText: t.bottom, CenterText: t.center,
 		Font: t.font, FontSize: int(t.size), Color: t.colorHex,
 		Stroke: int(t.stroke), StrokeColor: t.strokeHex, Shadow: t.shadow,
-		BubbleColor: t.bubbleHex,
-		FrameStart:  int(t.start), FrameEnd: int(t.end),
+		BubbleColor:   t.bubbleHex,
+		StickerBorder: int(t.stickerBorder),
+		MaxSide:       maxSides[t.platformSize%len(maxSides)],
+		FrameStart:    int(t.start), FrameEnd: int(t.end),
 		Loop: int(t.loop), ApplyLoop: t.applyLoop,
 	}
 }
 
 func (t *EmoteTool) Run(a *App) {
 	req := t.request()
-	formats := []string{"gif", "apng", "webp"}
+	formats := []string{"gif", "apng", "webp", "png", "jpg"}
 	format := formats[t.format%len(formats)]
 	a.runOutputBatch("表情制作", func(index int, item batch.Item) (string, engine.Result) {
 		out, skipped := a.outputPathFor(item, "emote", extOf(format), index+1)
@@ -2709,7 +3286,7 @@ type UpscaleTool struct {
 	results                               sync.Map
 	runState                              upscaleRunState
 	resultPreview                         studioJob[upscalePair]
-	comparisonHandle                      myui.Handle
+	comparisonHandle                      myui.Element
 	comparisonPath                        string
 	zoom, split, centerX, centerY         float64
 	draggingComparison, panningComparison bool
@@ -2767,78 +3344,125 @@ func (t *UpscaleTool) ensure() {
 	}
 }
 
-func (t *UpscaleTool) Panel(c *myui.Context, a *App) {
+func (t *UpscaleTool) Panel(a *App) {
 	t.ensure()
+	a.ensureSignals()
 	t.loadPreferences(a)
 	t.applyClipboard(a)
 	t.applyModelDownload(a)
-	t.models = a.Settings.AIModelsDir
-	if t.downloadModel == "" {
-		t.downloadModel = upscale.UpscaylModels()[0].Name
-	}
-	t.engine = upscale.EnginePathForModel(t.models, upscale.UpscaylModels()[0])
-	st := styles(c)
-	if !t.detected {
-		t.detected = true
-		t.probeVersion++
-	}
-	enginePath, modelsRoot := t.engine, t.models
-	env, probing, _ := t.probe.request(a, fmt.Sprintf("%d/%s/%s", t.probeVersion, enginePath, modelsRoot),
-		func(ctx context.Context) (upscale.Environment, error) {
-			return upscale.DetectContext(ctx, enginePath, modelsRoot), nil
-		})
-	t.busy = probing
-	if !probing {
-		t.env = env
-	}
-	t.downloadPanel(c, a, st)
+	st := styles()
+	scope := activeControlScope
 
-	sectionCard(c, "放大尺寸", func() {
-		switchField(c, &t.double, "双重放大（推理两次）")
-		switchField(c, &t.useCustomWidth, "按输出宽度")
-		if !t.useCustomWidth || t.double {
-			factor := float64(t.scale)
-			caption := "放大倍率"
-			if t.double && t.useCustomWidth {
-				caption = "首轮倍率"
-			} else if t.double {
-				caption = "每轮倍率"
-			}
-			sliderRow(c, caption, &factor, 1, 16, 1, "%.0f×")
+	runProbe := func() {
+		t.models = a.Settings.AIModelsDir
+		if t.downloadModel == "" {
+			t.downloadModel = upscale.UpscaylModels()[0].Name
+		}
+		t.engine = upscale.EnginePathForModel(t.models, upscale.UpscaylModels()[0])
+		if !t.detected {
+			t.detected = true
+			t.probeVersion++
+		}
+		enginePath, modelsRoot := t.engine, t.models
+		env, probing, _ := t.probe.request(a, fmt.Sprintf("%d/%s/%s", t.probeVersion, enginePath, modelsRoot),
+			func(ctx context.Context) (upscale.Environment, error) {
+				return upscale.DetectContext(ctx, enginePath, modelsRoot), nil
+			})
+		t.busy = probing
+		if !probing {
+			t.env = env
+		}
+	}
+	runProbe()
+	myui.Watch(func() uint64 { return t.clipboardImport.changed() }, func(_, _ uint64) {
+		t.applyClipboard(a)
+	})
+	myui.Watch(func() uint64 { return t.modelDownload.changed() }, func(_, _ uint64) {
+		t.applyModelDownload(a)
+		runProbe()
+	})
+	myui.Watch(func() uint64 { return t.modelImport.changed() }, func(_, _ uint64) {
+		runProbe()
+	})
+	myui.Watch(func() uint64 { return t.probe.changed() }, func(_, _ uint64) {
+		runProbe()
+	})
+	myui.Watch(func() int { return a.settingsRevSig.Get() }, func(_, _ int) {
+		runProbe()
+	})
+
+	t.downloadPanel(a, st)
+
+	sectionCard("放大尺寸", func() {
+		switchField(&t.double, "双重放大（推理两次）")
+		switchField(&t.useCustomWidth, "按输出宽度")
+		type scaleMode struct {
+			custom bool
+			dbl    bool
+		}
+		factor := float64(t.scale)
+		if scope != nil {
+			scope.addSyncer(func() {
+				factor = float64(t.scale)
+			})
+		}
+		myui.Watch(func() int { return a.panelRev() }, func(_, _ int) {
 			t.scale = int(factor)
-		}
-		if t.useCustomWidth {
-			if t.customWidth < 1 {
-				t.customWidth = 1920
+			t.persistPreferences(a)
+		})
+		myui.DynamicOn(func() scaleMode {
+			_ = a.panelRev()
+			return scaleMode{custom: t.useCustomWidth, dbl: t.double}
+		}, func(m scaleMode) {
+			restore := beginControlScope(scope)
+			defer restore()
+			if !m.custom || m.dbl {
+				caption := "放大倍率"
+				if m.dbl && m.custom {
+					caption = "首轮倍率"
+				} else if m.dbl {
+					caption = "每轮倍率"
+				}
+				sliderRow(caption, &factor, 1, 16, 1, "%.0f×")
 			}
-			label(c, "输出宽度（px）")
-			numberField(c, &t.customWidth, 1, 16000, 1, "1920")
-		}
-		if path := a.selectedPreviewPath(); path != "" {
-			for _, item := range a.Session.Snapshot() {
-				if item.Path != path || item.Width <= 0 || item.Height <= 0 {
-					continue
+			if m.custom {
+				if t.customWidth < 1 {
+					t.customWidth = 1920
 				}
-				customWidth := 0
-				if t.useCustomWidth {
-					customWidth = int(t.customWidth)
-				}
-				width, height, err := upscale.ExpectedOutputSize(item.Width, item.Height, t.scale, customWidth, t.double)
-				if err != nil {
-					warnAlert(c, "当前图片的输出尺寸超限，请降低倍率或宽度")
-				} else {
-					metricRow(c, st, "选中图片预计输出", fmt.Sprintf("%d × %d px", width, height))
-				}
-				break
+				label("输出宽度（px）")
+				numberField(&t.customWidth, 1, 16000, 1, "1920")
 			}
-		}
+		})
+		myui.Dynamic(func() {
+			_ = a.panelRev()
+			_ = a.previewPathSig.Get()
+			_ = a.itemsRevSig.Get()
+			if path := a.selectedPreviewPath(); path != "" {
+				for _, item := range a.Session.Snapshot() {
+					if item.Path != path || item.Width <= 0 || item.Height <= 0 {
+						continue
+					}
+					customWidth := 0
+					if t.useCustomWidth {
+						customWidth = int(t.customWidth)
+					}
+					width, height, err := upscale.ExpectedOutputSize(item.Width, item.Height, t.scale, customWidth, t.double)
+					if err != nil {
+						warnAlert("当前图片的输出尺寸超限，请降低倍率或宽度")
+					} else {
+						metricRow(st, "选中图片预计输出", fmt.Sprintf("%d × %d px", width, height))
+					}
+					break
+				}
+			}
+		})
 	})
 
-	sectionCard(c, "输出", func() {
-		segmented(c, &t.format, []string{"png", "jpg", "webp"})
-		sliderRow(c, "压缩", &t.compression, 0, 100, 1, "%.0f%%")
+	sectionCard("输出", func() {
+		segmented(&t.format, []string{"png", "jpg", "webp"})
+		sliderRow("压缩", &t.compression, 0, 100, 1, "%.0f%%")
 	})
-	t.advancedPanel(c, a, st)
+	t.advancedPanel(a, st)
 	t.persistPreferences(a)
 }
 

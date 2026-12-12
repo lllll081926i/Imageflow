@@ -4,6 +4,7 @@ import (
 	"image"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 )
 
@@ -13,12 +14,12 @@ import (
 func TestSegmentedPillContrast(t *testing.T) {
 	for _, dark := range []bool{false, true} {
 		selected := 1
-		view := func(c *myui.Context) {
-			applyBrandThemeForTest(c, dark)
-			st := styles(c)
-			myui.Column(c).Fill().Padding(20).Background(st.Card).Children(func() {
-				myui.Column(c).Width(320).Children(func() {
-					segmented(c, &selected, []string{"JPG", "PNG", "WebP"})
+		view := func() {
+			applyBrandThemeForTest(dark)
+			st := styles()
+			myui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(20), s.Background(st.Card)).Children(func() {
+				myui.Column().Style(s.Width(320)).Children(func() {
+					segmented(&selected, []string{"JPG", "PNG", "WebP"})
 				})
 			})
 		}
@@ -35,7 +36,8 @@ func TestSegmentedPillContrast(t *testing.T) {
 }
 
 // applyBrandThemeForTest mirrors View's theme setup without a window.
-func applyBrandThemeForTest(c *myui.Context, dark bool) {
+func applyBrandThemeForTest(dark bool) {
+	c := myui.Current()
 	st := newStyle(dark)
 	base := myui.LightTheme()
 	if dark {
@@ -53,7 +55,7 @@ func applyBrandThemeForTest(c *myui.Context, dark bool) {
 	c.SetTheme(base)
 }
 
-func renderForTest(view func(c *myui.Context), w, h int) *image.RGBA {
+func renderForTest(view func(), w, h float32) *image.RGBA {
 	t := myui.NewTester(view, w, h)
 	t.Frame()
 	return t.Image()

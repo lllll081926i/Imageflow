@@ -29,7 +29,7 @@ func TestVideoFrameDelaysPreserveDuration(t *testing.T) {
 		for _, f := range anim.Frames {
 			total += f.Delay
 		}
-		got := time.Duration(total) * 10 * time.Millisecond
+		got := time.Duration(total) * time.Millisecond
 		want := time.Duration(info.Duration * float64(time.Second))
 		deviation := (float64(got) - float64(want)) / float64(want) * 100
 		fmt.Printf("%2d fps  %3d 帧  GIF 时长 %v  视频时长 %v  偏差 %+.1f%%  延迟序列 %v…\n",
@@ -62,20 +62,20 @@ func TestDelaySequenceRoundsToTimestamps(t *testing.T) {
 	}
 	hasNine := false
 	for _, f := range anim.Frames {
-		if f.Delay == 9 {
+		if f.Delay == 90 {
 			hasNine = true
 			break
 		}
 	}
 	if !hasNine {
-		t.Fatal("12 fps 的延迟序列全是 8 cs：按时间戳取整没有生效")
+		t.Fatal("12 fps 的延迟序列全是 80 ms：按时间戳取整没有生效")
 	}
 }
 
 // TestSameFPSHasNoJitter 固定：目标帧率等于源帧率时一帧对一帧，延迟不抖。
 //
 // 源视频的解码时间戳间隔是 60/70 ms 交替（平均 66.7）。若严格要求 at >= 网格，
-// 略早于网格的帧会被跳过、下一帧再补上，延迟出现 6,14,6,14 的抖动。
+// 略早于网格的帧会被跳过、下一帧再补上，延迟出现 60,140,60,140 的抖动。
 func TestSameFPSHasNoJitter(t *testing.T) {
 	anim, err := LoadAnimationContext(context.Background(), testVideo(t), 15)
 	if err != nil {
@@ -89,10 +89,10 @@ func TestSameFPSHasNoJitter(t *testing.T) {
 	if len(anim.Frames) != info.Frames {
 		t.Fatalf("15 fps 应收满 %d 帧，实得 %d", info.Frames, len(anim.Frames))
 	}
-	// 相邻延迟之差不得超过 2 cs（6,7,6,7 可以，6,14,6,14 不行）。
+	// 相邻延迟之差不得超过 20 ms（60,70,60,70 可以，60,140,60,140 不行）。
 	for i := 1; i < len(anim.Frames); i++ {
 		gap := anim.Frames[i].Delay - anim.Frames[i-1].Delay
-		if gap > 2 || gap < -2 {
+		if gap > 20 || gap < -20 {
 			t.Fatalf("第 %d 帧延迟 %d → %d，抖动过大", i-1, anim.Frames[i-1].Delay, anim.Frames[i].Delay)
 		}
 	}

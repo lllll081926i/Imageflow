@@ -94,16 +94,16 @@ func TestReleaseSettingsScrollAndSave(t *testing.T) {
 	for _, width := range []int{960, 1440} {
 		app := newTestApp(t)
 		app.ShowSettings = true
-		tester := myui.NewTester(app.View, width, 620)
+		tester := myui.NewTester(app.View, float32(width), 620)
 		clicked := false
 		for attempt := 0; attempt < 20; attempt++ {
 			if control, found := tester.AccessByRole(myui.RoleSwitch, "后台运行"); found && !control.Offscreen && control.Bounds.Y > 68 && control.Bounds.Y+control.Bounds.H < 500 {
-				tester.ClickAt(control.Bounds.X+control.Bounds.W/2, control.Bounds.Y+control.Bounds.H/2)
+				tester.ClickAt(myui.Point{X: control.Bounds.X + control.Bounds.W/2, Y: control.Bounds.Y + control.Bounds.H/2})
 				tester.Frame()
 				clicked = true
 				break
 			}
-			tester.Scroll(float32(width-200), 300, 0, 180)
+			tester.Scroll(myui.Point{X: float32(width - 200), Y: 300}, 0, 180)
 			tester.Frame()
 		}
 		if !clicked || !app.Settings.BackgroundRunning {

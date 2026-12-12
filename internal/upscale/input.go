@@ -6,6 +6,8 @@ import (
 	"image/color"
 	"image/draw"
 	"os"
+	"runtime"
+	"sync"
 
 	"github.com/disintegration/imaging"
 	"github.com/lllll081926i/imageflow-go/internal/codec"
@@ -105,14 +107,41 @@ func restoreInputAlpha(ctx context.Context, rendered, source image.Image) (image
 		result = imaging.Clone(rendered)
 	}
 	rw, rh := result.Bounds().Dx(), result.Bounds().Dy()
-	for row := 0; row < rh; row++ {
+	workers := min(runtime.GOMAXPROCS(0), rh)
+	if workers <= 1 || rw*rh < 65536 {
+		for row := 0; row < rh; row++ {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+			dRow := result.Pix[row*result.Stride:]
+			aRow := resized.Pix[row*resized.Stride:]
+			for column := 0; column < rw; column++ {
+				dRow[column*4+3] = aRow[column]
+			}
+		}
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for wi := range workers {
+			y0 := wi * rh / workers
+			y1 := (wi + 1) * rh / workers
+			go func() {
+				defer wg.Done()
+				for row := y0; row < y1; row++ {
+					if ctx.Err() != nil {
+						return
+					}
+					dRow := result.Pix[row*result.Stride:]
+					aRow := resized.Pix[row*resized.Stride:]
+					for column := 0; column < rw; column++ {
+						dRow[column*4+3] = aRow[column]
+					}
+				}
+			}()
+		}
+		wg.Wait()
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
-		}
-		dRow := result.Pix[row*result.Stride:]
-		aRow := resized.Pix[row*resized.Stride:]
-		for column := 0; column < rw; column++ {
-			dRow[column*4+3] = aRow[column]
 		}
 	}
 	return result, true, nil

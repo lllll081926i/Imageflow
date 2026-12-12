@@ -207,48 +207,38 @@ func (a *App) railDragYOfOrdinal(ordinal int) float32 {
 
 // resetRailPress forgets a press that will not become a drag.
 func (a *App) resetRailPress() {
+	if a.railLongPressCancel != nil {
+		a.railLongPressCancel()
+		a.railLongPressCancel = nil
+	}
 	a.railPressTool = -1
 	a.railPressMoved = 0
 }
 
 // beginRailPress starts the long press for one row.
-//
-// No timestamp is taken here: an input handler sees the event outside a build, and
-// a Context's clock is only meaningful for the frame it belongs to. The first build
-// that sees the press stamps it instead (noticeRailLift).
-func (a *App) beginRailPress(c *myui.Context, tool int, evY float32) {
+func (a *App) beginRailPress(tool int, evY float32) {
+	c := myui.Current()
+	if a.railLongPressCancel != nil {
+		a.railLongPressCancel()
+		a.railLongPressCancel = nil
+	}
 	a.railPressTool = tool
-	a.railPressAt = time.Time{}
+	a.railPressAt = time.Now()
 	a.railPressMoved = 0
 	a.railPressGrabY = evY
-	// The pointer in list coordinates: the row's planned top plus its offset
-	// inside the row. The planned top comes from the same table the layout uses,
-	// so a group header between two rows is already accounted for.
 	a.railPressListY = a.railToolRowY(tool) + evY
-	// One frame has to arrive soon, so the press is stamped and, later, the long
-	// press is noticed without waiting for an unrelated event.
-	c.After(railLongPress)
+	a.railLongPressCancel = c.After(railLongPress, func() {
+		a.railLongPressCancel = nil
+		a.liftRailPress(tool)
+	})
 }
 
-// noticeRailLift turns a long enough press into a drag. It runs once per build of
-// the pressed row, which keeps the state on the UI thread: the scheduled frame is
-// only a wake-up.
-func (a *App) noticeRailLift(c *myui.Context, pressed bool) {
-	if a.railPressTool < 0 || a.railDragTool >= 0 {
+func (a *App) liftRailPress(tool int) {
+	if a.railPressTool != tool || a.railDragTool >= 0 {
 		return
 	}
-	if !pressed {
-		return
-	}
-	if a.railPressAt.IsZero() {
-		// The first build that sees the press stamps it.
-		a.railPressAt = c.Now()
-		c.After(railLongPress)
-		return
-	}
-	if c.Now().Sub(a.railPressAt) < railLongPress || a.railPressMoved > railLongPressSlop {
-		// Not long enough yet, or the pointer wandered: keep watching.
-		c.After(16 * time.Millisecond)
+	if a.railPressMoved > railLongPressSlop {
+		a.resetRailPress()
 		return
 	}
 	pos := a.railToolOrdinal(a.railPressTool)
@@ -261,6 +251,22 @@ func (a *App) noticeRailLift(c *myui.Context, pressed bool) {
 	a.railDragPos = pos
 	a.railDragTo = pos
 	a.railDragY = a.railDragYOfOrdinal(pos)
+	a.bumpRailDrag()
+}
+
+// noticeRailLift remains for immediate callers / tests to promote an elapsed press.
+func (a *App) noticeRailLift(pressed bool) {
+	if a.railPressTool < 0 || a.railDragTool >= 0 || !pressed {
+		return
+	}
+	if a.railPressAt.IsZero() {
+		a.railPressAt = time.Now()
+		return
+	}
+	if time.Since(a.railPressAt) < railLongPress || a.railPressMoved > railLongPressSlop {
+		return
+	}
+	a.liftRailPress(a.railPressTool)
 }
 
 // railDragTargetFromPointer turns the carried row's position into the visible slot

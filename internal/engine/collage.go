@@ -230,10 +230,7 @@ func RenderCollage(ctx context.Context, req CollageRequest) (image.Image, Result
 	}
 
 	placedCells := make([]image.Image, len(px))
-	workers := min(len(px), runtime.GOMAXPROCS(0))
-	if workers < 1 {
-		workers = 1
-	}
+	workers := min(len(px), min(4, max(1, runtime.GOMAXPROCS(0))))
 	var (
 		mu       sync.Mutex
 		firstRes Result

@@ -281,26 +281,84 @@ func maskRoundedCorners(dst *image.NRGBA, r float64, fill color.NRGBA) {
 	}
 }
 
-// boxBlur approximates a Gaussian blur via 3 separable passes with 2 ping-pong buffers.
+var (
+	blurScratchPool = sync.Pool{}
+	blurSumsPool    = sync.Pool{}
+)
+
+func getBlurBytes(n int) *[]byte {
+	if v := blurScratchPool.Get(); v != nil {
+		bp := v.(*[]byte)
+		if cap(*bp) >= n {
+			*bp = (*bp)[:n]
+			return bp
+		}
+	}
+	b := make([]byte, n)
+	return &b
+}
+
+func putBlurBytes(bp *[]byte) {
+	if bp == nil || cap(*bp) > 32<<20 {
+		return
+	}
+	blurScratchPool.Put(bp)
+}
+
+func getBlurSums(n int) *[]int {
+	if v := blurSumsPool.Get(); v != nil {
+		sp := v.(*[]int)
+		if cap(*sp) >= n {
+			s := (*sp)[:n]
+			clear(s)
+			*sp = s
+			return sp
+		}
+	}
+	s := make([]int, n)
+	return &s
+}
+
+func putBlurSums(sp *[]int) {
+	if sp == nil || cap(*sp) > 1<<20 {
+		return
+	}
+	blurSumsPool.Put(sp)
+}
+
+// boxBlur approximates a Gaussian blur via 3 separable passes with pooled scratch buffers.
 func boxBlur(src image.Image, radius int) *image.NRGBA {
-	cur := cloneNRGBA(src)
-	if cur == nil || radius < 1 {
-		return cur
+	if src == nil {
+		return nil
 	}
-	w, h := cur.Bounds().Dx(), cur.Bounds().Dy()
-	if w <= 0 || h <= 0 {
-		return cur
+	s := asNRGBA(src)
+	w, h := s.Bounds().Dx(), s.Bounds().Dy()
+	if w <= 0 || h <= 0 || radius < 1 {
+		return cloneNRGBA(s)
 	}
-	tmp := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for range 3 {
+	cur := image.NewNRGBA(image.Rect(0, 0, w, h))
+	tmpPtr := getBlurBytes(w * h * 4)
+	defer putBlurBytes(tmpPtr)
+	tmp := &image.NRGBA{Pix: *tmpPtr, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}
+	// Pass 1 reads directly from s, avoiding an extra full-image cloneNRGBA copy.
+	blurHoriz(s, tmp, radius, w, h)
+	blurVert(tmp, cur, radius, w, h)
+	for range 2 {
 		blurHoriz(cur, tmp, radius, w, h)
 		blurVert(tmp, cur, radius, w, h)
 	}
 	return cur
 }
 
+func divRecip24(span int) uint32 {
+	return (uint32(1)<<24 + uint32(span) - 1) / uint32(span)
+}
+
 func blurHoriz(src, dst *image.NRGBA, radius, w, h int) {
 	span := 2*radius + 1
+	useMul := span <= 16384
+	inv := divRecip24(span)
+	innerEnd := w - radius - 1
 	parallelRows(h, w*h, func(y0, y1 int) {
 		for y := y0; y < y1; y++ {
 			sRow := src.Pix[y*src.Stride:]
@@ -313,12 +371,63 @@ func blurHoriz(src, dst *image.NRGBA, radius, w, h int) {
 				sb += int(sRow[cx+2])
 				sa += int(sRow[cx+3])
 			}
+			if useMul && radius < innerEnd {
+				// Left border: x in [0, radius)
+				for x := 0; x < radius; x++ {
+					do := x * 4
+					dRow[do+0] = uint8((uint32(sr) * inv) >> 24)
+					dRow[do+1] = uint8((uint32(sg) * inv) >> 24)
+					dRow[do+2] = uint8((uint32(sb) * inv) >> 24)
+					dRow[do+3] = uint8((uint32(sa) * inv) >> 24)
+					ix := (x + radius + 1) * 4
+					sr += int(sRow[ix+0]) - int(sRow[0])
+					sg += int(sRow[ix+1]) - int(sRow[1])
+					sb += int(sRow[ix+2]) - int(sRow[2])
+					sa += int(sRow[ix+3]) - int(sRow[3])
+				}
+				// Interior: zero boundary checks
+				for x := radius; x < innerEnd; x++ {
+					do := x * 4
+					dRow[do+0] = uint8((uint32(sr) * inv) >> 24)
+					dRow[do+1] = uint8((uint32(sg) * inv) >> 24)
+					dRow[do+2] = uint8((uint32(sb) * inv) >> 24)
+					dRow[do+3] = uint8((uint32(sa) * inv) >> 24)
+					ox := (x - radius) * 4
+					ix := (x + radius + 1) * 4
+					sr += int(sRow[ix+0]) - int(sRow[ox+0])
+					sg += int(sRow[ix+1]) - int(sRow[ox+1])
+					sb += int(sRow[ix+2]) - int(sRow[ox+2])
+					sa += int(sRow[ix+3]) - int(sRow[ox+3])
+				}
+				// Right border: x in [innerEnd, w)
+				last := (w - 1) * 4
+				for x := innerEnd; x < w; x++ {
+					do := x * 4
+					dRow[do+0] = uint8((uint32(sr) * inv) >> 24)
+					dRow[do+1] = uint8((uint32(sg) * inv) >> 24)
+					dRow[do+2] = uint8((uint32(sb) * inv) >> 24)
+					dRow[do+3] = uint8((uint32(sa) * inv) >> 24)
+					ox := (x - radius) * 4
+					sr += int(sRow[last+0]) - int(sRow[ox+0])
+					sg += int(sRow[last+1]) - int(sRow[ox+1])
+					sb += int(sRow[last+2]) - int(sRow[ox+2])
+					sa += int(sRow[last+3]) - int(sRow[ox+3])
+				}
+				continue
+			}
 			for x := 0; x < w; x++ {
 				do := x * 4
-				dRow[do+0] = uint8(sr / span)
-				dRow[do+1] = uint8(sg / span)
-				dRow[do+2] = uint8(sb / span)
-				dRow[do+3] = uint8(sa / span)
+				if useMul {
+					dRow[do+0] = uint8((uint32(sr) * inv) >> 24)
+					dRow[do+1] = uint8((uint32(sg) * inv) >> 24)
+					dRow[do+2] = uint8((uint32(sb) * inv) >> 24)
+					dRow[do+3] = uint8((uint32(sa) * inv) >> 24)
+				} else {
+					dRow[do+0] = uint8(sr / span)
+					dRow[do+1] = uint8(sg / span)
+					dRow[do+2] = uint8(sb / span)
+					dRow[do+3] = uint8(sa / span)
+				}
 				ox := clamp(x-radius, 0, w-1) * 4
 				ix := clamp(x+radius+1, 0, w-1) * 4
 				sr += int(sRow[ix+0]) - int(sRow[ox+0])
@@ -360,40 +469,58 @@ func blurVertBand(src, dst *image.NRGBA, radius, w, h, x0, x1, span int) {
 	if bw <= 0 {
 		return
 	}
-	sums := make([]int, bw*4)
+	n := bw * 4
+	sp := getBlurSums(n)
+	defer putBlurSums(sp)
+	sums := *sp
+	useMul := span <= 16384
+	inv := divRecip24(span)
+	xOff := x0 * 4
 	for i := -radius; i <= radius; i++ {
 		sy := clamp(i, 0, h-1)
-		sRow := src.Pix[sy*src.Stride+x0*4:]
-		for j := 0; j < bw*4; j++ {
+		sRow := src.Pix[sy*src.Stride+xOff : sy*src.Stride+xOff+n]
+		for j := range n {
 			sums[j] += int(sRow[j])
 		}
 	}
 	for y := 0; y < h; y++ {
-		dRow := dst.Pix[y*dst.Stride+x0*4:]
-		for j := 0; j < bw*4; j++ {
-			dRow[j] = uint8(sums[j] / span)
-		}
+		dRow := dst.Pix[y*dst.Stride+xOff : y*dst.Stride+xOff+n]
 		oy := clamp(y-radius, 0, h-1)
 		iy := clamp(y+radius+1, 0, h-1)
-		outRow := src.Pix[oy*src.Stride+x0*4:]
-		inRow := src.Pix[iy*src.Stride+x0*4:]
-		for j := 0; j < bw*4; j++ {
-			sums[j] += int(inRow[j]) - int(outRow[j])
+		outRow := src.Pix[oy*src.Stride+xOff : oy*src.Stride+xOff+n]
+		inRow := src.Pix[iy*src.Stride+xOff : iy*src.Stride+xOff+n]
+		if useMul {
+			for j := range n {
+				s := sums[j]
+				dRow[j] = uint8((uint32(s) * inv) >> 24)
+				sums[j] = s + int(inRow[j]) - int(outRow[j])
+			}
+		} else {
+			for j := range n {
+				s := sums[j]
+				dRow[j] = uint8(s / span)
+				sums[j] = s + int(inRow[j]) - int(outRow[j])
+			}
 		}
 	}
 }
 
-// alphaBoxBlur blurs a single-channel mask in 3 separable passes using 2 buffers.
+// alphaBoxBlur blurs a single-channel mask in 3 separable passes using pooled scratch.
 func alphaBoxBlur(alpha []uint8, w, h, radius int) []uint8 {
 	if w <= 0 || h <= 0 || radius < 1 {
 		return alpha
 	}
-	cur := make([]uint8, w*h)
+	n := w * h
+	cur := make([]uint8, n)
 	copy(cur, alpha)
-	tmp := make([]uint8, w*h)
+	tmpPtr := getBlurBytes(n)
+	defer putBlurBytes(tmpPtr)
+	tmp := *tmpPtr
 	span := 2*radius + 1
+	useMul := span <= 16384
+	inv := divRecip24(span)
 	for range 3 {
-		parallelRows(h, w*h, func(y0, y1 int) {
+		parallelRows(h, n, func(y0, y1 int) {
 			for y := y0; y < y1; y++ {
 				sRow := cur[y*w:]
 				dRow := tmp[y*w:]
@@ -402,31 +529,72 @@ func alphaBoxBlur(alpha []uint8, w, h, radius int) []uint8 {
 					sum += int(sRow[clamp(i, 0, w-1)])
 				}
 				for x := 0; x < w; x++ {
-					dRow[x] = uint8(sum / span)
+					if useMul {
+						dRow[x] = uint8((uint32(sum) * inv) >> 24)
+					} else {
+						dRow[x] = uint8(sum / span)
+					}
 					sum += int(sRow[clamp(x+radius+1, 0, w-1)]) - int(sRow[clamp(x-radius, 0, w-1)])
 				}
 			}
 		})
-		sums := make([]int, w)
-		for i := -radius; i <= radius; i++ {
-			sRow := tmp[clamp(i, 0, h-1)*w:]
-			for x := 0; x < w; x++ {
-				sums[x] += int(sRow[x])
+		workers := runtime.GOMAXPROCS(0)
+		if workers <= 1 || n < 65536 || w < 16 {
+			alphaBlurVertBand(tmp, cur, radius, w, h, 0, w, span, useMul, inv)
+		} else {
+			if workers > w/4 {
+				workers = max(1, w/4)
 			}
-		}
-		for y := 0; y < h; y++ {
-			dRow := cur[y*w:]
-			for x := 0; x < w; x++ {
-				dRow[x] = uint8(sums[x] / span)
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for worker := range workers {
+				x0 := worker * w / workers
+				x1 := (worker + 1) * w / workers
+				go func() {
+					defer wg.Done()
+					alphaBlurVertBand(tmp, cur, radius, w, h, x0, x1, span, useMul, inv)
+				}()
 			}
-			outRow := tmp[clamp(y-radius, 0, h-1)*w:]
-			inRow := tmp[clamp(y+radius+1, 0, h-1)*w:]
-			for x := 0; x < w; x++ {
-				sums[x] += int(inRow[x]) - int(outRow[x])
-			}
+			wg.Wait()
 		}
 	}
 	return cur
+}
+
+func alphaBlurVertBand(src, dst []uint8, radius, w, h, x0, x1, span int, useMul bool, inv uint32) {
+	bw := x1 - x0
+	if bw <= 0 {
+		return
+	}
+	sp := getBlurSums(bw)
+	defer putBlurSums(sp)
+	sums := *sp
+	for i := -radius; i <= radius; i++ {
+		sRow := src[clamp(i, 0, h-1)*w+x0 : clamp(i, 0, h-1)*w+x1]
+		for j := range bw {
+			sums[j] += int(sRow[j])
+		}
+	}
+	for y := 0; y < h; y++ {
+		dRow := dst[y*w+x0 : y*w+x1]
+		oy := clamp(y-radius, 0, h-1)
+		iy := clamp(y+radius+1, 0, h-1)
+		outRow := src[oy*w+x0 : oy*w+x1]
+		inRow := src[iy*w+x0 : iy*w+x1]
+		if useMul {
+			for j := range bw {
+				s := sums[j]
+				dRow[j] = uint8((uint32(s) * inv) >> 24)
+				sums[j] = s + int(inRow[j]) - int(outRow[j])
+			}
+		} else {
+			for j := range bw {
+				s := sums[j]
+				dRow[j] = uint8(s / span)
+				sums[j] = s + int(inRow[j]) - int(outRow[j])
+			}
+		}
+	}
 }
 
 // drawAlphaShadow blurs a 1-channel mask (downscaled 2x when large) and
@@ -435,6 +603,17 @@ func drawAlphaShadow(dst *image.NRGBA, mask []uint8, mw, mh, ox, oy, radius int,
 	if dst == nil || mw <= 0 || mh <= 0 || opacity <= 0 {
 		return
 	}
+	// Zero-pad the mask on all sides so opaque rectangles blur softly outward instead of clamping to solid 255.
+	pad := min(max(1, radius)*3, 180)
+	pmw, pmh := mw+pad*2, mh+pad*2
+	padded := make([]uint8, pmw*pmh)
+	for y := 0; y < mh; y++ {
+		copy(padded[(y+pad)*pmw+pad:(y+pad)*pmw+pad+mw], mask[y*mw:y*mw+mw])
+	}
+	mask, mw, mh = padded, pmw, pmh
+	ox -= pad
+	oy -= pad
+
 	scale := 1
 	bw, bh, br := mw, mh, max(1, radius)
 	bMask := mask

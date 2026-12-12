@@ -3,6 +3,7 @@ package batch
 import (
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -340,6 +341,51 @@ func (s *Session) MergeSettings(base, edited settings.Settings) error {
 	return s.UpdateSettings(func(current *settings.Settings) {
 		mergeSettings(current, base, edited)
 	})
+}
+
+// Sort reorders the session's file list ("name", "size", "pixels", "reverse").
+func (s *Session) Sort(mode string) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	if len(s.Items) < 2 {
+		return
+	}
+	switch mode {
+	case "reverse":
+		for i, j := 0, len(s.Items)-1; i < j; i, j = i+1, j-1 {
+			s.Items[i], s.Items[j] = s.Items[j], s.Items[i]
+		}
+	case "size":
+		sort.SliceStable(s.Items, func(i, j int) bool { return s.Items[i].Size > s.Items[j].Size })
+	case "pixels":
+		sort.SliceStable(s.Items, func(i, j int) bool {
+			return s.Items[i].Width*s.Items[i].Height > s.Items[j].Width*s.Items[j].Height
+		})
+	default: // "name"
+		sort.SliceStable(s.Items, func(i, j int) bool {
+			return strings.ToLower(s.Items[i].Name) < strings.ToLower(s.Items[j].Name)
+		})
+	}
+	s.rebuildPathIndex()
+}
+
+// RemoveCompleted drops all items marked "ok" from the queue and returns the count removed.
+func (s *Session) RemoveCompleted() int {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	kept := s.Items[:0]
+	removed := 0
+	for _, it := range s.Items {
+		if it.Status == "ok" {
+			delete(s.itemsByID, it.id)
+			removed++
+			continue
+		}
+		kept = append(kept, it)
+	}
+	s.Items = kept
+	s.rebuildPathIndex()
+	return removed
 }
 
 // SettingsSnapshot copies the settings for a goroutine that is not the UI thread.

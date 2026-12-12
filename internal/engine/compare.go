@@ -3,7 +3,6 @@ package engine
 import (
 	"fmt"
 	"image"
-	"image/color"
 	"math"
 	"sync"
 )
@@ -237,10 +236,6 @@ func ssimWindowOK(a, b *image.NRGBA, ox, oy, ww, wh int) (float64, bool) {
 		return 0, false
 	}
 	return num / den, true
-}
-
-func lumaOf(c color.NRGBA) float64 {
-	return 0.299*float64(c.R) + 0.587*float64(c.G) + 0.114*float64(c.B)
 }
 
 func DiffImage(req CompareRequest, gain float64) (image.Image, CompareResult) {

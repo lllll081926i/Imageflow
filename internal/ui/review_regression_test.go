@@ -23,11 +23,14 @@ func TestClipboardCopyCommitsOnUIQueue(t *testing.T) {
 	app := newTestApp(t)
 	inputs := seedInputs(t, app, 1)
 	tool := useTool(t, app, "图片拼图").(*CollageTool)
-	var services myui.Services
-	tester := myui.NewTester(func(ctx *myui.Context) { services = ctx.Services() }, 64, 64)
+	var clipboard myui.Clipboard
+	tester := myui.NewTester(func() {
+		ctx := myui.Current()
+		clipboard = ctx.Clipboard()
+	}, 64, 64)
 	request := engine.CollageRequest{Cells: []engine.CollageCell{{Path: inputs[0]}}, LongEdge: 32, AspectW: 1, AspectH: 1}
 	queue := make(chan func(), 1)
-	tool.startCopy(app, request, services, func(callback func()) { queue <- callback })
+	tool.startCopy(app, request, clipboard, func(callback func()) { queue <- callback })
 	select {
 	case commit := <-queue:
 		if _, ok := tester.ClipboardData().Preferred(transfer.PNG); ok {

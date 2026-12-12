@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
+	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 
@@ -25,6 +27,8 @@ type ConvertTool struct {
 	height      float64
 	maintain    bool
 	keepMeta    bool
+	lossless    bool
+	svgScale    int // 0=1x, 1=2x, 2=3x, 3=4x
 	icoSizes    string
 	initialised bool
 }
@@ -59,9 +63,9 @@ func (t *ConvertTool) ensure() {
 // the settings page's 编解码能力 list cannot disagree with this menu.
 var convertFormats = capabilities.EncoderFormats()
 
-func (t *ConvertTool) Panel(c *myui.Context, a *App) {
+func (t *ConvertTool) Panel(a *App) {
 	t.ensure()
-	sectionCard(c, "输出格式", func() {
+	sectionCard("输出格式", func() {
 		labels := make([]string, len(convertFormats))
 		for i, f := range convertFormats {
 			labels[i] = strings.ToUpper(f)
@@ -69,45 +73,59 @@ func (t *ConvertTool) Panel(c *myui.Context, a *App) {
 				labels[i] = "WebP"
 			}
 		}
-		selected := indexOf(convertFormats, t.format)
-		choiceGrid(c, &selected, labels, 4)
-		if selected >= 0 && selected < len(convertFormats) {
-			t.format = convertFormats[selected]
-		}
-		if engine.QualityFormats[t.format] {
-			revealBlock(c, "convert-quality", func() {
-				sliderRow(c, "质量", &t.quality, 1, 100, 1, "%.0f")
-			})
-		}
-		if !capabilities.SupportsExt(t.format).Encode {
-			warnAlert(c, "当前格式不支持输出")
-		}
-		if t.format == "ico" {
-			revealBlock(c, "convert-ico", func() {
-				labeledText(c, "ICO 尺寸（逗号分隔）", &t.icoSizes, "16,32,48,256")
-			})
-		}
+		selected := max(0, indexOf(convertFormats, t.format))
+		choiceGridOn(&selected, labels, 4, func(i int) {
+			if i >= 0 && i < len(convertFormats) {
+				t.format = convertFormats[i]
+			}
+		})
+		myui.Dynamic(func() {
+			_ = a.panelRev()
+			if engine.QualityFormats[t.format] {
+				revealBlock("convert-quality", func() {
+					sliderRow("质量", &t.quality, 1, 100, 1, "%.0f")
+				})
+			}
+			if !capabilities.SupportsExt(t.format).Encode {
+				warnAlert("当前格式不支持输出")
+			}
+			if t.format == "ico" {
+				revealBlock("convert-ico", func() {
+					labeledText("ICO 尺寸（逗号分隔）", &t.icoSizes, "16,32,48,256")
+				})
+			}
+		})
 	})
 
-	sectionCard(c, "尺寸", func() {
-		selected := t.resize
-		segmented(c, &selected, []string{"不缩放", "百分比", "像素"})
-		t.resize = selected
-		switch t.resize {
-		case 1:
-			revealBlock(c, "convert-resize-percent", func() {
-				sliderRow(c, "缩放比例", &t.percent, 1, 500, 1, "%.0f%%")
-			})
-		case 2:
-			revealBlock(c, "convert-resize-pixels", func() {
-				numberPair(c, "宽度", &t.width, 0, 16000, 1, "高度", &t.height, 0, 16000, 1)
-				switchField(c, &t.maintain, "锁定宽高比")
-			})
-		}
+	sectionCard("尺寸", func() {
+		segmentedOn(&t.resize, []string{"不缩放", "百分比", "像素"}, nil)
+		myui.Dynamic(func() {
+			_ = a.panelRev()
+			switch t.resize {
+			case 1:
+				revealBlock("convert-resize-percent", func() {
+					sliderRow("缩放比例", &t.percent, 1, 500, 1, "%.0f%%")
+				})
+			case 2:
+				revealBlock("convert-resize-pixels", func() {
+					numberPair("宽度", &t.width, 0, 16000, 1, "高度", &t.height, 0, 16000, 1)
+					switchField(&t.maintain, "锁定宽高比")
+				})
+			}
+		})
 	})
 
-	sectionCard(c, "高级", func() {
-		switchField(c, &t.keepMeta, "保留 EXIF / XMP（JPG / PNG / WebP）")
+	sectionCard("高级", func() {
+		myui.Show(func() bool { _ = a.panelRev(); return t.format == "webp" }, func() {
+			revealBlock("convert-webp-lossless", func() {
+				switchField(&t.lossless, "WebP 无损编码")
+			})
+		})
+		myui.Column().Style(s.Gap(5)).Children(func() {
+			label("SVG 矢量高清倍率")
+			segmented(&t.svgScale, []string{"1×", "2×", "3×", "4×"})
+		})
+		switchField(&t.keepMeta, "保留 EXIF / XMP（JPG / PNG / WebP）")
 	})
 }
 
@@ -121,10 +139,10 @@ func (t *ConvertTool) PreviewCaption(a *App) string {
 
 func (t *ConvertTool) Run(a *App) {
 	t.ensure()
-	// 控件字段由 UI 线程每帧读写，而闭包在 worker goroutine 中运行；必须在启动
-	// goroutine 前把闭包会读到的 t.* 字段全部快照成局部值，否则会产生数据竞争。
 	format := t.format
-	quality, maintain, keepMeta := t.quality, t.maintain, t.keepMeta
+	quality, maintain, keepMeta, lossless := t.quality, t.maintain, t.keepMeta, t.lossless
+	svgScales := []float64{1, 2, 3, 4}
+	svgScale := svgScales[t.svgScale%len(svgScales)]
 	resize, percent, width, height := t.resize, t.percent, t.width, t.height
 	icoSizes := t.icoSizes
 	a.runFileBatch("转换", "convert", extOf(format), func(_ context.Context, _ int, item batch.Item, out string) engine.Result {
@@ -133,6 +151,8 @@ func (t *ConvertTool) Run(a *App) {
 			OutputPath:   out,
 			Format:       format,
 			Quality:      int(quality),
+			Lossless:     lossless && format == "webp",
+			SVGScale:     svgScale,
 			MaintainAR:   maintain,
 			KeepMetadata: keepMeta,
 		}
@@ -189,11 +209,13 @@ type ResizeTool struct {
 	mode      int
 	percent   float64
 	edge      float64
+	noUpscale bool
+	filter    int // 0=Lanczos, 1=CatmullRom, 2=双线性, 3=邻近像素
 	format    string
 	quality   float64
 	preset    string
 	fit       int
-	presetBG  myui.Color
+	presetBG  s.Color
 	presetHex string
 }
 
@@ -222,65 +244,86 @@ func (t *ResizeTool) ensure() {
 
 var presetFits = []string{"等比留白", "等比裁切", "拉伸填满"}
 
-func (t *ResizeTool) Panel(c *myui.Context, a *App) {
+func (t *ResizeTool) Panel(a *App) {
 	t.ensure()
-	sectionCard(c, "缩放方式", func() {
-		selected := t.mode
-		segmented(c, &selected, []string{"百分比", "长边", "短边", "多尺寸"})
-		t.mode = selected
-		switch selected {
-		case 0:
-			revealBlock(c, "resize-percent", func() {
-				sliderRow(c, "缩放比例", &t.percent, 1, 500, 1, "%.0f%%")
-			})
-		case 1, 2:
-			revealBlock(c, "resize-edge", func() {
-				labeledNumber(c, "目标边长（像素）", &t.edge, 16, 16000, 16, "1920")
-			})
-		case 3:
-			revealBlock(c, "resize-presets", func() {
-				sizes := engine.ParsePresetSizes(t.preset)
-				labeledField(c, "目标尺寸（多个用逗号分隔）", func() {
-					textFieldState(c, &t.preset, "1024x512, 256x128, 64x16", len(sizes) == 0)
+	sectionCard("缩放方式", func() {
+		segmentedOn(&t.mode, []string{"百分比", "长边", "短边", "多尺寸"}, nil)
+		myui.Dynamic(func() {
+			_ = a.panelRev()
+			switch t.mode {
+			case 0:
+				revealBlock("resize-percent", func() {
+					sliderRow("缩放比例", &t.percent, 1, 500, 1, "%.0f%%")
 				})
-				if len(sizes) == 0 {
-					warnAlert(c, "没有解析出有效尺寸")
-				} else {
-					myui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-						for _, size := range sizes {
-							statusPill(c, size.String(), styles(c).Brand)
+			case 1, 2:
+				revealBlock("resize-edge", func() {
+					labeledNumber("目标边长（像素）", &t.edge, 16, 16000, 16, "1920")
+				})
+			case 3:
+				revealBlock("resize-presets", func() {
+					sizes := engine.ParsePresetSizes(t.preset)
+					labeledField("目标尺寸（多个用逗号分隔）", func() {
+						textFieldState(&t.preset, "1024x512, 256x128, 64x16", len(sizes) == 0)
+					})
+					myui.Dynamic(func() {
+						_ = a.panelRev()
+						parsed := engine.ParsePresetSizes(t.preset)
+						if len(parsed) == 0 {
+							warnAlert("没有解析出有效尺寸")
+						} else {
+							myui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
+								for _, size := range parsed {
+									statusPill(size.String(), styles().Brand)
+								}
+							})
 						}
 					})
-				}
-				labeledSegmented(c, "图片与目标比例不一致时", &t.fit, presetFits)
-				if t.fit == 0 {
-					before := t.presetBG
-					hexColorField(c, "留白颜色", &t.presetBG)
-					if t.presetBG != before {
-						t.presetHex = hexOf(t.presetBG)
-					}
-				}
+					labeledSegmented("图片与目标比例不一致时", &t.fit, presetFits)
+					myui.Dynamic(func() {
+						_ = a.panelRev()
+						if t.fit == 0 {
+							before := t.presetBG
+							hexColorField("留白颜色", &t.presetBG)
+							myui.Watch(func() int { return a.panelRev() }, func(_, _ int) {
+								if t.presetBG != before {
+									before = t.presetBG
+									t.presetHex = hexOf(t.presetBG)
+								}
+							})
+						}
+					})
+				})
+			}
+		})
+		myui.Show(func() bool { _ = a.panelRev(); return t.mode != 3 }, func() {
+			revealBlock("resize-options", func() {
+				switchField(&t.noUpscale, "不放大原图（仅缩小超出目标的图片）")
+				labeledSegmented("插值算法", &t.filter, []string{"Lanczos", "Catmull", "双线性", "邻近像素"})
 			})
-		}
+		})
 	})
-	sectionCard(c, "输出", func() {
+	sectionCard("输出", func() {
 		opts := []string{"原格式", "jpg", "png", "webp", "avif"}
-		idx := 0
+		selected := 0
 		if t.format != "" {
-			idx = indexOf(opts, t.format)
+			selected = max(0, indexOf(opts, t.format))
 		}
-		selected := idx
-		segmented(c, &selected, opts)
-		if selected == 0 {
-			t.format = ""
-		} else if selected < len(opts) {
-			t.format = opts[selected]
-		}
-		if qualityRelevant(a, t.format) && !(t.mode == 3 && t.format == "") {
-			revealBlock(c, "resize-quality", func() {
-				sliderRow(c, "质量", &t.quality, 1, 100, 1, "%.0f")
-			})
-		}
+		segmentedOn(&selected, opts, func(i int) {
+			if i == 0 {
+				t.format = ""
+			} else if i < len(opts) {
+				t.format = opts[i]
+			}
+		})
+		myui.Dynamic(func() {
+			_ = a.panelRev()
+			_ = a.itemsRevSig.Get()
+			if qualityRelevant(a, t.format) && !(t.mode == 3 && t.format == "") {
+				revealBlock("resize-quality", func() {
+					sliderRow("质量", &t.quality, 1, 100, 1, "%.0f")
+				})
+			}
+		})
 	})
 }
 
@@ -326,6 +369,9 @@ func (t *ResizeTool) Run(a *App) {
 	}
 	format, quality := t.format, t.quality
 	percent, edge, modeVal := t.percent, t.edge, t.mode
+	noUpscale := t.noUpscale
+	filterNames := []string{"lanczos", "catmullrom", "linear", "nearest"}
+	filterName := filterNames[t.filter%len(filterNames)]
 	a.runOutputBatch("调整", func(index int, item batch.Item) (string, engine.Result) {
 		ext := extOf(format)
 		if format == "" {
@@ -357,6 +403,8 @@ func (t *ResizeTool) Run(a *App) {
 			Value:        value,
 			OutputFormat: format,
 			Quality:      int(quality),
+			NoUpscale:    noUpscale,
+			Filter:       filterName,
 		})
 	})
 }
@@ -384,27 +432,29 @@ func (t *GridTool) ensure() {
 	}
 }
 
-func (t *GridTool) Panel(c *myui.Context, a *App) {
+func (t *GridTool) Panel(a *App) {
 	t.ensure()
-	sectionCard(c, "切分", func() {
+	sectionCard("切分", func() {
 		// The ladder starts at 2×2, so the index is the grid size less two.
-		selected := t.grid - 2
-		if selected < 0 {
-			selected = 0
-		}
-		segmented(c, &selected, []string{"2×2", "3×3", "4×4", "5×5"})
-		t.grid = selected + 2
+		selected := max(0, t.grid-2)
+		segmentedOn(&selected, []string{"2×2", "3×3", "4×4", "5×5"}, func(i int) {
+			t.grid = i + 2
+		})
 	})
-	sectionCard(c, "输出", func() {
+	sectionCard("输出", func() {
 		opts := []string{"png", "jpg", "webp"}
-		selected := indexOf(opts, t.format)
-		segmented(c, &selected, opts)
-		if selected < len(opts) {
-			t.format = opts[selected]
-		}
-		if qualityRelevant(a, t.format) {
-			sliderRow(c, "质量", &t.quality, 1, 100, 1, "%.0f")
-		}
+		selected := max(0, indexOf(opts, t.format))
+		segmentedOn(&selected, opts, func(i int) {
+			if i >= 0 && i < len(opts) {
+				t.format = opts[i]
+			}
+		})
+		myui.Dynamic(func() {
+			_ = a.panelRev()
+			if qualityRelevant(a, t.format) {
+				sliderRow("质量", &t.quality, 1, 100, 1, "%.0f")
+			}
+		})
 	})
 }
 
@@ -455,35 +505,43 @@ func (t *LayoutTool) ensure() {
 	}
 }
 
-func (t *LayoutTool) Panel(c *myui.Context, a *App) {
+func (t *LayoutTool) Panel(a *App) {
 	t.ensure()
-	sectionCard(c, "网格", func() {
-		grid2(c, func() {
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "行")
+	sectionCard("网格", func() {
+		grid2(func() {
+			myui.Column().Style(s.Gap(5)).Children(func() {
+				label("行")
 				rf := float64(t.rows)
-				numberField(c, &rf, 1, 50, 1, "3")
-				t.rows = int(rf)
+				numberField(&rf, 1, 50, 1, "3")
+				myui.Watch(func() int { return a.panelRev() }, func(_, _ int) {
+					t.rows = int(rf)
+				})
 			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "列")
+			myui.Column().Style(s.Gap(5)).Children(func() {
+				label("列")
 				cf := float64(t.cols)
-				numberField(c, &cf, 1, 50, 1, "3")
-				t.cols = int(cf)
+				numberField(&cf, 1, 50, 1, "3")
+				myui.Watch(func() int { return a.panelRev() }, func(_, _ int) {
+					t.cols = int(cf)
+				})
 			})
 		})
-		switchField(c, &t.square, "先裁成正方形再切分")
+		switchField(&t.square, "先裁成正方形再切分")
 	})
-	sectionCard(c, "输出", func() {
+	sectionCard("输出", func() {
 		opts := []string{"png", "jpg", "webp"}
-		selected := indexOf(opts, t.format)
-		segmented(c, &selected, opts)
-		if selected < len(opts) {
-			t.format = opts[selected]
-		}
-		if qualityRelevant(a, t.format) {
-			sliderRow(c, "质量", &t.quality, 1, 100, 1, "%.0f")
-		}
+		selected := max(0, indexOf(opts, t.format))
+		segmentedOn(&selected, opts, func(i int) {
+			if i >= 0 && i < len(opts) {
+				t.format = opts[i]
+			}
+		})
+		myui.Dynamic(func() {
+			_ = a.panelRev()
+			if qualityRelevant(a, t.format) {
+				sliderRow("质量", &t.quality, 1, 100, 1, "%.0f")
+			}
+		})
 	})
 }
 
@@ -522,7 +580,7 @@ type StitchTool struct {
 	border     float64
 	format     string
 	quality    float64
-	argb       myui.Color
+	argb       s.Color
 	// initialised guards the border width: the slider offers 0 (no border), so
 	// writing the default whenever it read 0 stopped the user from turning the
 	// border off.
@@ -547,60 +605,67 @@ func (t *StitchTool) ensure() {
 	if t.background == "" {
 		t.background = "#FFFFFF"
 	}
-	if t.argb == (myui.Color{}) {
+	if t.argb == (s.Color{}) {
 		t.argb = colorOf(t.background)
 	}
 }
 
-func (t *StitchTool) Panel(c *myui.Context, a *App) {
+func (t *StitchTool) Panel(a *App) {
 	t.ensure()
-	sectionCard(c, "方向与尺寸", func() {
-		selected := t.vertical
-		segmented(c, &selected, []string{"竖向拼接", "横向拼接"})
-		t.vertical = selected
-		grid2(c, func() {
-			myui.Column(c).Gap(5).Children(func() {
-				if t.vertical == 0 {
-					label(c, "统一宽度（0 = 自动）")
-				} else {
-					label(c, "统一高度（0 = 自动）")
-				}
-				numberField(c, &t.target, 0, 16000, 16, "自动")
+	sectionCard("方向与尺寸", func() {
+		segmentedOn(&t.vertical, []string{"竖向拼接", "横向拼接"}, nil)
+		grid2(func() {
+			myui.Column().Style(s.Gap(5)).Children(func() {
+				myui.Text(func() string {
+					_ = a.panelRev()
+					if t.vertical == 0 {
+						return "统一宽度（0 = 自动）"
+					}
+					return "统一高度（0 = 自动）"
+				}).Style(s.FontSize(12), s.TextColor(styles().TextSub))
+				numberField(&t.target, 0, 16000, 16, "自动")
 			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "间距")
-				numberField(c, &t.gap, 0, 500, 1, "0")
+			myui.Column().Style(s.Gap(5)).Children(func() {
+				label("间距")
+				numberField(&t.gap, 0, 500, 1, "0")
 			})
 		})
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "背景色")
+		myui.Column().Style(s.Gap(5)).Children(func() {
+			label("背景色")
 			before := t.argb
-			colorField(c, &t.argb)
-			if t.argb != before {
-				t.background = hexOf(t.argb)
+			colorField(&t.argb)
+			myui.Watch(func() int { return a.panelRev() }, func(_, _ int) {
+				if t.argb != before {
+					before = t.argb
+					t.background = hexOf(t.argb)
+				}
+			})
+		})
+	})
+	sectionCard("边框", func() {
+		switchField(&t.borderMode, "单张图加边框")
+		myui.Show(func() bool { _ = a.panelRev(); return t.borderMode }, func() {
+			revealBlock("stitch-border", func() {
+				sliderRow("边框宽度", &t.border, 0, 200, 1, "%.0f px")
+			})
+		})
+	})
+	sectionCard("输出", func() {
+		opts := []string{"png", "jpg", "webp"}
+		selected := max(0, indexOf(opts, t.format))
+		segmentedOn(&selected, opts, func(i int) {
+			if i >= 0 && i < len(opts) {
+				t.format = opts[i]
 			}
 		})
-	})
-	sectionCard(c, "边框", func() {
-		switchField(c, &t.borderMode, "单张图加边框")
-		if t.borderMode {
-			revealBlock(c, "stitch-border", func() {
-				sliderRow(c, "边框宽度", &t.border, 0, 200, 1, "%.0f px")
-			})
-		}
-	})
-	sectionCard(c, "输出", func() {
-		opts := []string{"png", "jpg", "webp"}
-		selected := indexOf(opts, t.format)
-		segmented(c, &selected, opts)
-		if selected < len(opts) {
-			t.format = opts[selected]
-		}
-		if qualityRelevant(a, t.format) {
-			revealBlock(c, "stitch-quality", func() {
-				sliderRow(c, "质量", &t.quality, 1, 100, 1, "%.0f")
-			})
-		}
+		myui.Dynamic(func() {
+			_ = a.panelRev()
+			if qualityRelevant(a, t.format) {
+				revealBlock("stitch-quality", func() {
+					sliderRow("质量", &t.quality, 1, 100, 1, "%.0f")
+				})
+			}
+		})
 	})
 }
 
@@ -691,11 +756,16 @@ func (t *StitchTool) Run(a *App) {
 
 // WatermarkTool is the batch watermark page.
 type WatermarkTool struct {
+	wmType    int // 0=文字水印, 1=图片/SVG Logo
+	logoPath  string
+	logoScale float64
 	text      string
 	fontName  string
+	bold      bool
+	align     int // 0=左, 1=中, 2=右
 	sizeMode  int
 	fontSize  float64
-	color     myui.Color
+	color     s.Color
 	colorHex  string
 	opacity   float64
 	rotation  float64
@@ -705,7 +775,7 @@ type WatermarkTool struct {
 	tileGapX  float64
 	tileGapY  float64
 	stroke    float64
-	strokeCol myui.Color
+	strokeCol s.Color
 	strokeHex string
 	shadow    bool
 	quality   float64
@@ -740,13 +810,13 @@ func (t *WatermarkTool) ensure() {
 	if t.colorHex == "" {
 		t.colorHex = "#FFFFFF"
 	}
-	if t.color == (myui.Color{}) {
+	if t.color == (s.Color{}) {
 		t.color = colorOf(t.colorHex)
 	}
 	if t.strokeHex == "" {
 		t.strokeHex = "#000000"
 	}
-	if t.strokeCol == (myui.Color{}) {
+	if t.strokeCol == (s.Color{}) {
 		t.strokeCol = colorOf(t.strokeHex)
 	}
 	if t.quality == 0 {
@@ -758,6 +828,9 @@ func (t *WatermarkTool) ensure() {
 	if t.tileGapY == 0 {
 		t.tileGapY = 120
 	}
+	if t.logoScale == 0 {
+		t.logoScale = 18
+	}
 	if !t.initialised {
 		// Only the first frame seeds the margin: the slider offers 0, so writing
 		// the default whenever the value is 0 made flush-to-edge unreachable.
@@ -766,75 +839,89 @@ func (t *WatermarkTool) ensure() {
 	}
 }
 
-func (t *WatermarkTool) Panel(c *myui.Context, a *App) {
+func (t *WatermarkTool) Panel(a *App) {
 	t.ensure()
-	sectionCard(c, "文字", func() {
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "内容（支持换行）")
-			multiLine(c, &t.text, 3, 6, "输入水印文字")
-		})
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "字体")
-			selectField(c, &t.fontName, fontOptions())
-		})
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "字号模式")
-			selected := t.sizeMode
-			segmented(c, &selected, []string{"像素", "百分比"})
-			t.sizeMode = selected
-		})
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "字号")
-			numberField(c, &t.fontSize, 6, 512, 1, "32")
-		})
-	})
-
-	sectionCard(c, "样式", func() {
-		grid2(c, func() {
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "颜色")
-				before := t.color
-				colorField(c, &t.color)
-				if t.color != before {
-					t.colorHex = hexOf(t.color)
-				}
-			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "描边颜色")
-				before := t.strokeCol
-				colorField(c, &t.strokeCol)
-				if t.strokeCol != before {
-					t.strokeHex = hexOf(t.strokeCol)
-				}
-			})
-		})
-		sliderRow(c, "不透明度", &t.opacity, 1, 100, 1, "%.0f%%")
-		grid2(c, func() {
-			sliderRow(c, "旋转", &t.rotation, -180, 180, 1, "%.0f°")
-			sliderRow(c, "描边宽度", &t.stroke, 0, 20, 1, "%.0f")
-		})
-		switchField(c, &t.shadow, "投影")
-	})
-
-	sectionCard(c, "位置", func() {
-		anchorSectionRow(c, styles(c), t.position, func(position string) { t.position = position })
-		sliderRow(c, "边距", &t.margin, 0, 500, 1, "%.0f px")
-		switchField(c, &t.tiled, "平铺重复")
-		if t.tiled {
-			revealBlock(c, "watermark-tiled", func() {
-				grid2(c, func() {
-					sliderRow(c, "横向间隔", &t.tileGapX, 16, 600, 1, "%.0f")
-					sliderRow(c, "纵向间隔", &t.tileGapY, 16, 600, 1, "%.0f")
+	st := styles()
+	sectionCard("水印内容", func() {
+		segmented(&t.wmType, []string{"文字水印", "图片 / SVG Logo"})
+		myui.Show(func() bool { _ = a.panelRev(); return t.wmType == 1 }, func() {
+			revealBlock("wm-logo", func() {
+				myui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+					myui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+						textField(&t.logoPath, "选择 PNG / WebP / SVG Logo")
+					})
+					a.ghostButton(st, "选择", lucide.FolderOpen(), func() {
+						a.pickImageInto(&t.logoPath, func() { a.syncPanelControls(); a.bumpPanel() })
+					})
 				})
+				sliderRow("Logo 宽度占比", &t.logoScale, 4, 80, 1, "%.0f%%")
+			})
+		})
+		myui.Show(func() bool { _ = a.panelRev(); return t.wmType == 0 }, func() {
+			revealBlock("wm-text", func() {
+				myui.Column().Style(s.Gap(5)).Children(func() {
+					label("内容（支持 {filename} {date} {dims} {index}）")
+					multiLine(&t.text, 3, 6, "输入水印文字")
+				})
+				myui.Column().Style(s.Gap(5)).Children(func() {
+					label("字体")
+					selectField(&t.fontName, fontOptions())
+				})
+				switchField(&t.bold, "加粗文字")
+				labeledSegmented("多行对齐", &t.align, []string{"左齐", "中齐", "右齐"})
+				myui.Column().Style(s.Gap(5)).Children(func() {
+					label("字号模式")
+					segmentedOn(&t.sizeMode, []string{"像素", "百分比"}, nil)
+				})
+				myui.Column().Style(s.Gap(5)).Children(func() {
+					label("字号")
+					numberField(&t.fontSize, 6, 512, 1, "32")
+				})
+			})
+		})
+	})
+
+	sectionCard("样式", func() {
+		grid2(func() {
+			myui.Column().Style(s.Gap(5)).Children(func() {
+				label("颜色")
+				colorFieldOn(&t.color, func(_ s.Color, h string) { t.colorHex = h })
+			})
+			myui.Column().Style(s.Gap(5)).Children(func() {
+				label("描边颜色")
+				colorFieldOn(&t.strokeCol, func(_ s.Color, h string) { t.strokeHex = h })
+			})
+		})
+		sliderRow("不透明度", &t.opacity, 1, 100, 1, "%.0f%%")
+		grid2(func() {
+			sliderRow("旋转", &t.rotation, -180, 180, 1, "%.0f°")
+			sliderRow("描边宽度", &t.stroke, 0, 20, 1, "%.0f")
+		})
+		switchField(&t.shadow, "投影")
+	})
+
+	sectionCard("位置", func() {
+		anchorSectionRow(styles(), t.position, func(position string) { t.position = position })
+		sliderRow("边距", &t.margin, 0, 500, 1, "%.0f px")
+		switchField(&t.tiled, "平铺重复")
+		myui.Show(func() bool { _ = a.panelRev(); return t.tiled }, func() {
+			revealBlock("watermark-tiled", func() {
+				grid2(func() {
+					sliderRow("横向间隔", &t.tileGapX, 16, 600, 1, "%.0f")
+					sliderRow("纵向间隔", &t.tileGapY, 16, 600, 1, "%.0f")
+				})
+			})
+		})
+	})
+
+	myui.Dynamic(func() {
+		_ = a.itemsRevSig.Get()
+		if qualityRelevant(a, "") {
+			sectionCard("输出", func() {
+				sliderRow("质量", &t.quality, 1, 100, 1, "%.0f")
 			})
 		}
 	})
-
-	if qualityRelevant(a, "") {
-		sectionCard(c, "输出", func() {
-			sliderRow(c, "质量", &t.quality, 1, 100, 1, "%.0f")
-		})
-	}
 }
 
 func positionGlyph(p string) string {
@@ -867,33 +954,57 @@ func anchorPosition(index int) string {
 	return engine.CropAnchors[index]
 }
 
-func anchorPicker(c *myui.Context, selected string, onSelect func(string)) {
-	st := styles(c)
+func anchorPicker(selected string, onSelect func(string)) {
+	st := styles()
 	names := []string{"左上", "上中", "右上", "左中", "居中", "右中", "左下", "下中", "右下"}
-	myui.Grid(c).Width(138).Columns(3).Gap(5).Children(func() {
-		for index, position := range engine.CropAnchors {
-			c.Key(position)
-			active := position == selected
-			button := myui.ButtonBase(c).FillWidth().Height(32).Radius(st.RadiusControl).
-				Label(names[index]).Tooltip(names[index]).Cursor(myui.CursorPointer).
-				FocusRingColor(st.Brand).Transition(motion(springTap))
-			color := st.TextSub
-			switch {
-			case active:
-				button.Gradient(st.Brand, st.BrandGradientTo, 90).
-					Shadow(0, 2, 6, 0, st.BrandGlow)
-				color = myui.RGB(255, 255, 255)
-			case button.Hovered():
-				button.Background(st.CardHover).Border(1, st.Brand)
-				color = st.Text
-			default:
-				button.Background(st.Recessed).Border(1, st.Divider)
-			}
-			button = pressFeedback(button, button.Pressed(), 0.96)
-			button.Center().Children(func() {
-				myui.Text(c, positionGlyph(position)).FontSize(13).TextColor(color)
+	selSig := myui.NewSignal(selected)
+	notify := onScopeChanged()
+	myui.Box().Style(s.Width(138), s.Columns(s.Repeat(3, s.Fr(1))), s.Gap(5)).Children(func() {
+		for index, pos := range engine.CropAnchors {
+			position := pos
+			labelName := names[index]
+			button := myui.ButtonBase().Key(position).Style(
+				s.Width(s.Fill),
+				s.Height(32),
+				s.Radius(st.RadiusControl),
+				s.Cursor(s.CursorPointer),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				motionAttr(springTapAttr),
+				s.Pressed(s.Scale(0.96)),
+				s.Dynamic(func() s.Attr {
+					if selSig.Get() == position {
+						return s.Of(
+							myui.GradientFill(myui.LinearGradient{From: st.Brand, To: st.BrandGradientTo, Angle: 90}),
+							s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Spread: 0, Color: st.BrandGlow}),
+						)
+					}
+					return s.Of(
+						s.Background(st.Recessed),
+						s.BorderWidth(1),
+						s.BorderColor(st.Divider),
+						s.Hover(s.Background(st.CardHover), s.BorderColor(st.Brand)),
+					)
+				}),
+			).Label(labelName).Tooltip(labelName).FocusRingColor(st.Brand)
+			button.Children(func() {
+				myui.Text(positionGlyph(position)).Style(
+					s.FontSize(13),
+					s.TextColor(func() s.Color {
+						if selSig.Get() == position {
+							return s.RGB(255, 255, 255)
+						}
+						return st.TextSub
+					}),
+				)
 			})
-			button.OnClick(func() { onSelect(position) })
+			button.OnClick(func() {
+				selSig.Set(position)
+				if onSelect != nil {
+					onSelect(position)
+				}
+				notify()
+			})
 		}
 	})
 }
@@ -908,12 +1019,20 @@ func anchorLabel(pos string) string {
 	return "居中"
 }
 
-func anchorSectionRow(c *myui.Context, st style, selected string, onSelect func(string)) {
-	myui.Row(c).FillWidth().Gap(14).AlignItems(myui.Center).Children(func() {
-		anchorPicker(c, selected, onSelect)
-		myui.Column(c).Grow(1).Gap(6).AlignItems(myui.Start).Children(func() {
-			myui.Text(c, "对齐锚点").FontSize(11.5).TextColor(st.TextDim)
-			statusPill(c, anchorLabel(selected), st.Brand)
+func anchorSectionRow(st style, selected string, onSelect func(string)) {
+	selSig := myui.NewSignal(selected)
+	myui.Row().Style(s.Width(s.Fill), s.Gap(14), s.Align(s.Center)).Children(func() {
+		anchorPicker(selected, func(pos string) {
+			selSig.Set(pos)
+			if onSelect != nil {
+				onSelect(pos)
+			}
+		})
+		myui.Column().Style(s.Grow(1), s.Gap(6), s.Align(s.Start)).Children(func() {
+			myui.Text("对齐锚点").Style(s.FontSize(11.5), s.TextColor(st.TextDim))
+			myui.DynamicOn(selSig.Get, func(pos string) {
+				statusPill(anchorLabel(pos), st.Brand)
+			})
 		})
 	})
 }
@@ -938,6 +1057,7 @@ func (t *WatermarkTool) Run(a *App) {
 	}, func(_ context.Context, index int, item batch.Item, out string) engine.Result {
 		req := request
 		req.InputPath, req.OutputPath = item.Path, out
+		req.BatchIndex = index + 1
 		return engine.Watermark(req)
 	})
 }
@@ -947,12 +1067,22 @@ func (t *WatermarkTool) request() engine.WatermarkRequest {
 	if t.sizeMode == 1 {
 		sizeMode = "percent"
 	}
+	aligns := []string{"left", "center", "right"}
+	text := t.text
+	logoPath := ""
+	if t.wmType == 1 {
+		text = ""
+		logoPath = t.logoPath
+	}
 	return engine.WatermarkRequest{
-		Text: t.text, FontName: t.fontName, SizeMode: sizeMode,
+		Text: text, FontName: t.fontName, SizeMode: sizeMode,
 		FontSize: int(t.fontSize), Color: t.colorHex, Opacity: int(t.opacity),
 		Rotation: int(t.rotation), Position: t.position, Margin: int(t.margin),
 		Tiled: t.tiled, TileGapX: int(t.tileGapX), TileGapY: int(t.tileGapY),
-		StrokeWide: int(t.stroke), StrokeColr: t.strokeHex, Shadow: t.shadow, Quality: int(t.quality),
+		StrokeWide: int(t.stroke), StrokeColr: t.strokeHex, Shadow: t.shadow,
+		Bold: t.bold, Align: aligns[t.align%len(aligns)],
+		LogoPath: logoPath, LogoScalePct: t.logoScale,
+		Quality: int(t.quality),
 	}
 }
 
@@ -986,18 +1116,19 @@ func (t *PaletteTool) ensure() {
 	}
 }
 
-func (t *PaletteTool) Panel(c *myui.Context, a *App) {
+func (t *PaletteTool) Panel(a *App) {
 	t.ensure()
-	sectionCard(c, "色板", func() {
-		sliderRow(c, "色块高度", &t.swatchHeight, 24, 600, 4, "%.0f px")
-		sliderRow(c, "色块数量", &t.count, 2, 16, 1, "%.0f 个")
-		switchField(c, &t.includeText, "在色块上标注 HEX")
+	sectionCard("色板", func() {
+		sliderRow("色块高度", &t.swatchHeight, 24, 600, 4, "%.0f px")
+		sliderRow("色块数量", &t.count, 2, 16, 1, "%.0f 个")
+		switchField(&t.includeText, "在色块上标注 HEX")
 		opts := []string{"png", "jpg"}
-		selected := indexOf(opts, t.format)
-		segmented(c, &selected, opts)
-		if selected < len(opts) {
-			t.format = opts[selected]
-		}
+		selected := max(0, indexOf(opts, t.format))
+		segmentedOn(&selected, opts, func(i int) {
+			if i >= 0 && i < len(opts) {
+				t.format = opts[i]
+			}
+		})
 	})
 }
 
@@ -1050,12 +1181,11 @@ type PDFTool struct {
 	orientation int
 	fitMode     string
 	password    string
-	// initialised guards the margin: 0 is a legitimate value (no margin), so the
-	// default must be seeded once instead of on every frame.
+	quality     float64
 	initialised bool
 }
 
-var paperOptions = []string{"A4", "A3", "A5", "Letter", "Legal", "B5", "B4", "Tabloid"}
+var paperOptions = []string{"A4", "自适应", "A3", "A5", "Letter", "Legal", "B5", "B4", "Tabloid"}
 
 func (t *PDFTool) ID() string      { return ToolPDF }
 func (t *PDFTool) Name() string    { return "转 PDF" }
@@ -1081,69 +1211,80 @@ func (t *PDFTool) ensure() {
 	if t.fitMode == "" {
 		t.fitMode = "contain"
 	}
+	if t.quality == 0 {
+		t.quality = 90
+	}
 }
 
-func (t *PDFTool) Panel(c *myui.Context, a *App) {
+func (t *PDFTool) Panel(a *App) {
 	t.ensure()
-	sectionCard(c, "版式", func() {
+	sectionCard("版式", func() {
 		layouts := []string{"单页", "两栏", "2×2", "3×3", "自定义"}
 		keys := []string{"single", "two", "2x2", "3x3", "custom"}
-		selected := indexOf(keys, t.layout)
-		segmented(c, &selected, layouts)
-		if selected < len(keys) {
-			t.layout = keys[selected]
-		}
-		if t.layout == "custom" {
-			revealBlock(c, "pdf-custom-grid", func() {
-				grid2(c, func() {
-					myui.Column(c).Gap(5).Children(func() {
-						label(c, "行")
-						numberField(c, &t.rows, 1, 10, 1, "2")
+		selected := max(0, indexOf(keys, t.layout))
+		segmentedOn(&selected, layouts, func(i int) {
+			if i >= 0 && i < len(keys) {
+				t.layout = keys[i]
+			}
+		})
+		myui.Show(func() bool { _ = a.panelRev(); return t.layout == "custom" }, func() {
+			revealBlock("pdf-custom-grid", func() {
+				grid2(func() {
+					myui.Column().Style(s.Gap(5)).Children(func() {
+						label("行")
+						numberField(&t.rows, 1, 10, 1, "2")
 					})
-					myui.Column(c).Gap(5).Children(func() {
-						label(c, "列")
-						numberField(c, &t.cols, 1, 10, 1, "2")
+					myui.Column().Style(s.Gap(5)).Children(func() {
+						label("列")
+						numberField(&t.cols, 1, 10, 1, "2")
 					})
 				})
 			})
-		}
-		grid2(c, func() {
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "纸张")
-				selectField(c, &t.pageSize, paperOptions)
+		})
+		grid2(func() {
+			myui.Column().Style(s.Gap(5)).Children(func() {
+				label("纸张")
+				selectField(&t.pageSize, paperOptions)
 			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "边距（pt）")
-				numberField(c, &t.margin, 0, 200, 4, "36")
+			myui.Column().Style(s.Gap(5)).Children(func() {
+				label("边距（pt）")
+				numberField(&t.margin, 0, 200, 4, "36")
 			})
 		})
-		orientation := t.orientation
-		segmented(c, &orientation, []string{"纵向", "横向"})
-		t.orientation = orientation
+		segmentedOn(&t.orientation, []string{"纵向", "横向"}, nil)
 		fitKeys := []string{"contain", "cover"}
-		sel := indexOf(fitKeys, t.fitMode)
-		segmented(c, &sel, []string{"完整显示", "裁切填满"})
-		if sel < len(fitKeys) {
-			t.fitMode = fitKeys[sel]
-		}
+		sel := max(0, indexOf(fitKeys, t.fitMode))
+		segmentedOn(&sel, []string{"完整显示", "裁切填满"}, func(i int) {
+			if i >= 0 && i < len(fitKeys) {
+				t.fitMode = fitKeys[i]
+			}
+		})
 	})
 
-	sectionCard(c, "元数据与加密", func() {
-		grid2(c, func() {
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "标题")
-				textField(c, &t.title, "可选")
+	sectionCard("元数据与加密", func() {
+		sliderRow("内嵌图片 JPEG 画质", &t.quality, 40, 100, 1, "%.0f")
+		grid2(func() {
+			myui.Column().Style(s.Gap(5)).Children(func() {
+				label("标题")
+				textField(&t.title, "可选")
 			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "作者")
-				textField(c, &t.author, "可选")
+			myui.Column().Style(s.Gap(5)).Children(func() {
+				label("作者")
+				textField(&t.author, "可选")
 			})
 		})
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "打开密码（留空不加密）")
-			input := myui.TextInput(c, &t.password).Password().Label("打开密码").
-				FillWidth().Height(38).PaddingX(12).Radius(styles(c).RadiusControl).FontSize(13).Placeholder("可选")
-			styleFieldInput(c, input, false)
+		myui.Column().Style(s.Gap(5)).Children(func() {
+			label("打开密码（留空不加密）")
+			pwSig := bindControlSignal(&t.password)
+			notify := onScopeChanged()
+			input := myui.TextInput(pwSig).Password(true).
+				Placeholder("可选").Label("打开密码").
+				Style(s.Width(s.Fill), s.Height(38), s.Padding(0, 12, 0, 12), s.Radius(styles().RadiusControl), s.FontSize(13), fieldStyleAttr(styles(), false)).
+				FocusRing(false)
+			input.OnChange(func() {
+				t.password = pwSig.Peek()
+				notify()
+			})
 		})
 	})
 }
@@ -1175,7 +1316,7 @@ func (t *PDFTool) Run(a *App) {
 	layout, pageSize := t.layout, t.pageSize
 	customRows, customCols := t.rows, t.cols
 	margin, title, author := t.margin, t.title, t.author
-	orientation, fitMode, password := t.orientation, t.fitMode, t.password
+	orientation, fitMode, password, quality := t.orientation, t.fitMode, t.password, int(t.quality)
 	go func() {
 		defer a.finishRun()
 		if cancel.Cancelled() {
@@ -1211,6 +1352,7 @@ func (t *PDFTool) Run(a *App) {
 			Landscape:  orientation == 1,
 			FitMode:    fitMode,
 			UserPasswd: password,
+			Quality:    quality,
 		})
 		if a.endWholeList(cancel, rows, res) {
 			return
@@ -1256,6 +1398,7 @@ type GIFTool struct {
 	// 动作的设置。
 	videoMaxSide float64
 	// videoCache 记录已探过的视频，避免每帧重开文件。key 是「路径+修改时间」。
+	videoCacheMu  sync.Mutex
 	videoCache    engine.MP4Info
 	videoCacheKey string
 	initialised   bool
@@ -1377,16 +1520,23 @@ func (t *GIFTool) videoInfoFor(path string, a *App) engine.MP4Info {
 	if info, err := os.Stat(path); err == nil {
 		key = fmt.Sprintf("%s|%d|%d", path, info.Size(), info.ModTime().UnixNano())
 	}
+	t.videoCacheMu.Lock()
 	if key == t.videoCacheKey {
-		return t.videoCache
+		cached := t.videoCache
+		t.videoCacheMu.Unlock()
+		return cached
 	}
+	t.videoCacheMu.Unlock()
 	info, err := engine.ProbeMP4(path)
+	t.videoCacheMu.Lock()
 	t.videoCacheKey = key
 	if err != nil {
 		t.videoCache = engine.MP4Info{}
-		return t.videoCache
+		t.videoCacheMu.Unlock()
+		return engine.MP4Info{}
 	}
 	t.videoCache = info
+	t.videoCacheMu.Unlock()
 	return info
 }
 
@@ -1401,8 +1551,8 @@ func isVideoPath(path string) bool {
 func (t *GIFTool) Name() string    { return "GIF 工具" }
 func (t *GIFTool) Icon() *myui.SVG { return lucide.Film() }
 
-var gifActions = []string{"视频转 GIF", "倒放", "变速", "压缩", "缩放", "导出帧"}
-var gifActionKeys = []string{"video", "reverse", "change_speed", "compress", "resize", "export_frames"}
+var gifActions = []string{"视频转 GIF", "倒放", "往返", "变速", "压缩", "缩放", "多图合成", "导出帧"}
+var gifActionKeys = []string{"video", "reverse", "boomerang", "change_speed", "compress", "resize", "create", "export_frames"}
 
 func (t *GIFTool) ensure() {
 	if t.action < 0 || t.action >= len(gifActions) {
@@ -1442,109 +1592,137 @@ func (t *GIFTool) ensure() {
 	}
 }
 
-func (t *GIFTool) Panel(c *myui.Context, a *App) {
+func (t *GIFTool) Panel(a *App) {
 	t.ensure()
-	// 选的是视频时强制「视频转 GIF」：视频只出现在 GIF 页里，其它动作对它的语义
-	// 都是「把视频当动图处理」，用户没理由手动切过去。
-	videoSource := t.hasVideoInput(a)
-	if videoSource {
+	hasVideoFn := func() bool {
+		_ = a.itemsRevSig.Get()
+		return t.hasVideoInput(a)
+	}
+	if hasVideoFn() {
 		t.action = 0
 	}
-	sectionCard(c, "操作", func() {
-		selected := t.action
-	if !videoSource {
-		choiceGrid(c, &selected, gifActions, 3)
-		t.action = selected
-	} else {
-			statusPill(c, "视频转 GIF", styles(c).Brand)
-		}
-		switch gifActionKeys[selected] {
-		case "video":
-			revealBlock(c, "gif-video", func() {
-				sliderRow(c, "帧率", &t.sourceFPS, 5, 30, 1, "%.0f fps")
-				sliderRow(c, "最长边", &t.videoMaxSide, 160, 1280, 80, "%.0f px")
-				info := t.videoInfo(a)
-				if info.Frames > 0 {
-					metricRow(c, styles(c), "源视频",
-						fmt.Sprintf("%d×%d · %d 帧 · %.1f 秒 · %s",
-							info.Width, info.Height, info.Frames, info.Duration, info.Codec))
-					if out := t.videoOutputSize(a); out != "" {
-						metricRow(c, styles(c), "输出", out)
-					}
-				}
-				// GIF 的帧延迟只有 10 ms 精度，超过约 50 fps 存不下；30 已经够。
-				myui.Text(c, "GIF 限 256 色，高帧率将增大文件体积").
-					FontSize(11).TextColor(styles(c).TextDim)
-			})
-		case "change_speed":
-			revealBlock(c, "gif-speed", func() {
-				sliderRow(c, "倍速", &t.speed, 0.1, 5, 0.1, "%.1f×")
-			})
-		case "compress":
-			revealBlock(c, "gif-compress", func() {
-				sliderRow(c, "质量", &t.quality, 1, 100, 1, "%.0f")
-			})
-		case "resize":
-			revealBlock(c, "gif-resize", func() {
-				grid2(c, func() {
-					myui.Column(c).Gap(5).Children(func() {
-						label(c, "宽度")
-						numberField(c, &t.width, 16, 4096, 16, "480")
-					})
-					myui.Column(c).Gap(5).Children(func() {
-						label(c, "高度")
-						numberField(c, &t.height, 0, 4096, 16, "自动")
-					})
-				})
-				switchField(c, &t.maintain, "锁定比例")
-			})
-		case "export_frames":
-			revealBlock(c, "gif-frames", func() {
-				grid2(c, func() {
-					myui.Column(c).Gap(5).Children(func() {
-						label(c, "起始帧（从 0 计）")
-						numberField(c, &t.frameStart, 0, 9999, 1, "0")
-					})
-					myui.Column(c).Gap(5).Children(func() {
-						label(c, "结束帧（不含，0 = 末尾）")
-						numberField(c, &t.frameEnd, 0, 9999, 1, "0")
-					})
-				})
-				if t.frameEnd > 0 && t.frameEnd <= t.frameStart {
-					warnAlert(c, "结束帧必须大于起始帧")
-				}
-			})
-		}
-		// 导出帧 writes still PNGs, so neither the loop count nor the container
-		// applies; showing them promised settings the action cannot honour.
-		if gifActionKeys[selected] != "export_frames" {
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "循环次数（0 = 无限）")
-				numberField(c, &t.loop, 0, 100, 1, "0")
-			})
+	myui.Watch(hasVideoFn, func(_, isVideo bool) {
+		if isVideo && t.action != 0 {
+			t.action = 0
+			a.syncPanelControls()
 		}
 	})
+	sectionCard("操作", func() {
+		myui.DynamicOn(hasVideoFn, func(videoSource bool) {
+			if !videoSource {
+				choiceGrid(&t.action, gifActions, 3)
+			} else {
+				statusPill("视频转 GIF", styles().Brand)
+			}
+		})
+		myui.Dynamic(func() {
+			_ = a.panelRev()
+			_ = a.itemsRevSig.Get()
+			_ = a.previewPathSig.Get()
+			actionKey := gifActionKeys[t.action]
+			if t.hasVideoInput(a) {
+				actionKey = "video"
+			}
+			switch actionKey {
+			case "video":
+				revealBlock("gif-video", func() {
+					sliderRow("帧率", &t.sourceFPS, 5, 30, 1, "%.0f fps")
+					sliderRow("最长边", &t.videoMaxSide, 160, 1280, 80, "%.0f px")
+					info := t.videoInfo(a)
+					if info.Frames > 0 {
+						metricRow(styles(), "源视频",
+							fmt.Sprintf("%d×%d · %d 帧 · %.1f 秒 · %s",
+								info.Width, info.Height, info.Frames, info.Duration, info.Codec))
+						if out := t.videoOutputSize(a); out != "" {
+							metricRow(styles(), "输出", out)
+						}
+					}
+					myui.Text("GIF 限 256 色，高帧率将增大文件体积").
+						Style(s.FontSize(11), s.TextColor(styles().TextDim))
+				})
+			case "create":
+				revealBlock("gif-create", func() {
+					sliderRow("帧率", &t.sourceFPS, 1, 30, 1, "%.0f fps")
+					sliderRow("最长边（0 = 原尺寸）", &t.videoMaxSide, 0, 2048, 64, "%.0f px")
+					sliderRow("质量", &t.quality, 1, 100, 1, "%.0f")
+				})
+			case "change_speed":
+				revealBlock("gif-speed", func() {
+					sliderRow("倍速", &t.speed, 0.1, 5, 0.1, "%.1f×")
+				})
+			case "compress":
+				revealBlock("gif-compress", func() {
+					sliderRow("质量", &t.quality, 1, 100, 1, "%.0f")
+				})
+			case "resize":
+				revealBlock("gif-resize", func() {
+					grid2(func() {
+						myui.Column().Style(s.Gap(5)).Children(func() {
+							label("宽度")
+							numberField(&t.width, 16, 4096, 16, "480")
+						})
+						myui.Column().Style(s.Gap(5)).Children(func() {
+							label("高度")
+							numberField(&t.height, 0, 4096, 16, "自动")
+						})
+					})
+					switchField(&t.maintain, "锁定比例")
+				})
+			case "export_frames":
+				revealBlock("gif-frames", func() {
+					grid2(func() {
+						myui.Column().Style(s.Gap(5)).Children(func() {
+							label("起始帧（从 0 计）")
+							numberField(&t.frameStart, 0, 9999, 1, "0")
+						})
+						myui.Column().Style(s.Gap(5)).Children(func() {
+							label("结束帧（不含，0 = 末尾）")
+							numberField(&t.frameEnd, 0, 9999, 1, "0")
+						})
+					})
+					myui.Show(func() bool {
+						_ = a.panelRev()
+						return t.frameEnd > 0 && t.frameEnd <= t.frameStart
+					}, func() {
+						warnAlert("结束帧必须大于起始帧")
+					})
+				})
+			}
+			// 导出帧 writes still PNGs, so neither the loop count nor the container applies.
+			if actionKey != "export_frames" {
+				myui.Column().Style(s.Gap(5)).Children(func() {
+					label("循环次数（0 = 无限）")
+					numberField(&t.loop, 0, 100, 1, "0")
+				})
+			}
+		})
+	})
 
-	if gifActionKeys[t.action] == "export_frames" {
-		return
-	}
-
-	sectionCard(c, "输出格式", func() {
-		opts := capabilities.AnimationTargets()
-		// 视频输入只能输出 GIF。APNG/WebP 目前不支持从视频生成：
-		// 它们需要逐帧调色板与自有封装，而我们只验证了 GIF 这一条链。
-		if videoSource {
-			opts = []string{"gif"}
-		}
-		labels := make([]string, len(opts))
-		for i, target := range opts {
-			labels[i] = strings.ToUpper(target)
-		}
-		selected := indexOf(opts, t.format)
-		segmented(c, &selected, labels)
-		if selected >= 0 && selected < len(opts) {
-			t.format = opts[selected]
-		}
+	myui.Show(func() bool {
+		_ = a.panelRev()
+		_ = a.itemsRevSig.Get()
+		return t.hasVideoInput(a) || gifActionKeys[t.action] != "export_frames"
+	}, func() {
+		sectionCard("输出格式", func() {
+			myui.DynamicOn(hasVideoFn, func(videoSource bool) {
+				opts := capabilities.AnimationTargets()
+				// 视频输入只能输出 GIF。
+				if videoSource {
+					opts = []string{"gif"}
+					t.format = "gif"
+				}
+				labels := make([]string, len(opts))
+				for i, target := range opts {
+					labels[i] = strings.ToUpper(target)
+				}
+				selected := max(0, indexOf(opts, t.format))
+				segmentedOn(&selected, labels, func(i int) {
+					if i >= 0 && i < len(opts) {
+						t.format = opts[i]
+					}
+				})
+			})
+		})
 	})
 }
 
@@ -1556,6 +1734,50 @@ func (t *GIFTool) PreviewCaption(a *App) string {
 func (t *GIFTool) Run(a *App) {
 	t.ensure()
 	action := gifActionKeys[t.action]
+	if action == "create" {
+		rows := a.Session.Snapshot()
+		if len(rows) < 2 {
+			a.finishRun()
+			a.SetStatus("多图合成动图至少需要 2 张图片")
+			return
+		}
+		a.SetRunning(true)
+		cancel := a.beginWholeList()
+		format, quality, loop := t.format, int(t.quality), int(t.loop)
+		fps, maxSide := int(t.sourceFPS), int(t.videoMaxSide)
+		go func() {
+			defer a.finishRun()
+			paths := make([]string, len(rows))
+			for i, r := range rows {
+				paths[i] = r.Path
+			}
+			out, skipped := a.outputPathFor(rows[0], "animated", extOf(format), 1)
+			if skipped {
+				if !a.endWholeList(cancel, rows) {
+					a.SetStatus("动图合成已跳过：目标文件已存在")
+				}
+				return
+			}
+			res := engine.CreateAnimationFromImages(cancel, paths, out, format, fps, maxSide, quality, loop)
+			if a.endWholeList(cancel, rows, res) {
+				return
+			}
+			if res.Success {
+				a.SetStatus(res.Message)
+				for i := range rows {
+					a.Session.SetItemStatus(rows[i], "ok", "", res.OutputPath)
+				}
+				a.SetProgress(100, a.StatusLine())
+			} else {
+				a.SetStatus("动图合成失败：" + res.Error)
+				for i := range rows {
+					a.Session.SetItemStatus(rows[i], "failed", res.Error, "")
+				}
+			}
+			a.Invalidate()
+		}()
+		return
+	}
 	if action == "export_frames" {
 		frameStart, frameEnd := t.frameStart, t.frameEnd
 		if frameEnd > 0 && frameEnd <= frameStart {
@@ -1600,8 +1822,9 @@ func (t *GIFTool) Run(a *App) {
 		// 384×408 为 2.8 MB，312×332 为 2.0 MB），而 GIF 本来就只有 256 色，
 		// 很少需要全分辨率。不限制时一段 1080p 视频能转出几十 MB，完全不能用。
 		// 用户在下方滑杆里可以改回全尺寸。
+		w, h, keepAR := width, height, maintain
 		if isVideoPath(item.Path) {
-			width, height, maintain = t.videoDimensions(item.Path, a)
+			w, h, keepAR = t.videoDimensions(item.Path, a)
 		}
 		return engine.RunGIF(engine.GIFRequest{
 			Action:       action,
@@ -1610,9 +1833,9 @@ func (t *GIFTool) Run(a *App) {
 			OutputFormat: format,
 			SpeedFactor:  speed,
 			Quality:      int(quality),
-			Width:        int(width),
-			Height:       int(height),
-			MaintainAR:   maintain,
+			Width:        int(w),
+			Height:       int(h),
+			MaintainAR:   keepAR,
 			SourceFPS:    sourceFPS,
 			Loop:         int(loop),
 			// The panel always owns the loop count: 0 means 无限, so the value must
@@ -1625,19 +1848,21 @@ func (t *GIFTool) Run(a *App) {
 // RichTextTool renders structured content to an image.
 type RichTextTool struct {
 	initialised bool
+	inputMode   int // 0=表单, 1=Markdown 一键排版
+	markdown    string
 	width       float64
 	padding     float64
 	fontSize    float64
 	lineHeight  float64
 	theme       string
 	fontName    string
-	background  myui.Color
+	background  s.Color
 	bgHex       string
-	textColor   myui.Color
+	textColor   s.Color
 	textHex     string
-	headingCol  myui.Color
+	headingCol  s.Color
 	headingHex  string
-	accentCol   myui.Color
+	accentCol   s.Color
 	accentHex   string
 	heading     string
 	body        string
@@ -1671,25 +1896,25 @@ func (t *RichTextTool) ensure() {
 	if t.bgHex == "" {
 		t.bgHex = "#FFFFFF"
 	}
-	if t.background == (myui.Color{}) {
+	if t.background == (s.Color{}) {
 		t.background = colorOf(t.bgHex)
 	}
 	if t.textHex == "" {
 		t.textHex = "#1F2937"
 	}
-	if t.textColor == (myui.Color{}) {
+	if t.textColor == (s.Color{}) {
 		t.textColor = colorOf(t.textHex)
 	}
 	if t.headingHex == "" {
 		t.headingHex = "#111827"
 	}
-	if t.headingCol == (myui.Color{}) {
+	if t.headingCol == (s.Color{}) {
 		t.headingCol = colorOf(t.headingHex)
 	}
 	if t.accentHex == "" {
 		t.accentHex = "#007AFF"
 	}
-	if t.accentCol == (myui.Color{}) {
+	if t.accentCol == (s.Color{}) {
 		t.accentCol = colorOf(t.accentHex)
 	}
 	if t.heading == "" {
@@ -1701,87 +1926,93 @@ func (t *RichTextTool) ensure() {
 	if t.imagePct == 0 {
 		t.imagePct = 100
 	}
+	if t.markdown == "" {
+		t.markdown = "# ImageFlow\n\n纯 Go 离线桌面影像工作站。\n\n> 支持 Markdown 一键排版，包含标题、引用、列表、分割线与代码块。\n\n- 物理弹簧全界面交互\n- 零 cgo 极速纯 Go 渲染\n\n---\n\n```\nCGO_ENABLED=0 go build .\n```"
+	}
 	if t.fontName == "" {
 		t.fontName = defaultFontFamily()
 	}
 }
 
-func (t *RichTextTool) Panel(c *myui.Context, a *App) {
+func (t *RichTextTool) Panel(a *App) {
 	t.ensure()
-	st := styles(c)
-	sectionCard(c, "内容", func() {
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "标题")
-			textField(c, &t.heading, "标题")
-		})
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "正文")
-			multiLine(c, &t.body, 3, 6, "")
-		})
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "引用")
-			textField(c, &t.quote, "可选")
-		})
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "列表（每行一项）")
-			multiLine(c, &t.listItems, 3, 6, "")
-		})
-		myui.Column(c).Gap(5).Children(func() {
-			label(c, "配图路径（可选）")
-			myui.Row(c).FillWidth().Gap(8).AlignItems(myui.Center).Children(func() {
-				myui.Box(c).Grow(1).MinWidth(0).Children(func() {
-					textField(c, &t.imagePath, "一张图片的完整路径")
+	st := styles()
+	if st.Dark && t.theme == "" && strings.EqualFold(t.bgHex, "#FFFFFF") {
+		t.theme = "dark"
+		t.applyRichTextTheme()
+	}
+	sectionCard("内容", func() {
+		segmented(&t.inputMode, []string{"结构表单", "Markdown 排版"})
+		myui.Show(func() bool { _ = a.panelRev(); return t.inputMode == 1 }, func() {
+			revealBlock("rt-markdown", func() {
+				myui.Column().Style(s.Gap(5)).Children(func() {
+					label("Markdown 内容（支持 # 标题、> 引用、- 列表、--- 分割线、``` 代码块）")
+					multiLine(&t.markdown, 8, 16, "# 标题\n\n正文段落")
 				})
-				a.ghostButton(c, st, "选择", lucide.Image(), func() {
+			})
+		})
+		myui.Show(func() bool { _ = a.panelRev(); return t.inputMode == 0 }, func() {
+			revealBlock("rt-form", func() {
+				myui.Column().Style(s.Gap(5)).Children(func() {
+					label("标题")
+					textField(&t.heading, "标题")
+				})
+				myui.Column().Style(s.Gap(5)).Children(func() {
+					label("正文")
+					multiLine(&t.body, 3, 6, "")
+				})
+				myui.Column().Style(s.Gap(5)).Children(func() {
+					label("引用")
+					textField(&t.quote, "可选")
+				})
+				myui.Column().Style(s.Gap(5)).Children(func() {
+					label("列表（每行一项）")
+					multiLine(&t.listItems, 3, 6, "")
+				})
+			})
+		})
+		myui.Column().Style(s.Gap(5)).Children(func() {
+			label("配图路径（可选）")
+			myui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+				myui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					textField(&t.imagePath, "一张图片的完整路径")
+				})
+				a.ghostButton(st, "选择", lucide.Image(), func() {
 					a.pickImageInto(&t.imagePath, nil)
 				})
 			})
 		})
-		if t.imagePath != "" {
-			sliderRow(c, "配图宽度", &t.imagePct, 10, 100, 5, "%.0f%%")
-		}
-	})
-
-	sectionCard(c, "排版", func() {
-		numberPair(c, "画布宽度", &t.width, 200, 4000, 20, "内边距", &t.padding, 16, 400, 4)
-		grid2(c, func() {
-			labeledNumber(c, "字号", &t.fontSize, 10, 120, 1, "18")
-			sliderRow(c, "行高", &t.lineHeight, 1.2, 2.5, 0.1, "%.1f")
+		myui.Show(func() bool { _ = a.panelRev(); return t.imagePath != "" }, func() {
+			sliderRow("配图宽度", &t.imagePct, 10, 100, 5, "%.0f%%")
 		})
-		labeledSelect(c, "字体", &t.fontName, fontOptions())
 	})
 
-	sectionCard(c, "配色", func() {
+	sectionCard("排版", func() {
+		numberPair("画布宽度", &t.width, 200, 4000, 20, "内边距", &t.padding, 16, 400, 4)
+		grid2(func() {
+			labeledNumber("字号", &t.fontSize, 10, 120, 1, "18")
+			sliderRow("行高", &t.lineHeight, 1.2, 2.5, 0.1, "%.1f")
+		})
+		labeledSelect("字体", &t.fontName, fontOptions())
+	})
+
+	sectionCard("配色", func() {
 		themes := engine.RichTextThemes
-		selected := indexOf(engine.RichTextThemeKeys, t.theme)
-		segmented(c, &selected, themes)
-		if selected >= 0 && selected < len(engine.RichTextThemeKeys) && t.theme != engine.RichTextThemeKeys[selected] {
-			t.theme = engine.RichTextThemeKeys[selected]
-			t.applyRichTextTheme()
-		}
-		grid2(c, func() {
-			before := t.background
-			hexColorField(c, "背景", &t.background)
-			if t.background != before {
-				t.bgHex = hexOf(t.background)
-			}
-			before = t.textColor
-			hexColorField(c, "正文", &t.textColor)
-			if t.textColor != before {
-				t.textHex = hexOf(t.textColor)
+		selected := max(0, indexOf(engine.RichTextThemeKeys, t.theme))
+		segmentedOn(&selected, themes, func(i int) {
+			if i >= 0 && i < len(engine.RichTextThemeKeys) && t.theme != engine.RichTextThemeKeys[i] {
+				t.theme = engine.RichTextThemeKeys[i]
+				t.applyRichTextTheme()
+				a.syncPanelControls()
 			}
 		})
-		grid2(c, func() {
-			before := t.headingCol
-			hexColorField(c, "标题", &t.headingCol)
-			if t.headingCol != before {
-				t.headingHex = hexOf(t.headingCol)
-			}
-			before = t.accentCol
-			hexColorField(c, "强调", &t.accentCol)
-			if t.accentCol != before {
-				t.accentHex = hexOf(t.accentCol)
-			}
+		grid2(func() {
+			labeledColorFieldOn("背景", &t.background, func(_ s.Color, h string) { t.bgHex = h })
+			labeledColorFieldOn("正文", &t.textColor, func(_ s.Color, h string) { t.textHex = h })
+		})
+		grid2(func() {
+			labeledColorFieldOn("标题", &t.headingCol, func(_ s.Color, h string) { t.headingHex = h })
+			labeledColorFieldOn("强调", &t.accentCol, func(_ s.Color, h string) { t.accentHex = h })
 		})
 	})
 }
@@ -1827,23 +2058,28 @@ func (t *RichTextTool) applyRichTextTheme() {
 }
 
 func (t *RichTextTool) blocks() []engine.RichTextBlock {
-	out := []engine.RichTextBlock{{Type: "heading", Level: 1, Text: t.heading}}
-	if t.body != "" {
-		out = append(out, engine.RichTextBlock{Type: "paragraph", Text: t.body})
-	}
-	if t.quote != "" {
-		out = append(out, engine.RichTextBlock{Type: "quote", Text: t.quote})
-	}
-	if t.listItems != "" {
-		var items []string
-		for _, line := range strings.Split(t.listItems, "\n") {
-			line = strings.TrimSpace(line)
-			if line != "" {
-				items = append(items, line)
-			}
+	var out []engine.RichTextBlock
+	if t.inputMode == 1 {
+		out = engine.ParseMarkdownBlocks(t.markdown)
+	} else {
+		out = []engine.RichTextBlock{{Type: "heading", Level: 1, Text: t.heading}}
+		if t.body != "" {
+			out = append(out, engine.RichTextBlock{Type: "paragraph", Text: t.body})
 		}
-		if len(items) > 0 {
-			out = append(out, engine.RichTextBlock{Type: "list", Items: items})
+		if t.quote != "" {
+			out = append(out, engine.RichTextBlock{Type: "quote", Text: t.quote})
+		}
+		if t.listItems != "" {
+			var items []string
+			for _, line := range strings.Split(t.listItems, "\n") {
+				line = strings.TrimSpace(line)
+				if line != "" {
+					items = append(items, line)
+				}
+			}
+			if len(items) > 0 {
+				out = append(out, engine.RichTextBlock{Type: "list", Items: items})
+			}
 		}
 	}
 	if strings.TrimSpace(t.imagePath) != "" {
@@ -1919,9 +2155,11 @@ type CompressTool struct {
 	format   int
 	quality  float64
 	lossless bool
+	lossyPNG bool
+	targetKB float64
 }
 
-var compressionFormats = []string{"auto", "jpg", "png", "webp", "avif"}
+var compressionFormats = []string{"auto", "jpg", "png", "webp", "avif", "smallest"}
 
 func (t *CompressTool) ID() string      { return ToolCompress }
 func (t *CompressTool) Name() string    { return "图片压缩" }
@@ -1935,26 +2173,43 @@ func (t *CompressTool) ensure() {
 	}
 }
 
-func (t *CompressTool) Panel(c *myui.Context, a *App) {
+func (t *CompressTool) Panel(a *App) {
 	t.ensure()
-	sectionCard(c, "压缩设置", func() {
-		segmented(c, &t.format, []string{"原格式", "JPG", "PNG", "WebP", "AVIF"})
-		if t.format == 3 {
-			revealBlock(c, "compress-webp-lossless", func() {
-				switchField(c, &t.lossless, "WebP 无损压缩")
+	sectionCard("压缩设置", func() {
+		choiceGrid(&t.format, []string{"原格式", "JPG", "PNG", "WebP", "AVIF", "自动最小"}, 3)
+		myui.Show(func() bool { _ = a.panelRev(); return t.format == 3 }, func() {
+			revealBlock("compress-webp-lossless", func() {
+				switchField(&t.lossless, "WebP 无损压缩")
 			})
-		}
-		if t.format != 2 && !(t.format == 3 && t.lossless) && (t.format != 0 || qualityRelevant(a, "")) {
-			revealBlock(c, "compress-quality", func() {
-				sliderRow(c, "质量", &t.quality, 1, 100, 1, "%.0f")
+		})
+		myui.Show(func() bool { _ = a.panelRev(); return t.format == 2 || t.format == 0 }, func() {
+			revealBlock("compress-png-lossy", func() {
+				switchField(&t.lossyPNG, "PNG 有损量化（TinyPNG 模式，大幅减小体积）")
 			})
-		}
+		})
+		myui.Show(func() bool {
+			_ = a.panelRev()
+			_ = a.itemsRevSig.Get()
+			return !(t.format == 2 && !t.lossyPNG) && !(t.format == 3 && t.lossless) && (t.format != 0 || t.lossyPNG || qualityRelevant(a, ""))
+		}, func() {
+			revealBlock("compress-quality", func() {
+				sliderRow("质量", &t.quality, 1, 100, 1, "%.0f")
+				labeledNumber("目标体积上限 KB（0 = 按质量）", &t.targetKB, 0, 50000, 10, "0")
+			})
+		})
 	})
 }
 
 func (t *CompressTool) PreviewCaption(a *App) string {
-	if t.format == 2 || (t.format == 3 && t.lossless) || (t.format == 0 && !qualityRelevant(a, "")) {
+	isLosslessMode := (t.format == 2 && !t.lossyPNG) || (t.format == 3 && t.lossless) || (t.format == 0 && !t.lossyPNG && !qualityRelevant(a, ""))
+	if isLosslessMode {
 		return "保持尺寸 · 无损压缩"
+	}
+	if t.targetKB > 0 {
+		return fmt.Sprintf("目标 ≤ %.0f KB", t.targetKB)
+	}
+	if t.format == 5 {
+		return fmt.Sprintf("自动选最小格式 · 质量 %.0f", t.quality)
 	}
 	return fmt.Sprintf("保持尺寸 · 质量 %.0f", t.quality)
 }
@@ -1962,10 +2217,18 @@ func (t *CompressTool) PreviewCaption(a *App) string {
 func (t *CompressTool) Run(a *App) {
 	t.ensure()
 	format, quality, lossless := compressionFormats[t.format], int(t.quality), t.format == 3 && t.lossless
+	lossyPNG, targetKB := t.lossyPNG, int(t.targetKB)
+	if (format == "png" && !lossyPNG) || (format == "webp" && lossless) {
+		targetKB = 0
+	}
+	conflict := string(a.Session.SettingsSnapshot().ConflictStrategy)
 	a.runOutputBatch("压缩", func(index int, item batch.Item) (string, engine.Result) {
 		ext := engine.CompressionFormat(item.Path, format)
 		if ext == "" {
 			return "", engine.Fail("BAD_INPUT", "不支持的图片格式，请使用 JPG / PNG / WebP / AVIF")
+		}
+		if ext == "smallest" {
+			ext = "webp"
 		}
 		out, skipped := a.outputPathFor(item, "compress", ext, index+1)
 		if skipped {
@@ -1973,8 +2236,14 @@ func (t *CompressTool) Run(a *App) {
 		}
 		return out, engine.OK()
 	}, func(_ context.Context, _ int, item batch.Item, out string) engine.Result {
+		effectiveTargetKB := targetKB
+		if format == "auto" && engine.CompressionFormat(item.Path, "auto") == "png" && !lossyPNG {
+			effectiveTargetKB = 0
+		}
 		return engine.Compress(engine.CompressRequest{
-			InputPath: item.Path, OutputPath: out, Format: format, Quality: quality, Lossless: lossless,
+			InputPath: item.Path, OutputPath: out, Format: format, Quality: quality,
+			Lossless: lossless, LossyPNG: lossyPNG, TargetKB: effectiveTargetKB,
+			ConflictStrategy: conflict,
 		})
 	})
 }

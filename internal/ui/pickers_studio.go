@@ -20,7 +20,13 @@ func saveImage(img image.Image, path string, quality int) error {
 	return codec.Save(img, path, codec.SaveOptions{Quality: quality, SRGB: true})
 }
 
-func loadPreviewImage(path string) (image.Image, error) { return openSRGB(path) }
+func loadPreviewImage(path string) (image.Image, error) {
+	img, err := openSRGB(path)
+	if err != nil {
+		return nil, err
+	}
+	return fitForPreview(img), nil
+}
 
 func (a *App) pickImageInto(dst *string, done func()) {
 	a.pickInto(dst, done, mygo.OpenDialogOptions{
@@ -92,8 +98,6 @@ func (a *App) pickInto(dst *string, done func(), opts mygo.OpenDialogOptions) {
 			a.pendingDone = append(a.pendingDone, done)
 		}
 		a.pickerMu.Unlock()
-		if a.Window != nil {
-			a.Window.Update(func() {})
-		}
+		a.Invalidate()
 	}()
 }

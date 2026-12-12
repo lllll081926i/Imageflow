@@ -247,18 +247,25 @@ type Naming struct {
 
 // Render resolves the placeholder template for one input file.
 //
-// Supported placeholders: {prefix} {basename} {op} {date:YYYYMMDD}
-// {time:HHmmss} {seq:N}
+// Supported placeholders: {prefix} {basename} {op} {ext} {parent}
+// {date:YYYYMMDD} (or {date:YYYY-MM-DD}) {time:HHmmss} {seq:N}
 func (n Naming) Render(inputPath, op string, seq, year, month, day, hour, minute, second int) string {
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(inputPath)), ".")
 	base := strings.TrimSuffix(filepath.Base(inputPath), filepath.Ext(inputPath))
+	parent := filepath.Base(filepath.Dir(inputPath))
+	if parent == "." || parent == string(filepath.Separator) {
+		parent = ""
+	}
 	replacer := strings.NewReplacer(
 		"{prefix}", n.Prefix,
 		"{basename}", base,
 		"{op}", op,
+		"{ext}", ext,
+		"{parent}", parent,
 	)
 	out := replacer.Replace(n.Template)
-	out = replaceDate(out, "{date:", fmt.Sprintf("%04d%02d%02d", year, month, day))
-	out = replaceDate(out, "{time:", fmt.Sprintf("%02d%02d%02d", hour, minute, second))
+	out = replaceTimePattern(out, "{date:", year, month, day, hour, minute, second, fmt.Sprintf("%04d%02d%02d", year, month, day))
+	out = replaceTimePattern(out, "{time:", year, month, day, hour, minute, second, fmt.Sprintf("%02d%02d%02d", hour, minute, second))
 	out = replaceSeq(out, seq)
 	if strings.TrimSpace(out) == "" {
 		out = base
@@ -266,7 +273,16 @@ func (n Naming) Render(inputPath, op string, seq, year, month, day, hour, minute
 	return SafeName(out)
 }
 
-func replaceDate(s, marker, value string) string {
+func replaceTimePattern(s, marker string, year, month, day, hour, minute, second int, fallback string) string {
+	tok := strings.NewReplacer(
+		"YYYY", fmt.Sprintf("%04d", year),
+		"YY", fmt.Sprintf("%02d", year%100),
+		"MM", fmt.Sprintf("%02d", month),
+		"DD", fmt.Sprintf("%02d", day),
+		"HH", fmt.Sprintf("%02d", hour),
+		"mm", fmt.Sprintf("%02d", minute),
+		"ss", fmt.Sprintf("%02d", second),
+	)
 	for {
 		start := strings.Index(s, marker)
 		if start < 0 {
@@ -276,7 +292,12 @@ func replaceDate(s, marker, value string) string {
 		if end < 0 {
 			return s
 		}
-		s = s[:start] + value + s[start+end+1:]
+		pattern := strings.TrimSpace(s[start+len(marker) : start+end])
+		val := fallback
+		if pattern != "" {
+			val = tok.Replace(pattern)
+		}
+		s = s[:start] + val + s[start+end+1:]
 	}
 }
 

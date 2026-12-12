@@ -18,7 +18,7 @@ func shellGeometry(t *testing.T, width, height int) map[string]myui.Rect {
 	a := newTestApp(t)
 	a.Active = 0
 	a.ShowSettings = false
-	tt := myui.NewTester(a.View, width, height)
+	tt := myui.NewTester(a.View, float32(width), float32(height))
 	tt.Frame()
 
 	out := map[string]myui.Rect{}
@@ -29,7 +29,7 @@ func shellGeometry(t *testing.T, width, height int) map[string]myui.Rect {
 		"settings": "参数卡",
 		"action":   a.actionLabel(),
 	} {
-		info, ok := tt.Access(want)
+		info, ok := tt.AccessNamed(want)
 		if !ok {
 			t.Fatalf("%s (%q) not found in the frame", name, want)
 		}
@@ -151,11 +151,13 @@ func TestStopAppearsOnlyWhileRunning(t *testing.T) {
 		t.Fatal("空闲时显示了取消操作")
 	}
 	a.SetRunning(true)
+	a.Sync()
 	tt.Frame()
 	if !tt.HasText("停止处理") {
 		t.Fatal("处理中缺少停止操作")
 	}
 	a.SetRunning(false)
+	a.Sync()
 	tt.Frame()
 	if tt.HasText("停止处理") {
 		t.Fatal("处理结束后仍显示停止操作")
@@ -189,8 +191,8 @@ func TestSettingsResponsiveColumns(t *testing.T) {
 	wideApp := newTestApp(t)
 	wideApp.ShowSettings = true
 	wide := myui.NewTester(wideApp.View, 1440, 900)
-	output, outputOK := wide.Access("输出设置")
-	application, applicationOK := wide.Access("应用设置")
+	output, outputOK := wide.AccessNamed("输出设置")
+	application, applicationOK := wide.AccessNamed("应用设置")
 	if !outputOK || !applicationOK {
 		t.Fatalf("wide settings columns missing: output=%v application=%v", outputOK, applicationOK)
 	}
@@ -207,11 +209,11 @@ func TestSettingsResponsiveColumns(t *testing.T) {
 	narrowApp := newTestApp(t)
 	narrowApp.ShowSettings = true
 	narrow := myui.NewTester(narrowApp.View, 960, 620)
-	if _, ok := narrow.Access("设置单列"); !ok {
+	if _, ok := narrow.AccessNamed("设置单列"); !ok {
 		t.Fatal("narrow settings did not collapse to one column")
 	}
 	for _, want := range []string{"保存设置", "还原默认值"} {
-		info, ok := narrow.Access(want)
+		info, ok := narrow.AccessNamed(want)
 		if !ok || info.Bounds.X < 0 || info.Bounds.X+info.Bounds.W > 960 {
 			t.Errorf("narrow settings action %q is missing or clipped: %+v", want, info.Bounds)
 		}
@@ -225,10 +227,10 @@ func TestOperationFeedbackAndDisabledAction(t *testing.T) {
 	if !tt.HasText("转换失败：编码不可用") {
 		t.Fatal("operation failure is not visible in the workbench")
 	}
-	if _, ok := tt.Access("转换失败：编码不可用"); !ok {
+	if _, ok := tt.AccessNamed("转换失败：编码不可用"); !ok {
 		t.Error("operation feedback has no accessible status")
 	}
-	action, ok := tt.Access(a.actionLabel())
+	action, ok := tt.AccessNamed(a.actionLabel())
 	if !ok || !action.Disabled {
 		t.Errorf("empty input action should be disabled: %+v", action)
 	}

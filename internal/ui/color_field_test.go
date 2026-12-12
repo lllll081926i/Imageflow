@@ -3,6 +3,7 @@ package ui
 import (
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 )
 
@@ -11,16 +12,16 @@ import (
 func TestColorFieldAcceptsTypedHex(t *testing.T) {
 	cases := []struct {
 		text string
-		want myui.Color
+		want s.Color
 		ok   bool
 	}{
-		{"#FFFFFF", myui.RGB(255, 255, 255), true},
-		{"#000000", myui.RGB(0, 0, 0), true},
-		{"007AFF", myui.RGB(0, 122, 255), true},
-		{"#f0a", myui.RGB(255, 0, 170), true},
-		{"#12", myui.Color{}, false},
-		{"zzzzzz", myui.Color{}, false},
-		{"", myui.Color{}, false},
+		{"#FFFFFF", s.RGB(255, 255, 255), true},
+		{"#000000", s.RGB(0, 0, 0), true},
+		{"007AFF", s.RGB(0, 122, 255), true},
+		{"#f0a", s.RGB(255, 0, 170), true},
+		{"#12", s.Color{}, false},
+		{"zzzzzz", s.Color{}, false},
+		{"", s.Color{}, false},
 	}
 	for _, c := range cases {
 		got, ok := parseHex(c.text)
@@ -34,48 +35,67 @@ func TestColorFieldAcceptsTypedHex(t *testing.T) {
 	}
 }
 
-// TestColorTextRoundTrips pins that the field shows the canonical hex and writes a
-// typed colour back into the model.
+// TestColorFieldValidatesHexRoundTrip pins the field's hex formatting and
+// partial-input handling inside a controlScope.
 func TestColorTextRoundTrips(t *testing.T) {
-	value := myui.RGB(0, 122, 255)
-	field := &colorText{dst: &value}
-	field.sync()
-	if field.value != "#007AFF" {
-		t.Fatalf("initial text = %q, want #007AFF", field.value)
+	value := s.RGB(0, 122, 255)
+	scope := &controlScope{}
+	tester := myui.NewTester(func() {
+		defer beginControlScope(scope)()
+		colorField(&value)
+	}, 400, 100)
+	findInput := func() (myui.AccessInfo, bool) {
+		for _, field := range tester.AccessAll() {
+			if field.Placeholder == "#RRGGBB" {
+				return field, true
+			}
+		}
+		return myui.AccessInfo{}, false
+	}
+	field, ok := findInput()
+	if !ok || field.Value != "#007AFF" {
+		t.Fatalf("initial text = %q (ok=%v), want #007AFF", field.Value, ok)
 	}
 
-	field.value = "#5856D6"
-	field.sync()
-	if value != myui.RGB(88, 86, 214) {
+	tester.ClickAt(myui.Point{X: field.Bounds.X + 10, Y: field.Bounds.Y + 10})
+	tester.Key(myui.Ctrl, myui.KeyA)
+	tester.Type("#5856D6")
+	tester.Frame()
+	if value != s.RGB(88, 86, 214) {
 		t.Errorf("typed colour = %+v, want #5856D6", value)
 	}
-	if field.value != "#5856D6" {
-		t.Errorf("text was rewritten to %q", field.value)
+	if got, _ := findInput(); got.Value != "#5856D6" {
+		t.Errorf("text was rewritten to %q", got.Value)
 	}
 
-	// Half-typed input must survive the round trip.
-	field.value = "#58"
-	field.sync()
-	if field.value != "#58" {
-		t.Errorf("half-typed text became %q", field.value)
+	// Half-typed input must survive without mutating the model colour.
+	tester.Key(myui.Ctrl, myui.KeyA)
+	tester.Type("#58")
+	tester.Frame()
+	if got, _ := findInput(); got.Value != "#58" {
+		t.Errorf("half-typed text became %q", got.Value)
 	}
-	if value != myui.RGB(88, 86, 214) {
+	if value != s.RGB(88, 86, 214) {
 		t.Errorf("half-typed text changed the colour to %+v", value)
 	}
 }
 
 func TestColorFieldRemembersItsText(t *testing.T) {
-	value := myui.RGB(255, 128, 0)
-	tester := myui.NewTester(func(c *myui.Context) { colorField(c, &value) }, 400, 100)
+	value := s.RGB(255, 128, 0)
+	scope := &controlScope{}
+	tester := myui.NewTester(func() {
+		defer beginControlScope(scope)()
+		colorField(&value)
+	}, 400, 100)
 	for _, field := range tester.AccessAll() {
 		if field.Placeholder == "#RRGGBB" {
-			tester.ClickAt(field.Bounds.X+10, field.Bounds.Y+10)
+			tester.ClickAt(myui.Point{X: field.Bounds.X + 10, Y: field.Bounds.Y + 10})
 			tester.Key(myui.Ctrl, myui.KeyA)
 			tester.Type("#FF80")
 		}
 	}
 	tester.Frame()
-	if value != myui.RGB(255, 128, 0) {
+	if value != s.RGB(255, 128, 0) {
 		t.Fatal("未完成的色值修改了颜色")
 	}
 	found := false
@@ -87,7 +107,8 @@ func TestColorFieldRemembersItsText(t *testing.T) {
 	if !found {
 		t.Fatal("跨帧后未完成的色值丢失")
 	}
-	value = myui.RGB(0, 0, 0)
+	value = s.RGB(0, 0, 0)
+	scope.syncAll()
 	tester.Frame()
 	for _, field := range tester.AccessAll() {
 		if field.Placeholder == "#RRGGBB" && field.Value == "#000000" {
@@ -108,7 +129,7 @@ func TestRailHasNoHeading(t *testing.T) {
 		}
 	}
 	// The first tool sits near the top of the card.
-	first, ok := tt.Access("格式转换")
+	first, ok := tt.AccessNamed("格式转换")
 	if !ok {
 		t.Fatal("first tool missing")
 	}

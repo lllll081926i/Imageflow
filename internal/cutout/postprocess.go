@@ -4,6 +4,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"sync"
 )
 
 // Options 是一次抠图的参数。
@@ -34,6 +35,49 @@ func checkInputSize(width, height int) error {
 	return nil
 }
 
+var (
+	cutoutAlphaPool   = sync.Pool{}
+	cutoutScratchPool = sync.Pool{}
+)
+
+func getCutoutAlpha(n int) *[]uint8 {
+	if v := cutoutAlphaPool.Get(); v != nil {
+		p := v.(*[]uint8)
+		if cap(*p) >= n {
+			*p = (*p)[:n]
+			return p
+		}
+	}
+	b := make([]uint8, n)
+	return &b
+}
+
+func putCutoutAlpha(p *[]uint8) {
+	if p == nil || cap(*p) > 24<<20 {
+		return
+	}
+	cutoutAlphaPool.Put(p)
+}
+
+func getCutoutScratch(n int) *[]float32 {
+	if v := cutoutScratchPool.Get(); v != nil {
+		p := v.(*[]float32)
+		if cap(*p) >= n {
+			*p = (*p)[:n]
+			return p
+		}
+	}
+	b := make([]float32, n)
+	return &b
+}
+
+func putCutoutScratch(p *[]float32) {
+	if p == nil || cap(*p) > 24<<20 {
+		return
+	}
+	cutoutScratchPool.Put(p)
+}
+
 // Apply 把蒙版合成为带 Alpha 的结果图。
 func Apply(source image.Image, mask []uint8, spec Spec, side int, options Options) *image.NRGBA {
 	bounds := source.Bounds()
@@ -42,25 +86,31 @@ func Apply(source image.Image, mask []uint8, spec Spec, side int, options Option
 	if width <= 0 || height <= 0 || side <= 0 {
 		return result
 	}
-	alpha := resizeMask(mask, side, width, height)
+	alphaPtr := getCutoutAlpha(width * height)
+	defer putCutoutAlpha(alphaPtr)
+	alpha := *alphaPtr
+	resizeMaskInto(mask, side, width, height, alpha)
 	if options.Threshold > 0 {
 		binarize(alpha, options.Threshold)
 	}
 	if options.Feather > 0 {
 		featherInto(alpha, alpha, width, height, options.Feather)
 	}
-	premultiplySource(source, result, alpha)
-	if options.Despill > 0 {
-		despill(result, options.Despill)
-	}
+	premultiplySource(source, result, alpha, options.Despill)
 	return result
 }
 
 // resizeMask 把 side×side 的蒙版双线性放大到 width×height，预计算映射表并并行行条带。
 func resizeMask(mask []uint8, side, width, height int) []uint8 {
 	out := make([]uint8, width*height)
+	resizeMaskInto(mask, side, width, height, out)
+	return out
+}
+
+func resizeMaskInto(mask []uint8, side, width, height int, out []uint8) {
 	if len(mask) < side*side || side <= 0 || width <= 0 || height <= 0 {
-		return out
+		clear(out)
+		return
 	}
 	xs := buildCoords(width, side)
 	ys := buildCoords(height, side)
@@ -89,19 +139,36 @@ func resizeMask(mask []uint8, side, width, height int) []uint8 {
 			}
 		}
 	})
-	return out
 }
 
 // binarize 按阈值把蒙版分成完全不透明与完全透明。
 func binarize(alpha []uint8, threshold int) {
 	thr := uint8(clampInt(threshold, 0, 255))
-	for i, value := range alpha {
-		if value >= thr {
-			alpha[i] = 255
-		} else {
-			alpha[i] = 0
+	n := len(alpha)
+	if n < 65536 {
+		for i, value := range alpha {
+			if value >= thr {
+				alpha[i] = 255
+			} else {
+				alpha[i] = 0
+			}
 		}
+		return
 	}
+	const chunk = 65536
+	blocks := (n + chunk - 1) / chunk
+	parallelRows(blocks, func(b0, b1 int) {
+		start := b0 * chunk
+		end := min(n, b1*chunk)
+		sub := alpha[start:end]
+		for i, value := range sub {
+			if value >= thr {
+				sub[i] = 255
+			} else {
+				sub[i] = 0
+			}
+		}
+	})
 }
 
 // feather 做一次可分离盒式模糊，不修改输入切片。
@@ -120,7 +187,9 @@ func featherInto(src, dst []uint8, width, height int, radius float64) {
 		copy(dst, src)
 		return
 	}
-	scratch := make([]float32, width*height)
+	scratchPtr := getCutoutScratch(width * height)
+	defer putCutoutScratch(scratchPtr)
+	scratch := *scratchPtr
 	boxBlurHorizontalU8(src, scratch, width, height, half)
 	boxBlurVerticalU8(scratch, dst, width, height, half)
 }
@@ -188,11 +257,29 @@ func boxBlurVerticalU8(source []float32, target []uint8, width, height, radius i
 	})
 }
 
-// premultiplySource 把原图像素与蒙版 Alpha 写进结果图，外层做类型分派避免逐像素装箱。
-func premultiplySource(source image.Image, result *image.NRGBA, alpha []uint8) {
+func applyDespillRGB(r, g, b, alpha uint8, ratio float32) (uint8, uint8, uint8) {
+	if alpha == 0 || alpha == 255 || ratio <= 0 {
+		return r, g, b
+	}
+	rf, gf, bf := float32(r), float32(g), float32(b)
+	neutral := (max(rf, max(gf, bf)) + min(rf, min(gf, bf))) * 0.5
+	distEdge := min(int(alpha), 255-int(alpha))
+	weight := ratio * (float32(distEdge) * (1.0 / 127.5))
+	return clampFloat32U8(rf + (neutral-rf)*weight),
+		clampFloat32U8(gf + (neutral-gf)*weight),
+		clampFloat32U8(bf + (neutral-bf)*weight)
+}
+
+func div255Exact(v uint32) uint8 {
+	return uint8((v * 0x8081) >> 23)
+}
+
+// premultiplySource 把原图像素与蒙版 Alpha 写进结果图，并融合去色溢出避免二次整图扫描。
+func premultiplySource(source image.Image, result *image.NRGBA, alpha []uint8, despillStrength float64) {
 	bounds := source.Bounds()
 	width, height := bounds.Dx(), bounds.Dy()
 	ox, oy := bounds.Min.X, bounds.Min.Y
+	ratio := float32(clampFloat(despillStrength/100, 0, 1))
 
 	switch src := source.(type) {
 	case *image.NRGBA:
@@ -202,12 +289,16 @@ func premultiplySource(source image.Image, result *image.NRGBA, alpha []uint8) {
 				dstRow := result.Pix[result.PixOffset(0, y):]
 				aRow := alpha[y*width:]
 				for x := 0; x < width; x++ {
-					sOff, dOff := x*4, x*4
-					sa := uint32(srcRow[sOff+3])
-					dstRow[dOff] = srcRow[sOff]
-					dstRow[dOff+1] = srcRow[sOff+1]
-					dstRow[dOff+2] = srcRow[sOff+2]
-					dstRow[dOff+3] = uint8(uint32(aRow[x]) * sa / 255)
+					o := x * 4
+					outA := div255Exact(uint32(aRow[x]) * uint32(srcRow[o+3]))
+					r, g, b := srcRow[o], srcRow[o+1], srcRow[o+2]
+					if ratio > 0 && outA > 0 && outA < 255 {
+						r, g, b = applyDespillRGB(r, g, b, outA, ratio)
+					}
+					dstRow[o] = r
+					dstRow[o+1] = g
+					dstRow[o+2] = b
+					dstRow[o+3] = outA
 				}
 			}
 		})
@@ -218,13 +309,17 @@ func premultiplySource(source image.Image, result *image.NRGBA, alpha []uint8) {
 				dstRow := result.Pix[result.PixOffset(0, y):]
 				aRow := alpha[y*width:]
 				for x := 0; x < width; x++ {
-					sOff, dOff := x*4, x*4
-					sa := srcRow[sOff+3]
-					r, g, b, _ := unpremul8(srcRow[sOff], srcRow[sOff+1], srcRow[sOff+2], sa)
-					dstRow[dOff] = r
-					dstRow[dOff+1] = g
-					dstRow[dOff+2] = b
-					dstRow[dOff+3] = uint8(uint32(aRow[x]) * uint32(sa) / 255)
+					o := x * 4
+					sa := srcRow[o+3]
+					r, g, b, _ := unpremul8(srcRow[o], srcRow[o+1], srcRow[o+2], sa)
+					outA := div255Exact(uint32(aRow[x]) * uint32(sa))
+					if ratio > 0 && outA > 0 && outA < 255 {
+						r, g, b = applyDespillRGB(r, g, b, outA, ratio)
+					}
+					dstRow[o] = r
+					dstRow[o+1] = g
+					dstRow[o+2] = b
+					dstRow[o+3] = outA
 				}
 			}
 		})
@@ -238,11 +333,15 @@ func premultiplySource(source image.Image, result *image.NRGBA, alpha []uint8) {
 					yi := src.YOffset(ox+x, sy)
 					ci := src.COffset(ox+x, sy)
 					r, g, b := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
-					dOff := x * 4
-					dstRow[dOff] = r
-					dstRow[dOff+1] = g
-					dstRow[dOff+2] = b
-					dstRow[dOff+3] = aRow[x]
+					outA := aRow[x]
+					if ratio > 0 && outA > 0 && outA < 255 {
+						r, g, b = applyDespillRGB(r, g, b, outA, ratio)
+					}
+					o := x * 4
+					dstRow[o] = r
+					dstRow[o+1] = g
+					dstRow[o+2] = b
+					dstRow[o+3] = outA
 				}
 			}
 		})
@@ -254,11 +353,16 @@ func premultiplySource(source image.Image, result *image.NRGBA, alpha []uint8) {
 				aRow := alpha[y*width:]
 				for x := 0; x < width; x++ {
 					pixel := pixelNRGBA(source, ox+x, sy)
-					dOff := x * 4
-					dstRow[dOff] = pixel.R
-					dstRow[dOff+1] = pixel.G
-					dstRow[dOff+2] = pixel.B
-					dstRow[dOff+3] = uint8(uint32(aRow[x]) * uint32(pixel.A) / 255)
+					outA := div255Exact(uint32(aRow[x]) * uint32(pixel.A))
+					r, g, b := pixel.R, pixel.G, pixel.B
+					if ratio > 0 && outA > 0 && outA < 255 {
+						r, g, b = applyDespillRGB(r, g, b, outA, ratio)
+					}
+					o := x * 4
+					dstRow[o] = r
+					dstRow[o+1] = g
+					dstRow[o+2] = b
+					dstRow[o+3] = outA
 				}
 			}
 		})

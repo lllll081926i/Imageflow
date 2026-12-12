@@ -21,7 +21,7 @@ import (
 // duplicate the rail's padding arithmetic.
 func rowCentreY(t *testing.T, tt *myui.Tester, name string) float32 {
 	t.Helper()
-	info, ok := tt.Access(name)
+	info, ok := tt.AccessNamed(name)
 	if !ok {
 		t.Fatalf("%q missing: %v", name, tt.Texts())
 	}
@@ -31,7 +31,7 @@ func rowCentreY(t *testing.T, tt *myui.Tester, name string) float32 {
 // holdRow presses a row and waits out the long press without moving.
 func holdRow(t *testing.T, tt *myui.Tester, a *App, x, y float32) {
 	t.Helper()
-	tt.Press(x, y)
+	tt.Press(myui.Point{X: x, Y: y}, 0)
 	tt.Frame()
 	// The lift is noticed on the frame the press scheduled, so the clock has to
 	// pass railLongPress before it can fire.
@@ -48,7 +48,7 @@ func TestRailLongPressLiftsTheRow(t *testing.T) {
 	tt := myui.NewTester(a.View, 1440, 900)
 	tt.Frame()
 
-	info, ok := tt.Access("批量水印")
+	info, ok := tt.AccessNamed("批量水印")
 	if !ok {
 		t.Fatalf("row missing: %v", tt.Texts())
 	}
@@ -56,9 +56,9 @@ func TestRailLongPressLiftsTheRow(t *testing.T) {
 	y := rowCentreY(t, tt, "批量水印")
 
 	// A quick click must not lift anything.
-	tt.Press(x, y)
+	tt.Press(myui.Point{X: x, Y: y}, 0)
 	tt.Frame()
-	tt.Release(x, y)
+	tt.Release(myui.Point{X: x, Y: y})
 	tt.Frame()
 	if a.railDragTool >= 0 {
 		t.Fatal("a click lifted the row")
@@ -79,10 +79,10 @@ func TestRailLongPressLiftsTheRow(t *testing.T) {
 	if a.Tools[a.railDragTool].Name() != "批量水印" {
 		t.Fatalf("long press lifted %q, want 批量水印", a.Tools[a.railDragTool].Name())
 	}
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Error("the lift asked for no further frames")
 	}
-	tt.Release(x, rowCentreY(t, tt, "批量水印"))
+	tt.Release(myui.Point{X: x, Y: rowCentreY(t, tt, "批量水印")})
 	tt.Frame()
 }
 
@@ -103,7 +103,7 @@ func TestRailDragReordersAndPersists(t *testing.T) {
 	tt.Frame()
 
 	first := a.Tools[0].Name()
-	info, _ := tt.Access("批量水印")
+	info, _ := tt.AccessNamed("批量水印")
 	x := info.Bounds.X + 60
 	holdRow(t, tt, a, x, rowCentreY(t, tt, "批量水印"))
 	if a.railDragTool < 0 {
@@ -113,7 +113,7 @@ func TestRailDragReordersAndPersists(t *testing.T) {
 	// Drag up past the first row.
 	firstRowY := a.railToolRowY(0)
 	firstRowCentre := rowCentreY(t, tt, first)
-	tt.Move(x, firstRowCentre)
+	tt.MoveTo(myui.Point{X: x, Y: firstRowCentre})
 	tt.Frame()
 	if a.railDragTo != 0 {
 		t.Fatalf("drag target = %d, want 0", a.railDragTo)
@@ -125,7 +125,7 @@ func TestRailDragReordersAndPersists(t *testing.T) {
 	for i := 0; i < 12; i++ {
 		tt.Advance(16 * time.Millisecond)
 		tt.Frame()
-		if row, ok := tt.Access(first); ok {
+		if row, ok := tt.AccessNamed(first); ok {
 			if row.Bounds.Y-firstRowY > 4 {
 				glided = true
 			}
@@ -140,9 +140,9 @@ func TestRailDragReordersAndPersists(t *testing.T) {
 	// carried row's own bounds are its layout box, which a translation does not
 	// change, so they cannot be used as a pointer position.
 	lastX, lastY := x, firstRowCentre
-	tt.Move(lastX, lastY)
+	tt.MoveTo(myui.Point{X: lastX, Y: lastY})
 	tt.Frame()
-	tt.Release(lastX, lastY)
+	tt.Release(myui.Point{X: lastX, Y: lastY})
 	tt.Frame()
 
 	order := a.railOrderSnapshot()
@@ -174,7 +174,7 @@ func TestRailDragReordersAndPersists(t *testing.T) {
 		if row.Header {
 			continue
 		}
-		if info, ok := tt.Access(a.Tools[row.Tool].Name()); ok {
+		if info, ok := tt.AccessNamed(a.Tools[row.Tool].Name()); ok {
 			anchorOffset = info.Bounds.Y - row.Y
 			anchored = true
 			break
@@ -185,7 +185,7 @@ func TestRailDragReordersAndPersists(t *testing.T) {
 	}
 	for pos, toolIndex := range a.railOrderSnapshot() {
 		name := a.Tools[toolIndex].Name()
-		row, ok := tt.Access(name)
+		row, ok := tt.AccessNamed(name)
 		if !ok {
 			continue // scrolled out of the rendered list
 		}
@@ -292,7 +292,7 @@ func TestRailReorderKeepsThePlateAxis(t *testing.T) {
 	}
 	xs := map[float32]bool{}
 	for _, tool := range a.Tools {
-		info, ok := tt.Access(tool.Name())
+		info, ok := tt.AccessNamed(tool.Name())
 		if !ok {
 			continue // scrolled out of the rendered list
 		}

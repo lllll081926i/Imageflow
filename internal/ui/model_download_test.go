@@ -73,8 +73,8 @@ func TestChoosingAModelKeepsTheIdentifier(t *testing.T) {
 	tool.ensure()
 	app := newTestApp(t)
 	defer app.CancelStudioWork()
-	tester := myui.NewTester(func(c *myui.Context) {
-		tool.downloadPanel(c, app, newStyle(false))
+	tester := myui.NewTester(func() {
+		tool.downloadPanel(app, newStyle(false))
 	}, 720, 900)
 	first := upscale.DownloadableModels()[0].Name
 	if tool.downloadModel != first {
@@ -106,8 +106,8 @@ func TestChoosingAModelKeepsTheIdentifier(t *testing.T) {
 
 func TestModelDownloadSettingsControlsPersist(t *testing.T) {
 	app := newTestApp(t)
-	tester := myui.NewTester(func(c *myui.Context) {
-		app.modelDownloadSettings(c, newStyle(false), &app.Settings)
+	tester := myui.NewTester(func() {
+		app.modelDownloadSettings(newStyle(false), &app.Settings)
 	}, 1000, 1200)
 	for _, text := range []string{"AI 模型下载", "系统代理", "代理地址（默认端口 7890）"} {
 		if !tester.HasText(text) {

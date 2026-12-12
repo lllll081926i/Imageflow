@@ -3,9 +3,26 @@ package ui
 import (
 	"image"
 
+	"github.com/disintegration/imaging"
+
 	"github.com/lllll081926i/imageflow-go/internal/batch"
 	"github.com/lllll081926i/imageflow-go/internal/codec"
 )
+
+// maxPreviewEdge 限制 UI 预览与实时工作台源图的最长边，避免 24–64MP 原图常驻数百 MB 并拖慢滑块预览。
+// 正式导出仍直接读取磁盘原图，不影响输出分辨率与画质。
+const maxPreviewEdge = 1600
+
+func fitForPreview(img image.Image) image.Image {
+	if img == nil {
+		return nil
+	}
+	b := img.Bounds()
+	if b.Dx() <= maxPreviewEdge && b.Dy() <= maxPreviewEdge {
+		return img
+	}
+	return imaging.Fit(img, maxPreviewEdge, maxPreviewEdge, imaging.Linear)
+}
 
 func (a *App) selectedPreviewPath() string {
 	a.previewMu.Lock()
@@ -16,7 +33,6 @@ func (a *App) selectedPreviewPath() string {
 func (a *App) beginPreview(path string) uint64 {
 	rows := a.Session.Snapshot()
 	a.previewMu.Lock()
-	defer a.previewMu.Unlock()
 	for _, row := range rows {
 		if row.Path == path {
 			a.previewPath = path
@@ -27,7 +43,10 @@ func (a *App) beginPreview(path string) uint64 {
 	a.previewVersion++
 	a.previewLoading = true
 	a.previewFocusPending = true
-	return a.previewVersion
+	version := a.previewVersion
+	a.previewMu.Unlock()
+	a.syncPreview()
+	return version
 }
 
 func (a *App) finishPreview(version uint64, img image.Image, err error) {
@@ -42,10 +61,15 @@ func (a *App) finishPreview(version uint64, img image.Image, err error) {
 	if err != nil {
 		a.SetStatus("预览失败：" + err.Error())
 	}
-	a.Invalidate()
+	a.post(func() {
+		a.syncPreview()
+		a.Invalidate()
+	})
 }
 
 func (a *App) setInitialPreview(path string, img image.Image) {
+	img = fitForPreview(img)
+	changed := false
 	a.previewMu.Lock()
 	if a.previewPath == "" && a.lastPreview == nil && !a.previewLoading {
 		a.previewPath = path
@@ -53,8 +77,12 @@ func (a *App) setInitialPreview(path string, img image.Image) {
 		a.lastPreview = img
 		a.previewVersion++
 		a.previewFocusPending = true
+		changed = true
 	}
 	a.previewMu.Unlock()
+	if changed {
+		a.post(func() { a.syncPreview() })
+	}
 }
 
 func (a *App) selectPreview(path string) {
@@ -75,7 +103,6 @@ func (a *App) selectPreview(path string) {
 		return
 	}
 	version := a.beginPreview(path)
-	win := a.Window
 	a.Invalidate()
 	go func() {
 		// 串行解码，只处理最新请求，限制快速按键时的解码内存。
@@ -91,16 +118,11 @@ func (a *App) selectPreview(path string) {
 		err := batch.Execute(func(_ *batch.Cancel) error {
 			opened, err := codec.OpenSRGB(path)
 			if err == nil {
-				img = opened.Image
+				img = fitForPreview(opened.Image)
 			}
 			return err
 		}, nil)
-		publish := func() { a.finishPreview(version, img, err) }
-		if win != nil {
-			win.Update(publish)
-		} else {
-			publish()
-		}
+		a.finishPreview(version, img, err)
 	}()
 }
 

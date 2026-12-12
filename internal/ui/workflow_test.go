@@ -13,6 +13,7 @@ func TestPrimaryActionFollowsPageState(t *testing.T) {
 	tester := myui.NewTester(app.View, 960, 620)
 	check := func(label string, disabled bool) {
 		t.Helper()
+		app.Sync()
 		tester.Frame()
 		action, found := tester.AccessByRole(myui.RoleButton, label)
 		if !found || action.Offscreen || action.Disabled != disabled {

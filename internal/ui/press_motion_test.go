@@ -22,7 +22,7 @@ func TestPressPoseAnimates(t *testing.T) {
 	tt := myui.NewTester(a.View, 1440, 900)
 	tt.Frame()
 
-	info, ok := tt.Access("选择输出位置")
+	info, ok := tt.AccessNamed("选择输出位置")
 	if !ok {
 		// The landing page is off, so the header's output button carries the label.
 		t.Fatalf("no output button: %v", tt.Texts())
@@ -30,23 +30,23 @@ func TestPressPoseAnimates(t *testing.T) {
 	x := info.Bounds.X + info.Bounds.W/2
 	y := info.Bounds.Y + info.Bounds.H/2
 
-	tt.Press(x, y)
-	if !tt.FramePending() {
+	tt.Press(myui.Point{X: x, Y: y}, 0)
+	if !tt.FrameRequested() {
 		t.Fatal("pressing the button asked for no frames: it jumped to its pressed size")
 	}
 	for i := 0; i < 20; i++ {
 		tt.Advance(16 * time.Millisecond)
 		tt.Frame()
 	}
-	tt.Release(x, y)
-	if !tt.FramePending() {
+	tt.Release(myui.Point{X: x, Y: y})
+	if !tt.FrameRequested() {
 		t.Fatal("releasing the button asked for no frames: the pose never came back")
 	}
 	for i := 0; i < 20; i++ {
 		tt.Advance(16 * time.Millisecond)
 		tt.Frame()
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Error("the pose is still moving after a full settle")
 	}
 }
@@ -59,21 +59,21 @@ func TestPressPoseIsAbsentWithReducedMotion(t *testing.T) {
 	tt := myui.NewTester(a.View, 1440, 900)
 	tt.Frame()
 
-	info, ok := tt.Access("选择输出位置")
+	info, ok := tt.AccessNamed("选择输出位置")
 	if !ok {
 		t.Fatalf("no output button: %v", tt.Texts())
 	}
 	x := info.Bounds.X + info.Bounds.W/2
 	y := info.Bounds.Y + info.Bounds.H/2
 
-	tt.Press(x, y)
+	tt.Press(myui.Point{X: x, Y: y}, 0)
 	tt.Frame()
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Error("reduced motion still posed the button")
 	}
-	tt.Release(x, y)
+	tt.Release(myui.Point{X: x, Y: y})
 	tt.Frame()
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Error("reduced motion asked for frames after the release")
 	}
 }

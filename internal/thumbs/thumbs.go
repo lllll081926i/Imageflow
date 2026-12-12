@@ -212,8 +212,26 @@ func pruneIfNeeded(dir string) {
 	}
 }
 
-func (c *Cache) remember(key string, info *Info) {
+func infoMemBytes(info *Info) int {
+	if info == nil {
+		return 0
+	}
 	size := len(info.Data)
+	if info.Image != nil {
+		b := info.Image.Bounds()
+		px := b.Dx() * b.Dy()
+		switch info.Image.(type) {
+		case *image.NRGBA64, *image.RGBA64:
+			size += px * 8
+		default:
+			size += px * 4
+		}
+	}
+	return size
+}
+
+func (c *Cache) remember(key string, info *Info) {
+	size := infoMemBytes(info)
 	if size <= 0 || size > 8<<20 {
 		return
 	}

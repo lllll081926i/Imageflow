@@ -17,7 +17,7 @@ func TestRailCollapseIsAnimated(t *testing.T) {
 	tt := myui.NewTester(a.View, 1440, 900)
 	tt.Frame()
 
-	open, ok := tt.Access("工具卡")
+	open, ok := tt.AccessNamed("工具卡")
 	if !ok {
 		t.Fatal("no rail")
 	}
@@ -26,8 +26,9 @@ func TestRailCollapseIsAnimated(t *testing.T) {
 	}
 
 	a.railCollapsed = true
+	a.Sync()
 	tt.Frame()
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("collapsing asked for no further frames: the width jumped")
 	}
 
@@ -36,7 +37,7 @@ func TestRailCollapseIsAnimated(t *testing.T) {
 	for i := 0; i < 40; i++ {
 		tt.Advance(16 * time.Millisecond)
 		tt.Frame()
-		if info, ok := tt.Access("工具卡"); ok {
+		if info, ok := tt.AccessNamed("工具卡"); ok {
 			seen = append(seen, info.Bounds.W)
 		}
 	}
@@ -55,7 +56,7 @@ func TestRailCollapseIsAnimated(t *testing.T) {
 	// The end state is the collapsed strip, and the labels are gone with it.
 	tt.Advance(time.Second)
 	tt.Frame()
-	collapsed, ok := tt.Access("工具卡")
+	collapsed, ok := tt.AccessNamed("工具卡")
 	if !ok {
 		t.Fatal("rail disappeared")
 	}

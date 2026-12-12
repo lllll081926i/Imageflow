@@ -20,12 +20,13 @@ func TestRailCollapseKeepsCardsInStep(t *testing.T) {
 	tt.Frame()
 
 	a.railCollapsed = true
+	a.Sync()
 	worst := float32(0)
 	for i := 0; i < 30; i++ {
 		tt.Advance(16 * time.Millisecond)
 		tt.Frame()
-		rail, okR := tt.Access("工具卡")
-		input, okI := tt.Access("输入卡")
+		rail, okR := tt.AccessNamed("工具卡")
+		input, okI := tt.AccessNamed("输入卡")
 		if !okR || !okI {
 			continue
 		}
@@ -43,11 +44,12 @@ func TestRailCollapseKeepsCardsInStep(t *testing.T) {
 
 	// Expanding is the same gesture in reverse and must stay in step too.
 	a.railCollapsed = false
+	a.Sync()
 	for i := 0; i < 30; i++ {
 		tt.Advance(16 * time.Millisecond)
 		tt.Frame()
-		rail, okR := tt.Access("工具卡")
-		input, okI := tt.Access("输入卡")
+		rail, okR := tt.AccessNamed("工具卡")
+		input, okI := tt.AccessNamed("输入卡")
 		if !okR || !okI {
 			continue
 		}
@@ -67,7 +69,7 @@ func TestReducedMotionSettlesAtOnce(t *testing.T) {
 	tt := myui.NewTester(a.View, 1440, 900)
 	tt.Frame()
 
-	open, ok := tt.Access("工具卡")
+	open, ok := tt.AccessNamed("工具卡")
 	if !ok {
 		t.Fatal("no rail")
 	}
@@ -76,8 +78,9 @@ func TestReducedMotionSettlesAtOnce(t *testing.T) {
 	}
 
 	a.railCollapsed = true
+	a.Sync()
 	tt.Frame()
-	collapsed, ok := tt.Access("工具卡")
+	collapsed, ok := tt.AccessNamed("工具卡")
 	if !ok {
 		t.Fatal("rail disappeared")
 	}
@@ -85,7 +88,7 @@ func TestReducedMotionSettlesAtOnce(t *testing.T) {
 		t.Errorf("reduced motion still animated the rail: width = %v, want %v",
 			collapsed.Bounds.W, railCollapsedWidth)
 	}
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Error("reduced motion asked for further frames")
 	}
 }
@@ -101,7 +104,7 @@ func TestSettingsHighlightFades(t *testing.T) {
 
 	// A point on the right edge of the settings row, away from its icon and text.
 	pixel := func() (uint8, uint8, uint8) {
-		info, ok := tt.Access("全局设置")
+		info, ok := tt.AccessNamed("全局设置")
 		if !ok {
 			t.Fatal("no settings button")
 		}
@@ -131,11 +134,13 @@ func TestSettingsHighlightFades(t *testing.T) {
 		}
 	}
 	a.ShowSettings = true
+	a.Sync()
 	settle()
 	if !highlighted() {
 		t.Error("settings row never reached its highlighted state")
 	}
 	a.ShowSettings = false
+	a.Sync()
 	settle()
 	if highlighted() {
 		t.Error("settings row stayed highlighted after returning to a tool")
@@ -159,14 +164,15 @@ func TestSettingsSwitchKeepsRailIdentity(t *testing.T) {
 	}
 	settle(30)
 
-	before, ok := tt.Access("选中指示")
+	before, ok := tt.AccessNamed("选中指示")
 	if !ok {
 		t.Fatal("no selection pill on the tool page")
 	}
 
 	a.ShowSettings = true
+	a.Sync()
 	tt.Frame()
-	if _, ok := tt.Access("选中指示"); !ok {
+	if _, ok := tt.AccessNamed("选中指示"); !ok {
 		t.Error("the selection pill was torn down when the settings page opened: the whole rail was rebuilt")
 	}
 
@@ -175,9 +181,10 @@ func TestSettingsSwitchKeepsRailIdentity(t *testing.T) {
 	// element kept its identity across the settings page.
 	a.ShowSettings = false
 	a.Active = 1
+	a.Sync()
 	tt.Advance(16 * time.Millisecond)
 	tt.Frame()
-	mid, ok := tt.Access("选中指示")
+	mid, ok := tt.AccessNamed("选中指示")
 	if !ok {
 		t.Fatal("selection pill missing after returning to a tool")
 	}

@@ -302,7 +302,7 @@ func TestCollageMarkToolsAddMarks(t *testing.T) {
 	tt := myui.NewTester(a.View, 1440, 3300)
 	waitForCollagePreview(t, tool, tt)
 
-	if _, ok := tt.Access("拼图画布"); !ok {
+	if _, ok := tt.AccessNamed("拼图画布"); !ok {
 		t.Fatalf("the preview canvas has no accessible label: %v", tt.Texts())
 	}
 
@@ -316,7 +316,7 @@ func TestCollageMarkToolsAddMarks(t *testing.T) {
 		}
 		// Arming a text tool reveals its text field, which moves the canvas down:
 		// the press has to re-read the box on every iteration.
-		box, ok := tt.Access("拼图画布")
+		box, ok := tt.AccessNamed("拼图画布")
 		if !ok {
 			t.Fatalf("%s: the canvas vanished", collageMarkTools[i].Label)
 		}
@@ -334,12 +334,12 @@ func TestCollageMarkToolsAddMarks(t *testing.T) {
 		fromY := picture.Y + picture.H*float32(frac[1])
 		toX := fromX + 40
 		toY := fromY + 30
-		tt.Press(fromX, fromY)
-		tt.Move(toX, toY)
+		tt.Press(myui.Point{X: fromX, Y: fromY}, 0)
+		tt.MoveTo(myui.Point{X: toX, Y: toY})
 		if tool.draftMark == nil {
 			t.Fatalf("%s: no mark is being dragged", collageMarkTools[i].Label)
 		}
-		tt.Release(toX, toY)
+		tt.Release(myui.Point{X: toX, Y: toY})
 		tt.Frame()
 	}
 	if len(tool.marks) != len(collageMarkTools) {
@@ -551,13 +551,13 @@ func TestCollageCanvasArrowKeysNudgeTheSelectedCell(t *testing.T) {
 	tt := myui.NewTester(a.View, 1440, 900)
 	waitForCollagePreview(t, tool, tt)
 
-	box, ok := tt.Access("拼图画布")
+	box, ok := tt.AccessNamed("拼图画布")
 	if !ok {
 		t.Fatalf("no canvas: %v", tt.Texts())
 	}
 	x, y := box.Bounds.X+box.Bounds.W*0.25, box.Bounds.Y+box.Bounds.H*0.25
-	tt.Press(x, y)
-	tt.Release(x, y)
+	tt.Press(myui.Point{X: x, Y: y}, 0)
+	tt.Release(myui.Point{X: x, Y: y})
 	tt.Frame()
 	before := a.selectedPreviewPath()
 
@@ -693,7 +693,7 @@ func TestCollageMarkSelectionAndDrag(t *testing.T) {
 	tt := myui.NewTester(a.View, 1440, 900)
 	waitForCollagePreview(t, tool, tt)
 
-	box, ok := tt.Access("拼图画布")
+	box, ok := tt.AccessNamed("拼图画布")
 	if !ok {
 		t.Fatalf("no canvas: %v", tt.Texts())
 	}
@@ -704,7 +704,7 @@ func TestCollageMarkSelectionAndDrag(t *testing.T) {
 	fit := previewFitRect(myui.Rect{X: box.Bounds.X, Y: box.Bounds.Y, W: box.Bounds.W, H: box.Bounds.H}, cw, ch)
 	hitX := fit.X + fit.W*0.3
 	hitY := fit.Y + fit.H*0.3
-	tt.Press(hitX, hitY)
+	tt.Press(myui.Point{X: hitX, Y: hitY}, 0)
 	tt.Frame()
 	if tool.selectedMark != 0 {
 		t.Fatalf("pressing the mark selected %d, want 0", tool.selectedMark)
@@ -713,8 +713,8 @@ func TestCollageMarkSelectionAndDrag(t *testing.T) {
 		t.Error("pressing the mark also grabbed the cell behind it")
 	}
 
-	tt.Move(hitX+60, hitY+40)
-	tt.Release(hitX+60, hitY+40)
+	tt.MoveTo(myui.Point{X: hitX + 60, Y: hitY + 40})
+	tt.Release(myui.Point{X: hitX + 60, Y: hitY + 40})
 	tt.Frame()
 	m := tool.marks[0]
 	if m.X1 <= 0.3 {
@@ -729,8 +729,8 @@ func TestCollageMarkSelectionAndDrag(t *testing.T) {
 
 	// Outside every mark, a press selects the cell instead.
 	away := previewFitRect(myui.Rect{X: box.Bounds.X, Y: box.Bounds.Y, W: box.Bounds.W, H: box.Bounds.H}, cw, ch)
-	tt.Press(away.X+away.W*0.85, away.Y+away.H*0.85)
-	tt.Release(away.X+away.W*0.85, away.Y+away.H*0.85)
+	tt.Press(myui.Point{X: away.X + away.W*0.85, Y: away.Y + away.H*0.85}, 0)
+	tt.Release(myui.Point{X: away.X + away.W*0.85, Y: away.Y + away.H*0.85})
 	tt.Frame()
 	if tool.selectedMark != -1 {
 		t.Errorf("a press away from the marks kept mark %d selected", tool.selectedMark)
@@ -792,21 +792,21 @@ func TestCollageCanvasTakesPointerInput(t *testing.T) {
 	tt := myui.NewTester(a.View, 1440, 900)
 	waitForCollagePreview(t, tool, tt)
 
-	box, ok := tt.Access("拼图画布")
+	box, ok := tt.AccessNamed("拼图画布")
 	if !ok {
 		t.Fatalf("the preview canvas has no accessible label: %v", tt.Texts())
 	}
 	x, y := box.Bounds.X+box.Bounds.W*0.25, box.Bounds.Y+box.Bounds.H*0.25
-	tt.Press(x, y)
-	tt.Release(x, y)
+	tt.Press(myui.Point{X: x, Y: y}, 0)
+	tt.Release(myui.Point{X: x, Y: y})
 	tt.Frame()
 	if tool.selectedCell != 0 {
 		t.Fatalf("clicked cell = %d, want 0", tool.selectedCell)
 	}
 
-	tt.Press(x, y)
-	tt.Move(x+40, y+20)
-	tt.Release(x+40, y+20)
+	tt.Press(myui.Point{X: x, Y: y}, 0)
+	tt.MoveTo(myui.Point{X: x + 40, Y: y + 20})
+	tt.Release(myui.Point{X: x + 40, Y: y + 20})
 	tt.Frame()
 	frame, tracked := tool.frames[0]
 	if !tracked {

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lllll081926i/imageflow-go/internal/engine"
 )
@@ -16,7 +17,7 @@ func acceptanceTypeSearch(t *testing.T, tester *myui.Tester, query string) {
 	t.Helper()
 	for _, field := range tester.AccessAll() {
 		if strings.HasPrefix(field.Placeholder, "搜索工具") && !field.Offscreen {
-			tester.ClickAt(field.Bounds.X+field.Bounds.W/2, field.Bounds.Y+field.Bounds.H/2)
+			tester.ClickAt(myui.Point{X: field.Bounds.X + field.Bounds.W/2, Y: field.Bounds.Y + field.Bounds.H/2})
 			tester.Key(myui.Ctrl, myui.KeyA)
 			tester.Type(query)
 			tester.Frame()
@@ -71,10 +72,11 @@ func TestReleaseResponsivePages(t *testing.T) {
 				app := newTestApp(t)
 				app.Settings.UIReducedMotion = true
 				defer app.CancelStudioWork()
-				tester := myui.NewTester(app.View, size.width, size.height)
+				tester := myui.NewTester(app.View, float32(size.width), float32(size.height))
 				tester.SetDark(dark)
 				for index, tool := range app.Tools {
 					app.Active = index
+					app.Sync()
 					tester.Frame()
 					button, found := tester.AccessByRole(myui.RoleButton, app.actionLabel())
 					if !found || button.Offscreen || button.Bounds.W < 32 || button.Bounds.H < 20 ||
@@ -102,8 +104,8 @@ func TestReleaseResponsivePages(t *testing.T) {
 }
 
 func acceptancePanel(app *App, tool Tool) *myui.Tester {
-	return myui.NewTester(func(c *myui.Context) {
-		myui.Column(c).Width(440).Gap(10).Children(func() { tool.Panel(c, app) })
+	return myui.NewTester(func() {
+		myui.Column().Style(s.Width(440), s.Gap(10)).Children(func() { tool.Panel(app) })
 	}, 460, 2600)
 }
 
@@ -190,7 +192,7 @@ func TestReleasePixelColorTyping(t *testing.T) {
 	tester := acceptancePanel(app, tool)
 	for _, field := range tester.AccessAll() {
 		if field.Placeholder == "#RRGGBB" {
-			tester.ClickAt(field.Bounds.X+field.Bounds.W/2, field.Bounds.Y+field.Bounds.H/2)
+			tester.ClickAt(myui.Point{X: field.Bounds.X + field.Bounds.W/2, Y: field.Bounds.Y + field.Bounds.H/2})
 			tester.Key(myui.Ctrl, myui.KeyA)
 			tester.Type("#123456")
 			tester.Frame()
@@ -211,7 +213,7 @@ func TestReleaseCanvasDerivedSliderInteraction(t *testing.T) {
 	tester := acceptancePanel(app, tool)
 	for _, field := range tester.AccessAll() {
 		if field.Role == myui.RoleSlider && field.Min == 8 && field.Max == 200 {
-			tester.ClickAt(field.Bounds.X+field.Bounds.W*0.7, field.Bounds.Y+field.Bounds.H/2)
+			tester.ClickAt(myui.Point{X: field.Bounds.X + field.Bounds.W*0.7, Y: field.Bounds.Y + field.Bounds.H/2})
 			tester.Frame()
 			if tool.layers[0].FontSize <= 24 {
 				t.Fatalf("字号滑块参数丢失：%d", tool.layers[0].FontSize)

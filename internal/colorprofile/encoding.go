@@ -203,8 +203,7 @@ func initSRGBLUT() {
 	}
 }
 
-func srgbEncode(v float64) uint16 {
-	srgbLUTOnce.Do(initSRGBLUT)
+func srgbEncodeFast(v float64) uint16 {
 	if v <= 0 {
 		return 0
 	}
@@ -212,6 +211,21 @@ func srgbEncode(v float64) uint16 {
 		return 65535
 	}
 	return srgbLUT[int(v*65535+0.5)]
+}
+
+func srgbEncode(v float64) uint16 {
+	srgbLUTOnce.Do(initSRGBLUT)
+	return srgbEncodeFast(v)
+}
+
+func srgbEncode8(v float64) uint8 {
+	if v <= 0 {
+		return 0
+	}
+	if v >= 1 {
+		return 255
+	}
+	return uint8((uint32(srgbLUT[int(v*65535+0.5)])*255 + 32768) / 65535)
 }
 
 func parallelRowsCP(h, total int, fn func(y0, y1 int)) {
@@ -248,18 +262,23 @@ func DecodeEncoding(img image.Image, e Encoding) (image.Image, error) {
 	srgbLUTOnce.Do(initSRGBLUT)
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
-	out := image.NewNRGBA64(image.Rect(0, 0, w, h))
-	if w <= 0 || h <= 0 {
-		return out, nil
-	}
 	hdr := e.Transfer == 16 || e.Transfer == 18
+
+	nrgbaSrc, isNRGBA := img.(*image.NRGBA)
+	rgbaSrc, isRGBA := img.(*image.RGBA)
+	ycbcrSrc, isYCbCr := img.(*image.YCbCr)
+	nrgba64Src, isNRGBA64 := img.(*image.NRGBA64)
+	eightBit := isNRGBA || isRGBA || isYCbCr
+
+	if w <= 0 || h <= 0 {
+		if eightBit && !hdr {
+			return image.NewNRGBA(image.Rect(0, 0, w, h)), nil
+		}
+		return image.NewNRGBA64(image.Rect(0, 0, w, h)), nil
+	}
 
 	var curve16 *[65536]float64
 	var curve8 [256]float64
-	_, isNRGBA := img.(*image.NRGBA)
-	_, isRGBA := img.(*image.RGBA)
-	_, isYCbCr := img.(*image.YCbCr)
-	eightBit := isNRGBA || isRGBA || isYCbCr
 	if eightBit {
 		for i := range curve8 {
 			curve8[i] = e.linear(float64(i) / 255)
@@ -271,15 +290,79 @@ func DecodeEncoding(img image.Image, e Encoding) (image.Image, error) {
 		}
 	}
 
-	readPixel := func(x, y int) (r, g, bl float64, a uint16) {
-		switch s := img.(type) {
-		case *image.NRGBA:
-			so := s.PixOffset(b.Min.X+x, b.Min.Y+y)
-			return curve8[s.Pix[so+0]], curve8[s.Pix[so+1]], curve8[s.Pix[so+2]], uint16(s.Pix[so+3]) * 257
-		case *image.RGBA:
-			so := s.PixOffset(b.Min.X+x, b.Min.Y+y)
-			pa := s.Pix[so+3]
-			pr, pg, pb := s.Pix[so+0], s.Pix[so+1], s.Pix[so+2]
+	// Fast 8-bit SDR path: outputs *image.NRGBA directly (halves memory and avoids later asNRGBA copy).
+	if eightBit && !hdr {
+		out := image.NewNRGBA(image.Rect(0, 0, w, h))
+		m00, m01, m02 := m[0][0], m[0][1], m[0][2]
+		m10, m11, m12 := m[1][0], m[1][1], m[1][2]
+		m20, m21, m22 := m[2][0], m[2][1], m[2][2]
+		parallelRowsCP(h, w*h, func(y0, y1 int) {
+			switch {
+			case isNRGBA:
+				for y := y0; y < y1; y++ {
+					sRow := nrgbaSrc.Pix[nrgbaSrc.PixOffset(b.Min.X, b.Min.Y+y):]
+					dRow := out.Pix[y*out.Stride:]
+					for x := range w {
+						o := x * 4
+						cr, cg, cb := curve8[sRow[o+0]], curve8[sRow[o+1]], curve8[sRow[o+2]]
+						dRow[o+0] = srgbEncode8(m00*cr + m01*cg + m02*cb)
+						dRow[o+1] = srgbEncode8(m10*cr + m11*cg + m12*cb)
+						dRow[o+2] = srgbEncode8(m20*cr + m21*cg + m22*cb)
+						dRow[o+3] = sRow[o+3]
+					}
+				}
+			case isRGBA:
+				for y := y0; y < y1; y++ {
+					sRow := rgbaSrc.Pix[rgbaSrc.PixOffset(b.Min.X, b.Min.Y+y):]
+					dRow := out.Pix[y*out.Stride:]
+					for x := range w {
+						o := x * 4
+						pa := sRow[o+3]
+						pr, pg, pb := sRow[o+0], sRow[o+1], sRow[o+2]
+						if pa > 0 && pa < 255 {
+							ia := uint32(pa)
+							pr = uint8(min(255, (uint32(pr)*255+ia/2)/ia))
+							pg = uint8(min(255, (uint32(pg)*255+ia/2)/ia))
+							pb = uint8(min(255, (uint32(pb)*255+ia/2)/ia))
+						}
+						cr, cg, cb := curve8[pr], curve8[pg], curve8[pb]
+						dRow[o+0] = srgbEncode8(m00*cr + m01*cg + m02*cb)
+						dRow[o+1] = srgbEncode8(m10*cr + m11*cg + m12*cb)
+						dRow[o+2] = srgbEncode8(m20*cr + m21*cg + m22*cb)
+						dRow[o+3] = pa
+					}
+				}
+			case isYCbCr:
+				for y := y0; y < y1; y++ {
+					sy := b.Min.Y + y
+					dRow := out.Pix[y*out.Stride:]
+					for x := range w {
+						sx := b.Min.X + x
+						pr, pg, pb := color.YCbCrToRGB(ycbcrSrc.Y[ycbcrSrc.YOffset(sx, sy)], ycbcrSrc.Cb[ycbcrSrc.COffset(sx, sy)], ycbcrSrc.Cr[ycbcrSrc.COffset(sx, sy)])
+						cr, cg, cb := curve8[pr], curve8[pg], curve8[pb]
+						o := x * 4
+						dRow[o+0] = srgbEncode8(m00*cr + m01*cg + m02*cb)
+						dRow[o+1] = srgbEncode8(m10*cr + m11*cg + m12*cb)
+						dRow[o+2] = srgbEncode8(m20*cr + m21*cg + m22*cb)
+						dRow[o+3] = 255
+					}
+				}
+			}
+		})
+		return out, nil
+	}
+
+	out := image.NewNRGBA64(image.Rect(0, 0, w, h))
+	m00, m01, m02 := m[0][0], m[0][1], m[0][2]
+	m10, m11, m12 := m[1][0], m[1][1], m[1][2]
+	m20, m21, m22 := m[2][0], m[2][1], m[2][2]
+
+	readPixelSlow := func(x, y int) (r, g, bl float64, a uint16) {
+		switch {
+		case isRGBA:
+			so := rgbaSrc.PixOffset(b.Min.X+x, b.Min.Y+y)
+			pa := rgbaSrc.Pix[so+3]
+			pr, pg, pb := rgbaSrc.Pix[so+0], rgbaSrc.Pix[so+1], rgbaSrc.Pix[so+2]
 			if pa > 0 && pa < 255 {
 				ia := uint32(pa)
 				pr = uint8(min(255, (uint32(pr)*255+ia/2)/ia))
@@ -287,12 +370,12 @@ func DecodeEncoding(img image.Image, e Encoding) (image.Image, error) {
 				pb = uint8(min(255, (uint32(pb)*255+ia/2)/ia))
 			}
 			return curve8[pr], curve8[pg], curve8[pb], uint16(pa) * 257
-		case *image.YCbCr:
+		case isYCbCr:
 			sx, sy := b.Min.X+x, b.Min.Y+y
-			pr, pg, pb := color.YCbCrToRGB(s.Y[s.YOffset(sx, sy)], s.Cb[s.COffset(sx, sy)], s.Cr[s.COffset(sx, sy)])
+			pr, pg, pb := color.YCbCrToRGB(ycbcrSrc.Y[ycbcrSrc.YOffset(sx, sy)], ycbcrSrc.Cb[ycbcrSrc.COffset(sx, sy)], ycbcrSrc.Cr[ycbcrSrc.COffset(sx, sy)])
 			return curve8[pr], curve8[pg], curve8[pb], 65535
-		case *image.NRGBA64:
-			c := s.NRGBA64At(b.Min.X+x, b.Min.Y+y)
+		case isNRGBA64:
+			c := nrgba64Src.NRGBA64At(b.Min.X+x, b.Min.Y+y)
 			return curve16[c.R], curve16[c.G], curve16[c.B], c.A
 		default:
 			c := straightPixel(img, b.Min.X+x, b.Min.Y+y)
@@ -303,21 +386,47 @@ func DecodeEncoding(img image.Image, e Encoding) (image.Image, error) {
 	peak := 203.0
 	if hdr {
 		var peakMu sync.Mutex
+		isHLG := e.Transfer == 18
 		parallelRowsCP(h, w*h, func(y0, y1 int) {
 			lPeak := 203.0
-			for y := y0; y < y1; y++ {
-				for x := 0; x < w; x++ {
-					cr, cg, cb, ca := readPixel(x, y)
-					if ca == 0 {
-						continue
+			if isNRGBA {
+				for y := y0; y < y1; y++ {
+					sRow := nrgbaSrc.Pix[nrgbaSrc.PixOffset(b.Min.X, b.Min.Y+y):]
+					for x := range w {
+						o := x * 4
+						if sRow[o+3] == 0 {
+							continue
+						}
+						cr, cg, cb := curve8[sRow[o+0]], curve8[sRow[o+1]], curve8[sRow[o+2]]
+						v0 := m00*cr + m01*cg + m02*cb
+						v1 := m10*cr + m11*cg + m12*cb
+						v2 := m20*cr + m21*cg + m22*cb
+						lum := .2126*v0 + .7152*v1 + .0722*v2
+						if isHLG && lum > 0 {
+							lum *= 1000 * math.Pow(lum, .2)
+						}
+						if lum > lPeak {
+							lPeak = lum
+						}
 					}
-					v := m.vec([3]float64{cr, cg, cb})
-					lum := .2126*v[0] + .7152*v[1] + .0722*v[2]
-					if e.Transfer == 18 && lum > 0 {
-						lum *= 1000 * math.Pow(lum, .2)
-					}
-					if lum > lPeak {
-						lPeak = lum
+				}
+			} else {
+				for y := y0; y < y1; y++ {
+					for x := range w {
+						cr, cg, cb, ca := readPixelSlow(x, y)
+						if ca == 0 {
+							continue
+						}
+						v0 := m00*cr + m01*cg + m02*cb
+						v1 := m10*cr + m11*cg + m12*cb
+						v2 := m20*cr + m21*cg + m22*cb
+						lum := .2126*v0 + .7152*v1 + .0722*v2
+						if isHLG && lum > 0 {
+							lum *= 1000 * math.Pow(lum, .2)
+						}
+						if lum > lPeak {
+							lPeak = lum
+						}
 					}
 				}
 			}
@@ -331,41 +440,57 @@ func DecodeEncoding(img image.Image, e Encoding) (image.Image, error) {
 
 	white := min(10000.0, peak) / 203
 	invWhite2 := 1 / (white * white)
+	const inv203 = 1.0 / 203.0
+	isHLG := e.Transfer == 18
 	parallelRowsCP(h, w*h, func(y0, y1 int) {
 		for y := y0; y < y1; y++ {
 			dRow := out.Pix[y*out.Stride:]
-			for x := 0; x < w; x++ {
-				cr, cg, cb, ca := readPixel(x, y)
-				v := m.vec([3]float64{cr, cg, cb})
-				if e.Transfer == 18 {
-					ly := max(0.0, .2126*v[0]+.7152*v[1]+.0722*v[2])
+			var sRow []byte
+			if isNRGBA {
+				sRow = nrgbaSrc.Pix[nrgbaSrc.PixOffset(b.Min.X, b.Min.Y+y):]
+			}
+			for x := range w {
+				var cr, cg, cb float64
+				var ca uint16
+				if isNRGBA {
+					so := x * 4
+					cr, cg, cb = curve8[sRow[so+0]], curve8[sRow[so+1]], curve8[sRow[so+2]]
+					ca = uint16(sRow[so+3]) * 257
+				} else {
+					cr, cg, cb, ca = readPixelSlow(x, y)
+				}
+				v0 := m00*cr + m01*cg + m02*cb
+				v1 := m10*cr + m11*cg + m12*cb
+				v2 := m20*cr + m21*cg + m22*cb
+				if isHLG {
+					ly := max(0.0, .2126*v0+.7152*v1+.0722*v2)
 					s := 1000 * math.Pow(ly, .2)
-					v[0] *= s
-					v[1] *= s
-					v[2] *= s
+					v0 *= s
+					v1 *= s
+					v2 *= s
 				}
 				if hdr {
-					lum := max(0.0, .2126*v[0]+.7152*v[1]+.0722*v[2]) / 203
+					lum := max(0.0, .2126*v0+.7152*v1+.0722*v2) * inv203
 					if lum > 0 {
-						s := (1 + lum*invWhite2) / (1 + lum) / 203
-						v[0] *= s
-						v[1] *= s
-						v[2] *= s
+						s := (1 + lum*invWhite2) / (1 + lum) * inv203
+						v0 *= s
+						v1 *= s
+						v2 *= s
 					} else {
-						v[0], v[1], v[2] = 0, 0, 0
+						v0, v1, v2 = 0, 0, 0
 					}
-					maxv := max(v[0], v[1], v[2])
+					maxv := max(v0, max(v1, v2))
 					if maxv > 1 {
 						invMax := 1 / maxv
-						v[0] *= invMax
-						v[1] *= invMax
-						v[2] *= invMax
+						v0 *= invMax
+						v1 *= invMax
+						v2 *= invMax
 					}
 				}
 				o := x * 8
-				binary.BigEndian.PutUint16(dRow[o+0:], srgbEncode(v[0]))
-				binary.BigEndian.PutUint16(dRow[o+2:], srgbEncode(v[1]))
-				binary.BigEndian.PutUint16(dRow[o+4:], srgbEncode(v[2]))
+				binary.BigEndian.PutUint16(dRow[o+0:], srgbEncodeFast(v0))
+				binary.BigEndian.PutUint16(dRow[o+2:], srgbEncodeFast(v1))
+				binary.BigEndian.PutUint16(dRow[o+4:], srgbEncodeFast(v2))
 				binary.BigEndian.PutUint16(dRow[o+6:], ca)
 			}
 		}

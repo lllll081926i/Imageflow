@@ -35,8 +35,10 @@ var pageWorkflows = map[string]pageWorkflow{
 	ToolAnalysis:   {"分析图片", "选择列表中的图片，也可在参数区单独选图"},
 	ToolPixel:      {"导出像素图", "添加图片，再选择像素尺寸和配色"},
 	ToolEmote:      {"导出表情", "添加静图或动图，再选择表情规格"},
-	ToolUpscale:    {"放大图片", "添加图片，也可在 AI 面板粘贴剪贴板图片"},
-	ToolCutout:     {"导出透明 PNG", "添加图片，再选择抠图模型；输出固定为透明 PNG"},
+	ToolUpscale:  {"放大图片", "添加图片，也可在 AI 面板粘贴剪贴板图片"},
+	ToolCutout:   {"导出透明 PNG", "添加图片，再选择抠图模型；支持换底与证件照排版"},
+	ToolMetadata: {"无损脱敏导出", "添加图片以检视 EXIF 与 GPS 定位，一键无损清除隐私"},
+	ToolDedupe:   {"开始查重", "添加多张图片或文件夹，快速识别重复与视觉相似图"},
 }
 
 func workflowFor(tool Tool) pageWorkflow {
@@ -50,6 +52,11 @@ func workflowFor(tool Tool) pageWorkflow {
 		switch gifActionKeys[current.action] {
 		case "reverse":
 			workflow.action = "导出倒放动图"
+		case "boomerang":
+			workflow.action = "导出往返动图"
+		case "create":
+			workflow.action = "合成动图"
+			workflow.input = "添加多张静态图片，按顺序合成为动图"
 		case "change_speed":
 			workflow.action = "导出变速动图"
 		case "compress":
@@ -99,6 +106,10 @@ func (a *App) pageAction(tool Tool) (string, *myui.SVG, bool, func()) {
 		}
 	case *UpscaleTool:
 		return current.primaryAction(a)
+	case *DedupeTool:
+		if _, busy, _ := current.scanJob.snapshot(); busy {
+			return "正在查重…", lucide.Layers(), true, a.Start
+		}
 	case *AnalysisTool:
 		if current.busy {
 			return "正在分析…", lucide.Activity(), true, a.Start

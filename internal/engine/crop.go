@@ -24,6 +24,9 @@ type ResizeRequest struct {
 	Value        float64 `json:"value"`
 	OutputFormat string  `json:"output_format"`
 	Quality      int     `json:"quality"`
+	NoUpscale    bool    `json:"no_upscale,omitempty"`
+	// Filter selects the resampling kernel: "" / "lanczos", "catmullrom", "linear", "nearest".
+	Filter string `json:"filter,omitempty"`
 }
 
 // Resize scales one image by percent, long edge or short edge.
@@ -62,7 +65,7 @@ func Resize(req ResizeRequest) Result {
 	default:
 		return Fail("BAD_INPUT", "未知的缩放模式: "+req.Mode)
 	}
-	resized, err := applyResize(img, spec)
+	resized, err := applyResizeWithOptions(img, spec, req.NoUpscale, req.Filter)
 	if err != nil {
 		return Fail("OUTPUT_TOO_LARGE", err.Error())
 	}

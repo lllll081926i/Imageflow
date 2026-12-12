@@ -400,6 +400,11 @@ type ScreenshotRequest struct {
 	// into that ratio instead of hugging the picture.
 	AspectW, AspectH float64
 
+	// WindowStyle adds optional desktop/browser window chrome above the screenshot:
+	// "" (none), "macos" (light traffic lights), "macos_dark", or "browser".
+	WindowStyle string `json:"window_style,omitempty"`
+	WindowTitle string `json:"window_title,omitempty"`
+
 	Quality int `json:"quality"`
 }
 
@@ -418,7 +423,13 @@ func RenderScreenshot(img image.Image, req ScreenshotRequest) (image.Image, erro
 	shadow := clampInt(req.ShadowDistance, 0, 120)
 	border := clampInt(req.BorderWidth, 0, 40)
 
-	innerW, innerH := b.Dx(), b.Dy()
+	chromeH := 0
+	winStyle := strings.ToLower(strings.TrimSpace(req.WindowStyle))
+	if winStyle == "macos" || winStyle == "macos_dark" || winStyle == "browser" {
+		chromeH = clamp(b.Dx()/28, 32, 46)
+	}
+
+	innerW, innerH := b.Dx(), b.Dy()+chromeH
 	// The shadow needs room on all four sides, otherwise it is clipped by the
 	// canvas edge and reads as a cut-off band.
 	shadowPad := shadow * 2
@@ -428,7 +439,6 @@ func RenderScreenshot(img image.Image, req ScreenshotRequest) (image.Image, erro
 		target := req.AspectW / req.AspectH
 		current := float64(canvasW) / float64(canvasH)
 		if current < target {
-			// Too tall: widen.
 			wantW := int(float64(canvasH) * target)
 			canvasW = wantW
 		} else if current > target {
@@ -447,8 +457,6 @@ func RenderScreenshot(img image.Image, req ScreenshotRequest) (image.Image, erro
 		roundCanvas(canvas, frameRadius)
 	}
 
-	// Where the picture sits: centred, which also keeps a letterboxed frame
-	// balanced.
 	px := (canvasW - innerW) / 2
 	py := (canvasH - innerH) / 2
 
@@ -464,7 +472,10 @@ func RenderScreenshot(img image.Image, req ScreenshotRequest) (image.Image, erro
 	}
 
 	picture := image.NewNRGBA(image.Rect(0, 0, innerW, innerH))
-	draw.Draw(picture, picture.Bounds(), img, b.Min, draw.Src)
+	if chromeH > 0 {
+		drawWindowChrome(picture, innerW, chromeH, winStyle, req.WindowTitle)
+	}
+	draw.Draw(picture, image.Rect(0, chromeH, innerW, innerH), img, b.Min, draw.Src)
 	if radius > 0 {
 		picture = roundedNRGBA(picture, radius)
 	}
@@ -475,9 +486,115 @@ func RenderScreenshot(img image.Image, req ScreenshotRequest) (image.Image, erro
 		if strings.TrimSpace(req.BorderColor) == "" {
 			col = color.NRGBA{R: 229, G: 231, B: 235, A: 255}
 		}
-		drawRectOutline(canvas, px, py, px+innerW, py+innerH, float64(border), col)
+		if radius > 0 {
+			drawRoundedRectOutline(canvas, px, py, px+innerW, py+innerH, float64(radius), float64(border), col)
+		} else {
+			drawRectOutline(canvas, px, py, px+innerW, py+innerH, float64(border), col)
+		}
 	}
 	return canvas, nil
+}
+
+func drawWindowChrome(dst *image.NRGBA, w, h int, style, title string) {
+	dark := style == "macos_dark"
+	bg := color.NRGBA{R: 245, G: 245, B: 247, A: 255}
+	div := color.NRGBA{R: 226, G: 228, B: 232, A: 255}
+	txtCol := color.NRGBA{R: 96, G: 102, B: 112, A: 255}
+	if dark {
+		bg = color.NRGBA{R: 42, G: 43, B: 48, A: 255}
+		div = color.NRGBA{R: 62, G: 64, B: 70, A: 255}
+		txtCol = color.NRGBA{R: 186, G: 190, B: 198, A: 255}
+	}
+	fillRect(dst, 0, 0, float64(w), float64(h), bg)
+	fillRect(dst, 0, float64(h-1), float64(w), float64(h), div)
+
+	// macOS traffic-light buttons
+	dotR := max(4.5, float64(h)*0.16)
+	cy := float64(h) / 2
+	dots := []color.NRGBA{
+		{255, 95, 86, 255},
+		{255, 189, 46, 255},
+		{39, 201, 63, 255},
+	}
+	startX := float64(h) * 0.55
+	gap := dotR * 3.1
+	for i, c := range dots {
+		cx := startX + float64(i)*gap
+		fillEllipse(dst, cx-dotR, cy-dotR, cx+dotR, cy+dotR, c)
+	}
+
+	if style == "browser" && w > 240 {
+		pillW := min(float64(w)*0.48, 360)
+		pillH := float64(h) * 0.58
+		pillX := (float64(w) - pillW) / 2
+		pillY := (float64(h) - pillH) / 2
+		pill := image.NewNRGBA(image.Rect(0, 0, int(pillW), int(pillH)))
+		fillRect(pill, 0, 0, pillW, pillH, color.NRGBA{255, 255, 255, 255})
+		maskRoundedCorners(pill, pillH/2, color.NRGBA{})
+		drawRoundedRectOutline(pill, 0, 0, int(pillW), int(pillH), pillH/2, 1, div)
+		draw.Draw(dst, image.Rect(int(pillX), int(pillY), int(pillX)+int(pillW), int(pillY)+int(pillH)), pill, image.Point{}, draw.Over)
+		if strings.TrimSpace(title) == "" {
+			title = "imageflow.app"
+		}
+	}
+	if t := strings.TrimSpace(title); t != "" {
+		fontSize := max(11, int(float64(h)*0.36+0.5))
+		fontMu.Lock()
+		face, ferr := FontFace("", fontSize, 72, false)
+		var tw float32
+		if ferr == nil {
+			tw = measureLocked(t, face)
+		}
+		fontMu.Unlock()
+		if ferr == nil && tw > 0 {
+			tx := (float32(w) - tw) / 2
+			ty := float32(h)*0.5 + float32(fontSize)*0.36
+			_, _ = DrawText(dst, t, tx, ty, TextOptions{
+				Size:  fontSize,
+				Color: txtCol,
+			})
+		}
+	}
+}
+
+// drawRoundedRectOutline renders a smooth SDF stroke along a rounded rectangle.
+func drawRoundedRectOutline(dst *image.NRGBA, x1, y1, x2, y2 int, radius, width float64, col color.NRGBA) {
+	if width <= 0 || x2 <= x1 || y2 <= y1 {
+		return
+	}
+	rw, rh := float64(x2-x1), float64(y2-y1)
+	r := math.Min(radius, math.Min(rw, rh)/2)
+	halfW := rw / 2
+	halfH := rh / 2
+	cx := float64(x1) + halfW
+	cy := float64(y1) + halfH
+	bx := halfW - r
+	by := halfH - r
+	halfStroke := width / 2
+
+	b := dst.Bounds()
+	pad := int(math.Ceil(halfStroke)) + 1
+	minX := max(b.Min.X, x1-pad)
+	maxX := min(b.Max.X, x2+pad)
+	minY := max(b.Min.Y, y1-pad)
+	maxY := min(b.Max.Y, y2+pad)
+
+	for y := minY; y < maxY; y++ {
+		dy := math.Abs(float64(y)+0.5-cy) - by
+		qy := max(dy, 0)
+		for x := minX; x < maxX; x++ {
+			dx := math.Abs(float64(x)+0.5-cx) - bx
+			qx := max(dx, 0)
+			dist := math.Hypot(qx, qy) + min(max(dx, dy), 0) - r
+			band := math.Abs(dist) - halfStroke
+			if band < 0.75 {
+				cov := clampF(0.75-band, 0, 1)
+				if cov > 0 {
+					blendPixel(dst, x, y, col, uint8(cov*255+0.5))
+				}
+			}
+		}
+	}
 }
 
 // paintFrameBackground fills the frame with a colour, a gradient or a picture.

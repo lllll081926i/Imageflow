@@ -342,6 +342,22 @@ func RunGIF(req GIFRequest) Result {
 		})
 	case "", "reverse":
 		return transformAnimation(req, func(a *Animation) error { reverseFrames(a); return nil })
+	case "boomerang":
+		return transformAnimation(req, func(a *Animation) error {
+			if len(a.Frames) < 2 {
+				return nil
+			}
+			extra := make([]Frame, 0, len(a.Frames)-2)
+			for i := len(a.Frames) - 2; i >= 1; i-- {
+				extra = append(extra, a.Frames[i])
+			}
+			totalFrames := len(a.Frames) + len(extra)
+			if err := animationSize(a.Width, a.Height, totalFrames); err != nil {
+				return err
+			}
+			a.Frames = append(a.Frames, extra...)
+			return nil
+		})
 	case "change_speed":
 		factor := req.SpeedFactor
 		if factor <= 0 {
@@ -365,6 +381,72 @@ func RunGIF(req GIFRequest) Result {
 		return transformAnimation(req, func(a *Animation) error { return nil })
 	}
 	return Fail("GIF_BAD_REQUEST", "未知的操作: "+req.Action)
+}
+
+// CreateAnimationFromImages synthesizes an animated GIF/APNG/WebP from a list of still images.
+func CreateAnimationFromImages(ctx context.Context, imagePaths []string, outputPath, format string, fps, maxEdge, quality, loop int) Result {
+	paths := cleanPaths(imagePaths)
+	if len(paths) < 2 {
+		return Fail("GIF_BAD_REQUEST", "多图合成动图至少需要 2 张图片")
+	}
+	if strings.TrimSpace(outputPath) == "" {
+		return Fail("GIF_BAD_REQUEST", "缺少输出路径")
+	}
+	if fps <= 0 {
+		fps = 6
+	}
+	fps = clamp(fps, 1, 30)
+	delayMS := max(20, 1000/fps)
+	targetFmt := strings.ToLower(strings.TrimSpace(format))
+	if targetFmt != "apng" && targetFmt != "webp" {
+		targetFmt = "gif"
+	}
+
+	frames := make([]Frame, 0, len(paths))
+	var canvasW, canvasH int
+	for _, p := range paths {
+		if ctx.Err() != nil {
+			return Fail("CANCELLED", "已取消")
+		}
+		opened, err := codec.OpenSRGB(p)
+		if err != nil {
+			return Fail("READ_FAILED", fmt.Sprintf("%s: %v", filepath.Base(p), err))
+		}
+		img := opened.Image
+		if canvasW == 0 {
+			b := img.Bounds()
+			canvasW, canvasH = b.Dx(), b.Dy()
+			if maxEdge > 0 && max(canvasW, canvasH) > maxEdge {
+				if canvasW >= canvasH {
+					canvasH = max(1, canvasH*maxEdge/canvasW)
+					canvasW = maxEdge
+				} else {
+					canvasW = max(1, canvasW*maxEdge/canvasH)
+					canvasH = maxEdge
+				}
+			}
+			if err := animationSize(canvasW, canvasH, len(paths)); err != nil {
+				return Fail("GIF_TOO_LARGE", err.Error())
+			}
+		}
+		b := img.Bounds()
+		if b.Dx() != canvasW || b.Dy() != canvasH {
+			img = fitImage(img, canvasW, canvasH, "contain", color.NRGBA{}, imaging.Lanczos)
+		}
+		frames = append(frames, Frame{Image: asNRGBA(img), Delay: delayMS})
+	}
+	anim := &Animation{Frames: frames, Width: canvasW, Height: canvasH, Loop: loop}
+	target := ensureExtension(outputPath, targetFmt)
+	if err := writeAnimationContext(ctx, anim, target, targetFmt, defaultQuality(quality, 80)); err != nil {
+		if ctx.Err() != nil {
+			return Fail("CANCELLED", "已取消")
+		}
+		return Fail("WRITE_FAILED", err.Error())
+	}
+	res := withSizes(OK(), paths[0], target)
+	res.OutputPath, res.Width, res.Height, res.Count = target, canvasW, canvasH, len(frames)
+	res.Message = fmt.Sprintf("已合成 %d 帧 %s 动图", len(frames), strings.ToUpper(targetFmt))
+	return res
 }
 
 func reverseFrames(a *Animation) {
@@ -395,6 +477,9 @@ func resizeFrames(a *Animation, req GIFRequest) error {
 	if width > output.MaxOutputSide || height > output.MaxOutputSide {
 		return output.ErrSizeExceeded
 	}
+	if int(width) == a.Width && int(height) == a.Height {
+		return nil
+	}
 	if err := animationSize(int(width), int(height), len(a.Frames)); err != nil {
 		return err
 	}
@@ -416,7 +501,18 @@ func resizeFrames(a *Animation, req GIFRequest) error {
 // 预算算），而“缩到 360px 的 10 秒视频”本该完全可行。
 func loadAnimationFor(req GIFRequest) (*Animation, error) {
 	if isMP4Path(req.InputPath) {
-		return loadMP4(context.Background(), req.InputPath, req.SourceFPS, req.Width, req.Height)
+		var outW, outH int
+		if req.Action == "video" || req.Action == "resize" {
+			outW, outH = req.Width, req.Height
+			if req.MaintainAR {
+				if outW > 0 {
+					outH = 0
+				} else if outH > 0 {
+					outW = 0
+				}
+			}
+		}
+		return loadMP4(context.Background(), req.InputPath, req.SourceFPS, outW, outH)
 	}
 	return LoadAnimationContext(context.Background(), req.InputPath, req.SourceFPS)
 }
@@ -738,8 +834,18 @@ func (writer animationWriter) Write(data []byte) (int, error) {
 	return writer.writer.Write(data)
 }
 
+type palLUTCache struct {
+	gen  uint32
+	tag  [32768]uint32
+	idx  [32768]uint8
+}
+
+var palLUTPool = sync.Pool{New: func() any { return new(palLUTCache) }}
+
 func adaptivePalette(img image.Image, colors int) color.Palette {
-	samples, _ := medianCut(imaging.Fit(img, 128, 128, imaging.Linear), colors, 1, 16, false)
+	b := img.Bounds()
+	stride := max(1, int(math.Ceil(math.Sqrt(float64(b.Dx()*b.Dy())/16384))))
+	samples, _ := medianCut(img, colors, stride, 16, false)
 	if len(samples) == 0 {
 		return webPalette
 	}
@@ -759,41 +865,24 @@ func toPaletted(img image.Image, colors int) *image.Paletted {
 	var palRGB [256][3]int32
 	palLen := min(len(pal), 256)
 	for i := 1; i < palLen; i++ {
-		pc := color.NRGBAModel.Convert(pal[i]).(color.NRGBA)
-		palRGB[i] = [3]int32{int32(pc.R), int32(pc.G), int32(pc.B)}
+		if nc, ok := pal[i].(color.NRGBA); ok {
+			palRGB[i] = [3]int32{int32(nc.R), int32(nc.G), int32(nc.B)}
+		} else {
+			pc := color.NRGBAModel.Convert(pal[i]).(color.NRGBA)
+			palRGB[i] = [3]int32{int32(pc.R), int32(pc.G), int32(pc.B)}
+		}
 	}
 	bounds := img.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	paletted := image.NewPaletted(image.Rect(0, 0, w, h), pal)
 
-	var lookup [32768]int16
-	for i := range lookup {
-		lookup[i] = -1
+	cache := palLUTPool.Get().(*palLUTCache)
+	cache.gen++
+	if cache.gen == 0 {
+		clear(cache.tag[:])
+		cache.gen = 1
 	}
-	resolve := func(r, g, b, a uint8) uint8 {
-		if a < 128 {
-			return 0
-		}
-		key := uint32(r>>3)<<10 | uint32(g>>3)<<5 | uint32(b>>3)
-		index := lookup[key]
-		if index < 0 {
-			best := 1
-			bestDist := int32(1 << 30)
-			ri, gi, bi := int32(r), int32(g), int32(b)
-			for i := 1; i < palLen; i++ {
-				dr := ri - palRGB[i][0]
-				dg := gi - palRGB[i][1]
-				db := bi - palRGB[i][2]
-				if d := dr*dr + dg*dg + db*db; d < bestDist {
-					bestDist = d
-					best = i
-				}
-			}
-			index = int16(best)
-			lookup[key] = index
-		}
-		return uint8(index)
-	}
+	gen := cache.gen
 
 	s := asNRGBA(img)
 	for y := 0; y < h; y++ {
@@ -801,9 +890,34 @@ func toPaletted(img image.Image, colors int) *image.Paletted {
 		dr := paletted.Pix[y*paletted.Stride:]
 		for x := 0; x < w; x++ {
 			o := x * 4
-			dr[x] = resolve(sr[o+0], sr[o+1], sr[o+2], sr[o+3])
+			if sr[o+3] < 128 {
+				dr[x] = 0
+				continue
+			}
+			r, g, b := sr[o+0], sr[o+1], sr[o+2]
+			key := uint32(r>>3)<<10 | uint32(g>>3)<<5 | uint32(b>>3)
+			if cache.tag[key] == gen {
+				dr[x] = cache.idx[key]
+				continue
+			}
+			best := 1
+			bestDist := int32(1 << 30)
+			ri, gi, bi := int32(r), int32(g), int32(b)
+			for i := 1; i < palLen; i++ {
+				dr0 := ri - palRGB[i][0]
+				dg0 := gi - palRGB[i][1]
+				db0 := bi - palRGB[i][2]
+				if d := dr0*dr0 + dg0*dg0 + db0*db0; d < bestDist {
+					bestDist = d
+					best = i
+				}
+			}
+			cache.tag[key] = gen
+			cache.idx[key] = uint8(best)
+			dr[x] = uint8(best)
 		}
 	}
+	palLUTPool.Put(cache)
 	return paletted
 }
 
@@ -826,26 +940,6 @@ outer:
 	}
 	return pal
 }()
-
-func nearestIndexPalette(c color.NRGBA, pal color.Palette) uint8 {
-	if c.A < 128 {
-		return 0
-	}
-	best := 1
-	bestDist := 1 << 30
-	for i := 1; i < len(pal); i++ {
-		pc := color.NRGBAModel.Convert(pal[i]).(color.NRGBA)
-		dr := int(c.R) - int(pc.R)
-		dg := int(c.G) - int(pc.G)
-		db := int(c.B) - int(pc.B)
-		d := dr*dr + dg*dg + db*db
-		if d < bestDist {
-			bestDist = d
-			best = i
-		}
-	}
-	return uint8(best)
-}
 
 
 

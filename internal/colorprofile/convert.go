@@ -54,10 +54,12 @@ func convert(img image.Image, profile []byte) (image.Image, error) {
 	var channels int
 	var inType, outType, intent uint64
 	space := string(profile[16:20])
-	if space == "CMYK" {
-		if _, ok := img.(*image.CMYK); !ok {
-			return nil, fmt.Errorf("CMYK ICC 必须与原始 CMYK 像素匹配")
-		}
+	_, isCMYK := img.(*image.CMYK)
+	if space == "CMYK" && !isCMYK {
+		return nil, fmt.Errorf("CMYK ICC 必须与原始 CMYK 像素匹配")
+	}
+	if isCMYK && space != "CMYK" {
+		return nil, fmt.Errorf("CMYK 像素必须使用 CMYK ICC 色彩配置，当前为 %q", space)
 	}
 
 	if eightBit {
@@ -131,42 +133,58 @@ func convert8Bit(ctx contextType, wkr *lcmsWorker, xf uint64, img image.Image, b
 		if !ok {
 			return nil, fmt.Errorf("WASM 输出缓冲区越界")
 		}
-		for i := 0; i < count; i++ {
-			idx := start + i
-			x, y := idx%w, idx/w
-			do := y*out.Stride + x*8
+		x, y := start%w, start/w
+		do := y*out.Stride + x*8
+		for i := range count {
 			so := i * 3
-			r := uint16(data[so+0]) * 257
-			g := uint16(data[so+1]) * 257
-			bl := uint16(data[so+2]) * 257
-			binary.BigEndian.PutUint16(out.Pix[do+0:], r)
-			binary.BigEndian.PutUint16(out.Pix[do+2:], g)
-			binary.BigEndian.PutUint16(out.Pix[do+4:], bl)
+			r, g, bl := data[so+0], data[so+1], data[so+2]
+			out.Pix[do+0], out.Pix[do+1] = r, r
+			out.Pix[do+2], out.Pix[do+3] = g, g
+			out.Pix[do+4], out.Pix[do+5] = bl, bl
+			x++
+			if x == w {
+				x = 0
+				y++
+				do = y * out.Stride
+			} else {
+				do += 8
+			}
 		}
 	}
 	return out, nil
 }
 
 func fill8BitChunk(img image.Image, b image.Rectangle, w, start, count, channels int, inBuf []byte, out *image.NRGBA64) {
+	x, y := start%w, start/w
+	do := y*out.Stride + x*8
 	switch s := img.(type) {
 	case *image.NRGBA:
-		for i := 0; i < count; i++ {
-			idx := start + i
-			x, y := idx%w, idx/w
-			so := s.PixOffset(b.Min.X+x, b.Min.Y+y)
-			binary.BigEndian.PutUint16(out.Pix[y*out.Stride+x*8+6:], uint16(s.Pix[so+3])*257)
+		so := s.PixOffset(b.Min.X+x, b.Min.Y+y)
+		for i := range count {
+			a := s.Pix[so+3]
+			out.Pix[do+6], out.Pix[do+7] = a, a
 			if channels == 1 {
 				inBuf[i] = uint8((77*int(s.Pix[so+0]) + 150*int(s.Pix[so+1]) + 29*int(s.Pix[so+2]) + 128) >> 8)
 			} else {
 				bi := i * 3
 				inBuf[bi+0], inBuf[bi+1], inBuf[bi+2] = s.Pix[so+0], s.Pix[so+1], s.Pix[so+2]
 			}
+			x++
+			if x == w {
+				x = 0
+				y++
+				do = y * out.Stride
+				if i+1 < count {
+					so = s.PixOffset(b.Min.X, b.Min.Y+y)
+				}
+			} else {
+				do += 8
+				so += 4
+			}
 		}
 	case *image.RGBA:
-		for i := 0; i < count; i++ {
-			idx := start + i
-			x, y := idx%w, idx/w
-			so := s.PixOffset(b.Min.X+x, b.Min.Y+y)
+		so := s.PixOffset(b.Min.X+x, b.Min.Y+y)
+		for i := range count {
 			r, g, bl, a := s.Pix[so+0], s.Pix[so+1], s.Pix[so+2], s.Pix[so+3]
 			if a > 0 && a < 255 {
 				ia := uint32(a)
@@ -174,49 +192,79 @@ func fill8BitChunk(img image.Image, b image.Rectangle, w, start, count, channels
 				g = uint8(min(255, (uint32(g)*255+ia/2)/ia))
 				bl = uint8(min(255, (uint32(bl)*255+ia/2)/ia))
 			}
-			binary.BigEndian.PutUint16(out.Pix[y*out.Stride+x*8+6:], uint16(a)*257)
+			out.Pix[do+6], out.Pix[do+7] = a, a
 			if channels == 1 {
 				inBuf[i] = uint8((77*int(r) + 150*int(g) + 29*int(bl) + 128) >> 8)
 			} else {
 				bi := i * 3
 				inBuf[bi+0], inBuf[bi+1], inBuf[bi+2] = r, g, bl
+			}
+			x++
+			if x == w {
+				x = 0
+				y++
+				do = y * out.Stride
+				if i+1 < count {
+					so = s.PixOffset(b.Min.X, b.Min.Y+y)
+				}
+			} else {
+				do += 8
+				so += 4
 			}
 		}
 	case *image.YCbCr:
-		for i := 0; i < count; i++ {
-			idx := start + i
-			x, y := idx%w, idx/w
+		for i := range count {
 			sx, sy := b.Min.X+x, b.Min.Y+y
 			r, g, bl := color.YCbCrToRGB(s.Y[s.YOffset(sx, sy)], s.Cb[s.COffset(sx, sy)], s.Cr[s.COffset(sx, sy)])
-			binary.BigEndian.PutUint16(out.Pix[y*out.Stride+x*8+6:], 65535)
+			out.Pix[do+6], out.Pix[do+7] = 255, 255
 			if channels == 1 {
 				inBuf[i] = uint8((77*int(r) + 150*int(g) + 29*int(bl) + 128) >> 8)
 			} else {
 				bi := i * 3
 				inBuf[bi+0], inBuf[bi+1], inBuf[bi+2] = r, g, bl
 			}
+			x++
+			if x == w {
+				x = 0
+				y++
+				do = y * out.Stride
+			} else {
+				do += 8
+			}
 		}
 	case *image.Gray:
-		for i := 0; i < count; i++ {
-			idx := start + i
-			x, y := idx%w, idx/w
+		for i := range count {
 			v := s.Pix[s.PixOffset(b.Min.X+x, b.Min.Y+y)]
-			binary.BigEndian.PutUint16(out.Pix[y*out.Stride+x*8+6:], 65535)
+			out.Pix[do+6], out.Pix[do+7] = 255, 255
 			if channels == 1 {
 				inBuf[i] = v
 			} else {
 				bi := i * 3
 				inBuf[bi+0], inBuf[bi+1], inBuf[bi+2] = v, v, v
 			}
+			x++
+			if x == w {
+				x = 0
+				y++
+				do = y * out.Stride
+			} else {
+				do += 8
+			}
 		}
 	case *image.CMYK:
-		for i := 0; i < count; i++ {
-			idx := start + i
-			x, y := idx%w, idx/w
+		for i := range count {
 			so := s.PixOffset(b.Min.X+x, b.Min.Y+y)
-			binary.BigEndian.PutUint16(out.Pix[y*out.Stride+x*8+6:], 65535)
+			out.Pix[do+6], out.Pix[do+7] = 255, 255
 			bi := i * 4
 			inBuf[bi+0], inBuf[bi+1], inBuf[bi+2], inBuf[bi+3] = s.Pix[so+0], s.Pix[so+1], s.Pix[so+2], s.Pix[so+3]
+			x++
+			if x == w {
+				x = 0
+				y++
+				do = y * out.Stride
+			} else {
+				do += 8
+			}
 		}
 	}
 }

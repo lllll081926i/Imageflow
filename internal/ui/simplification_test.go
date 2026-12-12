@@ -93,9 +93,9 @@ func TestHomeCardsAreLarger(t *testing.T) {
 	for _, width := range []int{960, 1440} {
 		app := newTestApp(t)
 		app.windowWidth = float32(width)
-		tester := myui.NewTester(func(c *myui.Context) {
-			app.homePage(c, newStyle(false))
-		}, width, 900)
+		tester := myui.NewTester(func() {
+			app.homePage(newStyle(false))
+		}, float32(width), 900)
 		card, found := tester.AccessByRole(myui.RoleButton, "图片压缩")
 		if !found || card.Bounds.H < 132 || card.Bounds.W < 240 {
 			t.Fatalf("宽度 %d：首页卡片过小：%+v", width, card)
@@ -119,7 +119,7 @@ func TestRailWheelNavigationWithoutScrollbar(t *testing.T) {
 			}
 			return
 		}
-		tester.Wheel(110, 350, 0, 200)
+		tester.Wheel(myui.Point{X: 110, Y: 350}, 0, 200, false, 0)
 		tester.Advance(200 * time.Millisecond)
 		tester.Frame()
 	}

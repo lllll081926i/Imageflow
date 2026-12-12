@@ -8,10 +8,11 @@ import (
 	"sync"
 
 	"github.com/disintegration/imaging"
+	myui "github.com/egoist/mygo/ui"
 
 	"github.com/lllll081926i/imageflow-go/internal/batch"
-	"github.com/lllll081926i/imageflow-go/internal/engine"
 	"github.com/lllll081926i/imageflow-go/internal/cutout"
+	"github.com/lllll081926i/imageflow-go/internal/engine"
 )
 
 type studioJob[Value any] struct {
@@ -24,11 +25,61 @@ type studioJob[Value any] struct {
 	busy     bool
 	closed   bool
 	cancel   context.CancelFunc
+	rev      *myui.Signal[uint64]
+}
+
+func (job *studioJob[Value]) ensureRev() *myui.Signal[uint64] {
+	job.mu.Lock()
+	if job.rev == nil {
+		job.rev = myui.NewSignal(uint64(0))
+	}
+	sig := job.rev
+	job.mu.Unlock()
+	return sig
+}
+
+func (job *studioJob[Value]) changed() uint64 {
+	return job.ensureRev().Get()
+}
+
+func (job *studioJob[Value]) bumpDirect() {
+	job.mu.Lock()
+	sig := job.rev
+	job.mu.Unlock()
+	if sig != nil {
+		sig.Set(sig.Peek() + 1)
+	}
+}
+
+func (job *studioJob[Value]) bump(a *App) {
+	job.mu.Lock()
+	sig := job.rev
+	job.mu.Unlock()
+	if sig == nil {
+		return
+	}
+	update := func() { sig.Set(sig.Peek() + 1) }
+	if a != nil && a.postUI != nil {
+		a.postUI(update)
+		return
+	}
+	if a != nil && a.Window != nil {
+		a.Window.Update(update)
+		return
+	}
+	update()
 }
 
 func (job *studioJob[Value]) request(a *App, key string, run func(context.Context) (Value, error)) (Value, bool, error) {
+	return job.requestWithApply(a, key, run, nil)
+}
+
+func (job *studioJob[Value]) requestWithApply(a *App, key string, run func(context.Context) (Value, error), onApply func(Value, error)) (Value, bool, error) {
 	job.mu.Lock()
 	defer job.mu.Unlock()
+	if job.rev == nil {
+		job.rev = myui.NewSignal(uint64(0))
+	}
 	if key == job.key || job.closed {
 		return job.value, job.busy, job.err
 	}
@@ -55,21 +106,36 @@ func (job *studioJob[Value]) request(a *App, key string, run func(context.Contex
 				return err
 			}, nil)
 		}
-		publish := func() {
-			job.mu.Lock()
-			if job.revision == revision && !job.closed {
-				if ctx.Err() != nil && err != nil {
-					err = ctx.Err()
-				}
-				job.value, job.err, job.busy, job.cancel = value, err, false, nil
+		applied := false
+		job.mu.Lock()
+		if job.revision == revision && !job.closed {
+			if ctx.Err() != nil && err != nil {
+				err = ctx.Err()
 			}
-			job.mu.Unlock()
-			a.Invalidate()
+			job.value, job.err, job.busy, job.cancel = value, err, false, nil
+			applied = true
+		}
+		job.mu.Unlock()
+		publish := func() {
+			if applied && onApply != nil {
+				job.mu.Lock()
+				stillCurrent := job.revision == revision && !job.closed
+				job.mu.Unlock()
+				if stillCurrent {
+					onApply(value, err)
+				}
+			}
+			job.bumpDirect()
+			a.bumpPanel()
+			a.syncPreview()
+			if window != nil {
+				window.Invalidate()
+			}
 		}
 		if window != nil {
 			window.Update(publish)
 		} else {
-			publish()
+			a.post(publish)
 		}
 	}()
 	return job.value, true, nil
@@ -93,6 +159,25 @@ func (job *studioJob[Value]) cancelRequest() {
 	}
 }
 
+func (job *studioJob[Value]) reset() {
+	job.mu.Lock()
+	if job.cancel != nil {
+		job.cancel()
+	}
+	var empty Value
+	job.key = ""
+	job.value = empty
+	job.err = nil
+	job.busy = false
+	job.cancel = nil
+	job.revision++
+	sig := job.rev
+	job.mu.Unlock()
+	if sig != nil {
+		sig.Set(sig.Peek() + 1)
+	}
+}
+
 func (job *studioJob[Value]) snapshot() (Value, bool, error) {
 	job.mu.Lock()
 	defer job.mu.Unlock()
@@ -100,13 +185,7 @@ func (job *studioJob[Value]) snapshot() (Value, bool, error) {
 }
 
 func (a *App) publishStudio(publish func()) {
-	if window := a.Window; window != nil {
-		window.Update(publish)
-	} else {
-		a.pickerMu.Lock()
-		a.pendingDone = append(a.pendingDone, publish)
-		a.pickerMu.Unlock()
-	}
+	a.post(publish)
 }
 
 func (a *App) requestStudioPreview(tool Tool) {
@@ -189,26 +268,30 @@ func (a *App) requestStudioPreview(tool Tool) {
 		return
 	}
 	key := fmt.Sprintf("%s/%d/%#v", tool.ID(), version, params)
-	img, busy, err := a.studioPreview.request(a, key, render)
-	a.previewMu.Lock()
-	if busy && img == nil && a.studioSourceVersion == version && a.studioToolID == tool.ID() {
-		img = a.studioOutput
-	}
-	a.previewMu.Unlock()
-	if current, ok := tool.(*CollageStudioTool); ok {
-		current.preview, current.busy = img, busy
-		current.previewErr = ""
-		if err != nil {
-			current.previewErr = err.Error()
+	toolID := tool.ID()
+	applyResult := func(outImg image.Image, outErr error, isBusy bool) {
+		a.previewMu.Lock()
+		if isBusy && outImg == nil && a.studioSourceVersion == version && a.studioToolID == toolID {
+			outImg = a.studioOutput
+		}
+		a.studioOutput, a.studioSourceVersion, a.studioToolID = outImg, version, toolID
+		a.studioPreviewError, a.studioPreviewBusy = "", isBusy
+		if outErr != nil {
+			a.studioPreviewError = outErr.Error()
+		}
+		a.previewMu.Unlock()
+		if current, ok := tool.(*CollageStudioTool); ok {
+			current.preview, current.busy = outImg, isBusy
+			current.previewErr = ""
+			if outErr != nil {
+				current.previewErr = outErr.Error()
+			}
 		}
 	}
-	a.previewMu.Lock()
-	a.studioOutput, a.studioSourceVersion, a.studioToolID = img, version, tool.ID()
-	a.studioPreviewError, a.studioPreviewBusy = "", busy
-	if err != nil {
-		a.studioPreviewError = err.Error()
-	}
-	a.previewMu.Unlock()
+	img, busy, err := a.studioPreview.requestWithApply(a, key, render, func(outImg image.Image, outErr error) {
+		applyResult(outImg, outErr, false)
+	})
+	applyResult(img, err, busy)
 }
 
 func (a *App) CancelStudioWork() {
@@ -233,6 +316,10 @@ func (a *App) CancelStudioWork() {
 			current.probe.stop()
 			current.libraryDownload.stop()
 			current.modelDownload.stop()
+		case *MetadataTool:
+			current.inspectJob.stop()
+		case *DedupeTool:
+			current.scanJob.stop()
 		}
 	}
 	if err := a.clipboardCache.Close(); err != nil {
@@ -243,4 +330,3 @@ func (a *App) CancelStudioWork() {
 	// 避免把动态库从正在跑推理的线程脚下抽走。
 	cutout.CloseShared()
 }
-

@@ -12,7 +12,6 @@ import (
 	"errors"
 	"image"
 	"image/color"
-	"image/draw"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -60,10 +59,12 @@ type CropRequest struct {
 	ScaledWidth  int `json:"scaled_width"`
 	ScaledHeight int `json:"scaled_height"`
 	// Radius rounds the result's corners, in percent of its short side.
-	Radius       int    `json:"radius"`
-	Background   string `json:"background"`
-	OutputFormat string `json:"output_format"`
-	Quality      int    `json:"quality"`
+	Radius        int    `json:"radius"`
+	Background    string `json:"background"`
+	OutputFormat  string `json:"output_format"`
+	Quality       int    `json:"quality"`
+	AutoTrim      bool   `json:"auto_trim,omitempty"`
+	TrimTolerance int    `json:"trim_tolerance,omitempty"`
 }
 
 // CropBox cuts one image to a ratio and optionally scales it.
@@ -71,7 +72,7 @@ func CropBox(req CropRequest) Result {
 	if strings.TrimSpace(req.InputPath) == "" || strings.TrimSpace(req.OutputPath) == "" {
 		return Fail("BAD_INPUT", "缺少输入或输出路径")
 	}
-	if req.RatioW <= 0 || req.RatioH <= 0 {
+	if !req.AutoTrim && (req.RatioW <= 0 || req.RatioH <= 0) {
 		return Fail("CROP_BAD_RATIO", "裁剪比例无效")
 	}
 	opened, err := codec.Open(req.InputPath)
@@ -106,16 +107,23 @@ func CropBox(req CropRequest) Result {
 }
 
 func RenderCropImage(source image.Image, req CropRequest) (image.Image, error) {
-	if source == nil || req.RatioW <= 0 || req.RatioH <= 0 {
-		return nil, errors.New("裁剪图片或比例无效")
+	if source == nil {
+		return nil, errors.New("裁剪图片无效")
 	}
+	working := source
+	if req.AutoTrim {
+		working = AutoTrimImage(working, req.TrimTolerance)
+	}
+	if req.RatioW > 0 && req.RatioH > 0 {
+		working = cropToRatio(working, req.RatioW, req.RatioH, req.Anchor)
+	} else if !req.AutoTrim {
+		return nil, errors.New("裁剪比例无效")
+	}
+	cropped := working
 	if req.ScaledWidth > 0 && req.ScaledHeight > 0 {
 		if err := output.CheckSize(req.ScaledWidth, req.ScaledHeight); err != nil {
 			return nil, err
 		}
-	}
-	cropped := cropToRatio(source, req.RatioW, req.RatioH, req.Anchor)
-	if req.ScaledWidth > 0 && req.ScaledHeight > 0 {
 		cropped = imaging.Resize(cropped, req.ScaledWidth, req.ScaledHeight, imaging.Lanczos)
 	}
 	if err := output.CheckImage(cropped); err != nil {
@@ -125,6 +133,109 @@ func RenderCropImage(source image.Image, req CropRequest) (image.Image, error) {
 		cropped = roundCorners(cropped, radius, req.Background)
 	}
 	return cropped, nil
+}
+
+// AutoTrimImage trims uniform solid-color or transparent borders around an image.
+func AutoTrimImage(src image.Image, tolerance int) image.Image {
+	if src == nil {
+		return nil
+	}
+	s := asNRGBA(src)
+	w, h := s.Bounds().Dx(), s.Bounds().Dy()
+	if w <= 2 || h <= 2 {
+		return s
+	}
+	tol := clamp(tolerance, 0, 80)
+	// Reference pixel is top-left corner: if transparent, trim alpha==0; else trim colors within tol.
+	refR, refG, refB, refA := int(s.Pix[0]), int(s.Pix[1]), int(s.Pix[2]), int(s.Pix[3])
+	trimAlpha := refA <= tol
+	isBorder := func(off int) bool {
+		a := int(s.Pix[off+3])
+		if trimAlpha {
+			return a <= tol
+		}
+		if a <= tol {
+			return true
+		}
+		dr := int(s.Pix[off+0]) - refR
+		dg := int(s.Pix[off+1]) - refG
+		db := int(s.Pix[off+2]) - refB
+		if dr < 0 {
+			dr = -dr
+		}
+		if dg < 0 {
+			dg = -dg
+		}
+		if db < 0 {
+			db = -db
+		}
+		return dr <= tol && dg <= tol && db <= tol
+	}
+	minY := 0
+	for minY < h {
+		rowOff := minY * s.Stride
+		all := true
+		for x := range w {
+			if !isBorder(rowOff + x*4) {
+				all = false
+				break
+			}
+		}
+		if !all {
+			break
+		}
+		minY++
+	}
+	if minY >= h {
+		return s
+	}
+	maxY := h - 1
+	for maxY > minY {
+		rowOff := maxY * s.Stride
+		all := true
+		for x := range w {
+			if !isBorder(rowOff + x*4) {
+				all = false
+				break
+			}
+		}
+		if !all {
+			break
+		}
+		maxY--
+	}
+	minX := 0
+	for minX < w {
+		all := true
+		for y := minY; y <= maxY; y++ {
+			if !isBorder(y*s.Stride + minX*4) {
+				all = false
+				break
+			}
+		}
+		if !all {
+			break
+		}
+		minX++
+	}
+	maxX := w - 1
+	for maxX > minX {
+		all := true
+		for y := minY; y <= maxY; y++ {
+			if !isBorder(y*s.Stride + maxX*4) {
+				all = false
+				break
+			}
+		}
+		if !all {
+			break
+		}
+		maxX--
+	}
+	if minX == 0 && minY == 0 && maxX == w-1 && maxY == h-1 {
+		return s
+	}
+	return imaging.Crop(s, image.Rect(minX, minY, maxX+1, maxY+1))
 }
 
 func cropToRatio(src image.Image, rw, rh int, anchor string) image.Image {
@@ -141,10 +252,8 @@ func cropToRatio(src image.Image, rw, rh int, anchor string) image.Image {
 }
 
 func roundCorners(img image.Image, radiusPercent int, background string) image.Image {
-	b := img.Bounds()
-	w, h := b.Dx(), b.Dy()
-	canvas := image.NewNRGBA(image.Rect(0, 0, w, h))
-	draw.Draw(canvas, canvas.Bounds(), img, b.Min, draw.Src)
+	canvas := cloneNRGBA(img)
+	w, h := canvas.Bounds().Dx(), canvas.Bounds().Dy()
 	r := float64(min(w, h)) * float64(radiusPercent) / 100
 	if r <= 0 {
 		return canvas

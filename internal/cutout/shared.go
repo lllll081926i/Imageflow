@@ -173,6 +173,18 @@ type previewMaskCache struct {
 
 var lastPreviewMask previewMaskCache
 
+// ClearPreviewCache 释放缓存的抠图预览源图与蒙版，避免离开工具后常驻大图像内存。
+func ClearPreviewCache() {
+	lastPreviewMask.mu.Lock()
+	lastPreviewMask.inputPath = ""
+	lastPreviewMask.inputStamp = ""
+	lastPreviewMask.modelKey = ""
+	lastPreviewMask.source = nil
+	lastPreviewMask.mask = nil
+	lastPreviewMask.side = 0
+	lastPreviewMask.mu.Unlock()
+}
+
 // PreviewFileShared 预览或滑块微调时复用最近一次推理蒙版与解码原图，仅重跑轻量化后处理。
 func PreviewFileShared(ctx context.Context, libraryPath, modelPath string, spec Spec, inputPath string, options Options) (*Result, error) {
 	if err := ctx.Err(); err != nil {

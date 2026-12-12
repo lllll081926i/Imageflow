@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/egoist/mygo"
+	mygostyle "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 
@@ -15,39 +16,56 @@ import (
 	"github.com/lllll081926i/imageflow-go/internal/settings"
 )
 
-const fileThumbnailLimit = 64
+const fileThumbnailLimit = 128
 
 type fileThumbnail struct {
 	path   string
 	data   string
 	bitmap *myui.Bitmap
+	stamp  uint64
 }
 
 type fileThumbnailCache struct {
-	slots [fileThumbnailLimit]fileThumbnail
+	slots []fileThumbnail
 	index map[string]int
-	next  int
+	clock uint64
 }
 
 func (cache *fileThumbnailCache) bitmap(item *batch.Item) *myui.Bitmap {
 	if item.Thumb == "" {
 		return nil
 	}
-	slot, found := cache.index[item.Path]
-	if found && cache.slots[slot].data == item.Thumb {
+	cache.clock++
+	if slot, found := cache.index[item.Path]; found && cache.slots[slot].data == item.Thumb {
+		cache.slots[slot].stamp = cache.clock
 		return cache.slots[slot].bitmap
 	}
 	bitmap, _ := myui.DecodeBitmap([]byte(item.Thumb))
-	if !found {
-		if cache.index == nil {
-			cache.index = make(map[string]int, fileThumbnailLimit)
-		}
-		slot = cache.next
-		cache.next = (cache.next + 1) % len(cache.slots)
-		delete(cache.index, cache.slots[slot].path)
-		cache.index[item.Path] = slot
+	if cache.index == nil {
+		cache.index = make(map[string]int, fileThumbnailLimit)
 	}
-	cache.slots[slot] = fileThumbnail{path: item.Path, data: item.Thumb, bitmap: bitmap}
+	if slot, found := cache.index[item.Path]; found {
+		cache.slots[slot] = fileThumbnail{path: item.Path, data: item.Thumb, bitmap: bitmap, stamp: cache.clock}
+		return bitmap
+	}
+	if len(cache.slots) < fileThumbnailLimit {
+		slot := len(cache.slots)
+		cache.slots = append(cache.slots, fileThumbnail{path: item.Path, data: item.Thumb, bitmap: bitmap, stamp: cache.clock})
+		cache.index[item.Path] = slot
+		return bitmap
+	}
+	// Evict least-recently-used slot so fast scrolling does not thrash visible items.
+	victim := 0
+	oldest := cache.slots[0].stamp
+	for i := 1; i < len(cache.slots); i++ {
+		if cache.slots[i].stamp < oldest {
+			oldest = cache.slots[i].stamp
+			victim = i
+		}
+	}
+	delete(cache.index, cache.slots[victim].path)
+	cache.slots[victim] = fileThumbnail{path: item.Path, data: item.Thumb, bitmap: bitmap, stamp: cache.clock}
+	cache.index[item.Path] = victim
 	return bitmap
 }
 
@@ -69,39 +87,48 @@ func (a *App) visibleInputRows() []batch.Item {
 // Hover swaps the hairline for a tinted selection so the row reads as a list
 // item rather than as a floating card, and the status column stays aligned by
 // giving it a fixed width.
-func (a *App) fileRow(c *myui.Context, st style, item *batch.Item) {
-	c.Key("input-file-" + item.Path)
-	row := myui.Row(c).FillWidth().Height(62).Gap(11).Padding(7, 9, 7, 9).
-		AlignItems(myui.Center).Radius(st.RadiusControl).Transition(motion(springTap)).
-		Focusable().Cursor(myui.CursorPointer).Label("预览 " + item.Name).
-		OnClick(func() { a.selectBrowserPreview(item.Path) })
-	if a.selectedPreviewPath() == item.Path {
-		row.Background(st.BrandSoft).Border(1, st.Brand)
-		a.previewMu.Lock()
-		reveal := a.previewRevealPath == item.Path
-		if reveal {
-			a.previewRevealPath = ""
+func (a *App) fileRow(st style, item *batch.Item, r myui.ListRow) {
+	selectedColor := func() mygostyle.Color {
+		if r.Selected() {
+			return st.BrandSoft
 		}
-		a.previewMu.Unlock()
-		if reveal {
-			row.ScrollIntoView()
-		}
-	} else if row.Hovered() {
-		row.Background(st.CardHover).Border(1, st.Divider)
-	} else {
-		row.Background(st.Card).Border(1, st.DividerTop)
+		return st.Card
 	}
+	borderColor := func() mygostyle.Color {
+		if r.Selected() {
+			return st.Brand
+		}
+		return st.DividerTop
+	}
+	row := myui.Row().Style(
+		mygostyle.Width(mygostyle.Fill),
+		mygostyle.Height(62),
+		mygostyle.Gap(11),
+		mygostyle.Padding(7, 9, 7, 9),
+		mygostyle.Align(mygostyle.Center),
+		mygostyle.Radius(st.RadiusControl),
+		mygostyle.Cursor(mygostyle.CursorPointer),
+		mygostyle.BorderWidth(1),
+		mygostyle.Background(selectedColor),
+		mygostyle.BorderColor(borderColor),
+		mygostyle.Dynamic(func() mygostyle.Attr {
+			if r.Selected() {
+				return mygostyle.Attr{}
+			}
+			return mygostyle.Hover(mygostyle.Background(st.CardHover), mygostyle.BorderColor(st.Divider))
+		}),
+		motionAttr(springTapAttr),
+		motionPressedScale(0.99),
+	).Label("预览 " + item.Name).
+		OnClick(func() { a.selectBrowserPreview(item.Path) })
 	row.Children(func() {
-		a.thumbBox(c, st, item)
-		myui.Column(c).Grow(1).Gap(3).Children(func() {
-			myui.Row(c).FillWidth().Gap(6).AlignItems(myui.Center).Children(func() {
-				myui.Text(c, item.Name).Grow(1).FontSize(13).
-					FontWeight(500).TextColor(st.Text).SingleLine().Tooltip(item.Path)
+		a.thumbBox(st, item)
+		myui.Column().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Gap(3)).Children(func() {
+			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(6), mygostyle.Align(mygostyle.Center)).Children(func() {
+				myui.Text(item.Name).Style(mygostyle.Grow(1), mygostyle.FontSize(13), mygostyle.FontWeight(500), mygostyle.TextColor(st.Text), mygostyle.SingleLine(true)).Tooltip(item.Path)
 				if item.Format != "" {
-					myui.Row(c).PaddingX(5).PaddingY(1).Radius(4).
-						Background(st.Recessed).Children(func() {
-						myui.Text(c, item.Format).FontSize(9).FontWeight(600).
-							TextColor(st.TextDim)
+					myui.Row().Style(mygostyle.Padding(1, 5, 1, 5), mygostyle.Radius(4), mygostyle.Background(st.Recessed)).Children(func() {
+						myui.Text(item.Format).Style(mygostyle.FontSize(9), mygostyle.FontWeight(600), mygostyle.TextColor(st.TextDim))
 					})
 				}
 			})
@@ -109,18 +136,17 @@ func (a *App) fileRow(c *myui.Context, st style, item *batch.Item) {
 			if item.Size > 0 {
 				meta += "  ·  " + humanSize(item.Size)
 			}
-			myui.Text(c, meta).FontSize(11).TextColor(st.TextDim).SingleLine()
+			myui.Text(meta).Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim), mygostyle.SingleLine(true))
 		})
 		if item.Status != "" {
-			myui.Column(c).Width(84).Gap(3).AlignItems(myui.End).Children(func() {
-				statusPill(c, statusLabel(item.Status), statusColor(item.Status, st))
+			myui.Column().Style(mygostyle.Width(84), mygostyle.Gap(3), mygostyle.Align(mygostyle.End)).Children(func() {
+				statusPill(statusLabel(item.Status), statusColor(item.Status, st))
 				if item.Message != "" {
-					myui.Text(c, truncate(item.Message, 14)).FontSize(10).
-						TextColor(statusColor(item.Status, st)).SingleLine().Tooltip(item.Message)
+					myui.Text(truncate(item.Message, 14)).Style(mygostyle.FontSize(10), mygostyle.TextColor(statusColor(item.Status, st)), mygostyle.SingleLine(true)).Tooltip(item.Message)
 				}
 			})
 		}
-		a.fileRemoveAction(c, st, item)
+		a.fileRemoveAction(st, item)
 	})
 }
 
@@ -131,127 +157,192 @@ func (a *App) selectBrowserPreview(path string) {
 	a.previewMu.Unlock()
 }
 
-func (a *App) fileBrowser(c *myui.Context, st style, items []batch.Item) {
-	c.Key("file-browser")
-	holder := myui.Box(c).FillWidth().Grow(1).MinHeight(0).Clip()
-	grid := myui.Local(holder, "grid", func() myui.GridState { return myui.GridState{} })
-	holder.Children(func() { a.fileBrowserGrid(c, st, items, grid) })
+func (a *App) fileBrowser(st style, _ []batch.Item) {
+	a.ensureSignals()
+	holder := myui.Box().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip))
+	holder.Children(func() {
+		myui.DynamicOn(a.fileLayoutSig.Get, func(layout int) {
+			a.fileBrowserGrid(st, layout)
+		})
+	})
 }
 
-func (a *App) fileBrowserGrid(c *myui.Context, st style, items []batch.Item, grid *myui.GridState) {
-	selected := a.selectedPreviewPath()
-	a.fileSelection = -1
-	for index := range items {
-		if items[index].Path == selected {
-			a.fileSelection = index
-			break
-		}
-	}
-	grid.Key = func(index int) any { return items[index].Path }
-	grid.Label = func(index int) string { return items[index].Name }
-	grid.Selected = &a.fileSelection
-	grid.Reorder = nil
-	if !a.IsRunning() && !a.IsImporting() {
-		grid.Reorder = func(moving []int, to int) { a.reorderInputs(items, moving, to) }
-	}
-	a.previewMu.Lock()
-	reveal := a.previewRevealPath == selected && selected != ""
-	if reveal {
-		a.previewRevealPath = ""
-	}
-	a.previewMu.Unlock()
-	if reveal && a.fileSelection >= 0 {
-		grid.ScrollIntoView(a.fileSelection)
-	}
-	width, height := float32(100000), float32(62)
-	if a.fileLayout == 1 {
+func (a *App) fileBrowserGrid(st style, layout int) {
+	width, height := float32(100000), float32(74)
+	if layout == 1 {
 		width, height = 132, 136
-	} else if a.fileLayout == 2 {
-		width, height = 196, 52
+	} else if layout == 2 {
+		width, height = 196, 60
 	}
-	c.Key(fmt.Sprintf("file-browser-%d", a.fileLayout))
-	myui.GridView(c, grid, len(items), width, height, func(index int) {
-		item := &items[index]
-		if a.fileLayout == 0 {
-			a.fileRow(c, st, item)
+	rowsSource := func() []batch.Item {
+		_ = a.itemsRevSig.Get()
+		_ = a.activeSig.Get()
+		return a.visibleInputRows()
+	}
+	grid := myui.GridView(
+		rowsSource,
+		func(item batch.Item) string { return item.Path },
+		func(item batch.Item, r myui.ListRow) {
+			rowItem := item
+			if layout == 0 {
+				a.fileRow(st, &rowItem, r)
+				return
+			}
+			a.fileTile(st, layout, &rowItem, r)
+		},
+	).CellSize(width, height).
+		Select(a.previewPathSig).
+		ItemLabel(func(item batch.Item) string { return item.Name }).
+		Reorder(func(moving []int, to int) {
+			if !a.IsRunning() && !a.IsImporting() {
+				a.reorderInputs(a.visibleInputRows(), moving, to)
+			}
+		}).
+		Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip)).
+		Label("图片列表")
+	grid.Element.OnShortcut(0, myui.KeyDelete, func() {
+		if !a.IsRunning() && !a.IsImporting() {
+			a.removeByPath(a.selectedPreviewPath())
+		}
+	})
+	myui.Watch(func() string { return a.previewPathSig.Get() }, func(path, prev string) {
+		if path != "" && path != prev && path != a.selectedPreviewPath() {
+			a.selectBrowserPreview(path)
+		}
+	})
+	myui.Watch(func() uint64 { return a.previewRevSig.Get() }, func(_, _ uint64) {
+		selected := a.selectedPreviewPath()
+		if selected == "" {
 			return
 		}
-		c.Key("input-tile-" + item.Path)
-		tile := myui.Column(c).Fill().MinWidth(0).Clip().Padding(6).Gap(4).
-			Radius(st.RadiusControl).Background(st.Card).Border(1, st.Divider).
-			Transition(motion(springTap)).
-			Label("预览 " + item.Name).Tooltip(item.Path).Cursor(myui.CursorPointer).
-			OnClick(func() { a.selectBrowserPreview(item.Path) })
-		if selected == item.Path {
-			tile.Background(st.BrandSoft).Border(1, st.Brand)
-		} else if tile.Hovered() {
-			tile.Background(st.CardHover).Border(1, st.TextDim)
+		a.previewMu.Lock()
+		reveal := a.previewRevealPath == selected
+		if reveal {
+			a.previewRevealPath = ""
 		}
-		tile.Children(func() {
-			if a.fileLayout == 1 {
-				myui.Box(c).FillWidth().Grow(1).MinHeight(0).Clip().Children(func() {
-					if bitmap := a.fileThumbs.bitmap(item); bitmap != nil {
-						myui.Image(c, bitmap).Fill().Fit(myui.Contain)
-					} else {
-						myui.Row(c).Fill().Center().Children(func() {
-							myui.Icon(c, lucide.FileImage()).Size(17, 17).TextColor(st.TextDim)
-						})
-					}
-				})
-			}
-			myui.Row(c).FillWidth().MinWidth(0).Gap(6).AlignItems(myui.Center).Children(func() {
-				if a.fileLayout == 2 {
-					a.thumbBoxSize(c, st, item, 36)
+		a.previewMu.Unlock()
+		if reveal {
+			rows := a.visibleInputRows()
+			for i, row := range rows {
+				if row.Path == selected {
+					grid.ScrollTo(i, mygostyle.Center)
+					break
 				}
-				myui.Column(c).Grow(1).MinWidth(0).Clip().Children(func() {
-					myui.Text(c, item.Name).FillWidth().FontSize(11).SingleLine().TextColor(st.Text)
-					if item.Status != "" {
-						myui.Text(c, statusLabel(item.Status)).FontSize(10).TextColor(statusColor(item.Status, st)).SingleLine().Tooltip(item.Message)
-					}
-				})
-				a.fileRemoveAction(c, st, item)
-			})
-		})
-	}).FillWidth().Grow(1).MinHeight(0).Clip().Label("图片列表").
-		OnShortcut(0, myui.KeyDelete, func() {
-			if !a.IsRunning() && !a.IsImporting() {
-				a.removeByPath(a.selectedPreviewPath())
 			}
-		}).OnChange(func() {
-		if a.fileSelection >= 0 && a.fileSelection < len(items) {
-			a.selectBrowserPreview(items[a.fileSelection].Path)
 		}
 	})
 }
 
-func (a *App) thumbBox(c *myui.Context, st style, item *batch.Item) {
-	a.thumbBoxSize(c, st, item, 48)
+func (a *App) fileTile(st style, layout int, item *batch.Item, r myui.ListRow) {
+	selectedColor := func() mygostyle.Color {
+		if r.Selected() {
+			return st.BrandSoft
+		}
+		return st.Card
+	}
+	borderColor := func() mygostyle.Color {
+		if r.Selected() {
+			return st.Brand
+		}
+		return st.Divider
+	}
+	tile := myui.Column().Style(
+		mygostyle.Width(mygostyle.Fill),
+		mygostyle.Height(mygostyle.Fill),
+		mygostyle.MinWidth(0),
+		mygostyle.Overflow(mygostyle.Clip),
+		mygostyle.Padding(6),
+		mygostyle.Gap(4),
+		mygostyle.Radius(st.RadiusControl),
+		mygostyle.BorderWidth(1),
+		mygostyle.Background(selectedColor),
+		mygostyle.BorderColor(borderColor),
+		mygostyle.Dynamic(func() mygostyle.Attr {
+			if r.Selected() {
+				return mygostyle.Attr{}
+			}
+			return mygostyle.Hover(mygostyle.Background(st.CardHover), mygostyle.BorderColor(st.TextDim))
+		}),
+		mygostyle.Cursor(mygostyle.CursorPointer),
+		motionAttr(springTapAttr),
+		motionPressedScale(0.985),
+	).Label("预览 " + item.Name).Tooltip(item.Path).
+		OnClick(func() { a.selectBrowserPreview(item.Path) })
+	tile.Children(func() {
+		if layout == 1 {
+			myui.Box().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip)).Children(func() {
+				if bitmap := a.fileThumbs.bitmap(item); bitmap != nil {
+					myui.Image(bitmap).Fit(myui.Contain).Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill))
+				} else {
+					myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center)).Children(func() {
+						myui.Icon(lucide.FileImage()).Style(mygostyle.Width(17), mygostyle.Height(17), mygostyle.TextColor(st.TextDim))
+					})
+				}
+			})
+		}
+		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.Gap(6), mygostyle.Align(mygostyle.Center)).Children(func() {
+			if layout == 2 {
+				a.thumbBoxSize(st, item, 36)
+			}
+			myui.Column().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Overflow(mygostyle.Clip)).Children(func() {
+				myui.Text(item.Name).Style(mygostyle.Width(mygostyle.Fill), mygostyle.FontSize(11), mygostyle.SingleLine(true), mygostyle.TextColor(st.Text))
+				if item.Status != "" {
+					myui.Text(statusLabel(item.Status)).Style(mygostyle.FontSize(10), mygostyle.TextColor(statusColor(item.Status, st)), mygostyle.SingleLine(true)).Tooltip(item.Message)
+				}
+			})
+			a.fileRemoveAction(st, item)
+		})
+	})
 }
 
-func (a *App) thumbBoxSize(c *myui.Context, st style, item *batch.Item, size float32) {
-	box := myui.Row(c).Size(size, size).Radius(st.RadiusPill).AlignItems(myui.Center).
-		Justify(myui.Center).Background(st.Recessed).Clip()
+func (a *App) thumbBox(st style, item *batch.Item) {
+	a.thumbBoxSize(st, item, 48)
+}
+
+func (a *App) thumbBoxSize(st style, item *batch.Item, size float32) {
+	box := myui.Row().Style(
+		mygostyle.Width(size),
+		mygostyle.Height(size),
+		mygostyle.Radius(st.RadiusPill),
+		mygostyle.Align(mygostyle.Center),
+		mygostyle.Justify(mygostyle.Center),
+		mygostyle.Background(st.Recessed),
+		mygostyle.Overflow(mygostyle.Clip),
+	)
 	box.Children(func() {
 		if bitmap := a.fileThumbs.bitmap(item); bitmap != nil {
-			myui.Image(c, bitmap).Size(size, size).Fit(myui.Contain)
+			myui.Image(bitmap).Fit(myui.Contain).Style(mygostyle.Width(size), mygostyle.Height(size))
 			return
 		}
-		myui.Icon(c, lucide.FileImage()).Width(size*0.36).Height(size*0.36).TextColor(st.TextDim)
+		myui.Icon(lucide.FileImage()).Style(mygostyle.Width(size*0.36), mygostyle.Height(size*0.36), mygostyle.TextColor(st.TextDim))
 	})
 }
 
-func (a *App) fileRemoveAction(c *myui.Context, st style, item *batch.Item) {
-	btn := myui.ButtonBase(c).Size(28, 28).Radius(st.RadiusPill).Label("移除 " + item.Name).
-		Tooltip("从列表移除，不删除文件").Disabled(a.IsRunning() || a.IsImporting()).
-		AlignItems(myui.Center).Justify(myui.Center).Transition(motion(springTap))
-	tint := st.TextDim
-	if !btn.IsDisabled() && btn.Hovered() {
-		btn.Background(myui.RGBA(st.Danger.R, st.Danger.G, st.Danger.B, 0.12))
-		tint = st.Danger
-	}
-	btn.OnClick(func() { a.removeByPath(item.Path) }).Children(func() {
-		myui.Icon(c, lucide.X()).Size(14, 14).TextColor(tint)
-	})
+func (a *App) fileRemoveAction(st style, item *batch.Item) {
+	myui.ButtonBase().Style(
+		mygostyle.Width(28),
+		mygostyle.Height(28),
+		mygostyle.Radius(st.RadiusPill),
+		mygostyle.Align(mygostyle.Center),
+		mygostyle.Justify(mygostyle.Center),
+		mygostyle.Cursor(mygostyle.CursorPointer),
+		mygostyle.TextColor(st.TextDim),
+		mygostyle.Hover(
+			mygostyle.Background(mygostyle.RGBA(st.Danger.R, st.Danger.G, st.Danger.B, 0.12)),
+			mygostyle.TextColor(st.Danger),
+		),
+		mygostyle.Disabled(
+			mygostyle.Cursor(mygostyle.CursorDefault),
+			mygostyle.Opacity(0.45),
+		),
+		springTapAttr,
+	).Label("移除 " + item.Name).
+		Tooltip("从列表移除，不删除文件").
+		Disabled(func() bool { return a.runningSig.Get() || a.importingSig.Get() }).
+		OnClick(func() { a.removeByPath(item.Path) }).
+		Children(func() {
+			myui.Icon(lucide.X()).Style(mygostyle.Width(14), mygostyle.Height(14))
+		})
 }
 
 func (a *App) reorderInputs(items []batch.Item, moving []int, to int) {
@@ -280,6 +371,7 @@ func (a *App) reorderInputs(items []batch.Item, moving []int, to int) {
 	}
 	if a.Session.ReorderFiles(order) {
 		a.SetStatus("图片顺序已更新")
+		a.syncItems()
 		a.Invalidate()
 	}
 }
@@ -311,7 +403,7 @@ func statusLabel(status string) string {
 	return ""
 }
 
-func statusColor(status string, st style) myui.Color {
+func statusColor(status string, st style) mygostyle.Color {
 	switch status {
 	case "ok":
 		return st.Success
@@ -341,6 +433,8 @@ func (a *App) removeByPath(path string) {
 			a.selectPreview(rows[min(removed, len(rows)-1)].Path)
 		}
 	}
+	a.syncItems()
+	a.syncPreview()
 	a.Invalidate()
 }
 
@@ -353,6 +447,8 @@ func (a *App) clearInputs() {
 	a.fileThumbs = fileThumbnailCache{}
 	a.SetPreview(nil)
 	a.SetStatus("已清空")
+	a.syncItems()
+	a.syncPreview()
 	a.Invalidate()
 }
 
@@ -389,6 +485,8 @@ func (a *App) AddPaths(raw []string) int {
 	if len(rows) > 0 && a.Preview() == nil {
 		a.loadPreview(rows[0].Path)
 	}
+	a.syncItems()
+	a.syncPreview()
 	a.Invalidate()
 	return added
 }
@@ -505,14 +603,19 @@ func (a *App) pickOutputDirectory() {
 			next.DefaultOutputDir = chosen[0]
 			next.RecentOutputDirs = settings.PushRecent(next.RecentOutputDirs, chosen[0])
 		}); serr != nil {
-			a.SetStatus("保存输出目录失败：" + serr.Error())
-			a.Invalidate()
+			a.post(func() {
+				a.SetStatus("保存输出目录失败：" + serr.Error())
+				a.Invalidate()
+			})
 			return
 		}
-		// Session.Settings is the shared copy; the editable one follows on the next
-		// frame through applyPendingSettings, so the view is not written from here.
-		a.SetStatus("输出目录已更新")
-		a.Invalidate()
+		// Session.Settings is the shared copy; the editable one follows on the UI
+		// thread via applyPendingSettings.
+		a.post(func() {
+			a.SetStatus("输出目录已更新")
+			a.applyPendingSettings()
+			a.Invalidate()
+		})
 	}()
 }
 
@@ -546,6 +649,13 @@ func (a *App) Start() {
 	a.Running = true
 	delete(a.canvasOutputs, tool.ID())
 	a.mu.Unlock()
+	if a.runningSig != nil {
+		a.post(func() {
+			if a.runningSig != nil && !a.runningSig.Peek() {
+				a.runningSig.Set(true)
+			}
+		})
+	}
 	a.SetProgress(0, "准备中")
 	tool.Run(a)
 }

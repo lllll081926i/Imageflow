@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 
 	"github.com/lllll081926i/imageflow-go/internal/batch"
@@ -174,6 +175,7 @@ func TestNavigationSwitchesTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.searchQuery = "pdf"
+	a.Sync()
 	tt.Frame()
 	for i := 0; i < 20; i++ {
 		tt.Advance(16 * time.Millisecond)
@@ -190,7 +192,7 @@ func TestNavigationSwitchesTools(t *testing.T) {
 func TestEmptyListShowsPlaceholder(t *testing.T) {
 	a := newTestApp(t)
 	tt := myui.NewTester(a.View, 1440, 900)
-	if _, found := tt.Access("拖放区"); !found || !tt.HasText(workflowFor(a.ActiveTool()).input) {
+	if _, found := tt.AccessNamed("拖放区"); !found || !tt.HasText(workflowFor(a.ActiveTool()).input) {
 		t.Errorf("placeholder missing: %v", tt.Texts())
 	}
 	if !tt.HasText("输入项") {
@@ -241,7 +243,7 @@ func TestHelpers(t *testing.T) {
 	if got := extOf("apng"); got != "apng" {
 		t.Errorf("extOf apng = %q", got)
 	}
-	if got := hexOf(myui.RGB(255, 128, 0)); got != "#FF8000" {
+	if got := hexOf(s.RGB(255, 128, 0)); got != "#FF8000" {
 		t.Errorf("hexOf = %q", got)
 	}
 	if got := colorOf("#00FF00"); got.R != 0 || got.G != 255 {

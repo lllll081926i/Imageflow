@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lllll081926i/imageflow-go/internal/engine"
 	"github.com/lllll081926i/imageflow-go/internal/settings"
@@ -128,8 +129,8 @@ func TestCanvasWorkflowLayerControls(t *testing.T) {
 	tool := useTool(t, app, "自由布局").(*CollageStudioTool)
 	app.selectBrowserPreview(inputs[1])
 	waitForPreview(t, app, inputs[1])
-	tester := myui.NewTester(func(c *myui.Context) {
-		myui.Column(c).Width(384).Gap(10).Children(func() { tool.Panel(c, app) })
+	tester := myui.NewTester(func() {
+		myui.Column().Style(s.Width(384), s.Gap(10)).Children(func() { tool.Panel(app) })
 	}, 420, 2600)
 	if err := tester.Click("加图片"); err != nil {
 		t.Fatal(err)

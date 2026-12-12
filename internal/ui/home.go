@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
+	"github.com/lllll081926i/imageflow-go/internal/cutout"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 )
 
@@ -25,130 +27,188 @@ var homeFavourites = []string{
 }
 
 // homePage is the landing view.
-func (a *App) homePage(c *myui.Context, st style) {
-	card := myui.Column(c).Grow(1).FillHeight().Radius(st.RadiusCard).
-		Background(st.Card).Border(1, st.Divider).
-		Shadow(0, 2, 12, 0, myui.RGBA(0, 0, 0, 0.04)).Clip().
-		Label("首页").Key("home").
-		OnShortcut(myui.Ctrl, myui.KeyK, func() { a.homeSearchFocus.Focus(c) }).
-		OnShortcut(0, myui.KeyEscape, func() {
-			if a.searchQuery != "" {
-				a.searchQuery = ""
-				a.Invalidate()
-			}
-		})
+func (a *App) homePage(st style) {
+	a.ensureSignals()
+	c := myui.Current()
+	sizeReader := c.Size()
+	colsAttr := s.Dynamic(func() s.Attr {
+		n := 3
+		if w := sizeReader.Get().Width; w > 0 && w < 1180 {
+			n = 2
+		}
+		return s.Columns(s.Repeat(n, s.Fr(1)))
+	})
+
+	myui.Watch(func() string { return a.searchQuerySig.Get() }, func(q, _ string) {
+		a.searchQuery = q
+	})
+
+	card := myui.Column().Style(
+		s.Grow(1),
+		s.Height(s.Fill),
+		s.Radius(st.RadiusCard),
+		s.Background(st.Card),
+		s.BorderWidth(1),
+		s.BorderColor(st.Divider),
+		s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 12, Spread: 0, Color: s.RGBA(0, 0, 0, 0.04)}),
+		s.Overflow(s.Clip),
+	).Label("首页").Key("home")
+	myui.Shortcut(myui.Cmd, myui.KeyK, func() { a.homeSearchFocus.Focus() })
+	myui.Shortcut(0, myui.KeyEscape, func() {
+		if a.searchQuerySig.Peek() != "" {
+			a.searchQuery = ""
+			a.searchQuerySig.Set("")
+		}
+	})
 	card.Children(func() {
-		myui.Scroll(c).FillWidth().Grow(1).Children(func() {
-			myui.Column(c).FillWidth().Padding(22, 24, 24, 24).Gap(18).Children(func() {
-				a.homeHeader(c, st)
-				a.homeSearch(c, st)
-				if strings.TrimSpace(a.searchQuery) != "" {
-					a.homeSearchResults(c, st)
-					return
-				}
-				a.homeFavouriteRow(c, st)
-				a.homeGroups(c, st)
-				a.homeComponentState(c, st)
+		myui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
+			myui.Column().Style(s.Width(s.Fill), s.Padding(22, 24, 24, 24), s.Gap(18)).Children(func() {
+				a.homeHeader(st)
+				a.homeSearch(st)
+				hasQuery := func() bool { return strings.TrimSpace(a.searchQuerySig.Get()) != "" }
+				myui.Show(hasQuery, func() {
+					a.homeSearchResults(st, colsAttr)
+				})
+				myui.Show(func() bool { return !hasQuery() }, func() {
+					a.homeFavouriteRow(st, colsAttr)
+					a.homeGroups(st, colsAttr)
+					a.homeComponentState(st)
+				})
 			})
 		})
 	})
 }
 
 // homeHeader 显示产品名称与工具数量。
-func (a *App) homeHeader(c *myui.Context, st style) {
-	myui.Row(c).FillWidth().AlignItems(myui.Center).Gap(12).Children(func() {
+func (a *App) homeHeader(st style) {
+	myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
 		if mark := logoBitmap(logoHomeSize); mark != nil {
-			myui.Image(c, mark).Size(logoHomeSize, logoHomeSize).Fit(myui.Contain)
+			myui.Image(mark).Fit(myui.Contain).Style(s.Width(logoHomeSize), s.Height(logoHomeSize))
 		}
-		myui.Column(c).Gap(2).Children(func() {
-			myui.Text(c, "ImageFlow").FontSize(22).FontWeight(700).TextColor(st.Text)
-			myui.Text(c, "一站式本地图像处理工作台").FontSize(12).TextColor(st.TextSub)
+		myui.Column().Style(s.Gap(2)).Children(func() {
+			myui.Text("ImageFlow").Style(s.FontSize(22), s.FontWeight(700), s.TextColor(st.Text))
+			myui.Text("一站式本地图像处理工作台").Style(s.FontSize(12), s.TextColor(st.TextSub))
 		})
-		myui.Spacer(c).Grow(1)
-		statusPill(c, fmt.Sprintf("%d 个工具", len(a.Tools)), st.Brand)
+		myui.Spacer().Style(s.Grow(1))
+		statusPill(fmt.Sprintf("%d 个工具", len(a.Tools)), st.Brand)
 	})
 }
 
 // homeSearch 仅搜索首页工具卡片。
-func (a *App) homeSearch(c *myui.Context, st style) {
-	row := myui.Row(c).FillWidth().Height(46).PaddingX(14).Gap(10).
-		AlignItems(myui.Center).Radius(st.RadiusControl).
-		Background(st.Recessed).Border(1, st.Divider)
-	if a.homeSearchFocus.Focused(c) {
-		row.Background(st.Card).Border(1, st.Brand).
-			Shadow(0, 0, 0, 2, myui.RGBA(st.Brand.R, st.Brand.G, st.Brand.B, 0.14))
-	} else if row.Hovered() {
-		row.Border(1, st.TextDim)
-	}
+func (a *App) homeSearch(st style) {
+	focused := myui.NewSignal(false)
+	row := myui.Row().Style(
+		s.Width(s.Fill),
+		s.Height(46),
+		s.Padding(0, 14, 0, 14),
+		s.Gap(10),
+		s.Align(s.Center),
+		s.Radius(st.RadiusControl),
+		s.BorderWidth(1),
+		s.Dynamic(func() s.Attr {
+			if focused.Get() {
+				return s.Of(
+					s.Background(st.Card),
+					s.BorderColor(st.Brand),
+					s.Shadow(s.BoxShadow{X: 0, Y: 0, Blur: 0, Spread: 2, Color: s.RGBA(st.Brand.R, st.Brand.G, st.Brand.B, 0.14)}),
+				)
+			}
+			return s.Of(
+				s.Background(st.Recessed),
+				s.BorderColor(st.Divider),
+				s.Hover(s.BorderColor(st.TextDim)),
+			)
+		}),
+	)
 	row.Children(func() {
-		tint := st.TextDim
-		if a.homeSearchFocus.Focused(c) {
-			tint = st.Brand
-		}
-		myui.Icon(c, lucide.Search()).Width(17).Height(17).TextColor(tint)
-		input := myui.TextInput(c, &a.searchQuery).Grow(1).Height(42).
-			Border(0, myui.RGBA(0, 0, 0, 0)).Background(myui.RGBA(0, 0, 0, 0)).FontSize(14).
+		myui.Icon(lucide.Search()).Style(
+			s.Width(17),
+			s.Height(17),
+			s.TextColor(func() s.Color {
+				if focused.Get() {
+					return st.Brand
+				}
+				return st.TextDim
+			}),
+		)
+		myui.TextInput(a.searchQuerySig).
 			Placeholder("搜索工具名称或关键词（如 压缩、遮盖、拼图）").
-			Bind(&a.homeSearchFocus)
-		input.PlaceholderColor(st.TextDim).FocusRing(false)
-		if strings.TrimSpace(a.searchQuery) != "" {
-			a.ghostButton(c, st, "清除", lucide.X(), func() {
+			Style(
+				s.Grow(1),
+				s.Height(42),
+				s.BorderWidth(0),
+				s.BorderColor(s.RGBA(0, 0, 0, 0)),
+				s.Background(s.RGBA(0, 0, 0, 0)),
+				s.FontSize(14),
+				s.PlaceholderColor(st.TextDim),
+			).
+			FocusRing(false).
+			Ref(&a.homeSearchFocus).
+			OnFocus(func(on bool) { focused.Set(on) })
+
+		hasQuery := func() bool { return strings.TrimSpace(a.searchQuerySig.Get()) != "" }
+		myui.Show(hasQuery, func() {
+			a.ghostButton(st, "清除", lucide.X(), func() {
 				a.searchQuery = ""
-				a.Invalidate()
+				a.searchQuerySig.Set("")
 			})
-		} else {
-			myui.Row(c).PaddingX(7).PaddingY(3).Radius(6).Background(st.Card).
-				Border(1, st.Divider).Children(func() {
-				myui.Text(c, "Ctrl+K").FontSize(10.5).FontWeight(500).TextColor(st.TextDim)
+		})
+		myui.Show(func() bool { return !hasQuery() }, func() {
+			myui.Row().Style(s.Padding(3, 7, 3, 7), s.Radius(6), s.Background(st.Card), s.BorderWidth(1), s.BorderColor(st.Divider)).Children(func() {
+				myui.Text("Ctrl+K").Style(s.FontSize(10.5), s.FontWeight(500), s.TextColor(st.TextDim))
 			})
-		}
+		})
 	})
 }
 
 // homeSearchResults lists the tools a query matches, ranked.
-func (a *App) homeSearchResults(c *myui.Context, st style) {
-	matches := a.matchedTools()
-	if len(matches) == 0 {
-		stateAlert(c, "没有匹配的工具", st.Warning, lucide.Info())
-		return
-	}
-	myui.Text(c, fmt.Sprintf("找到 %d 个工具", len(matches))).FontSize(12).
-		FontWeight(600).TextColor(st.TextSub)
-	myui.Grid(c).FillWidth().Columns(a.homeColumns()).GapX(14).GapY(14).Children(func() {
-		for _, idx := range matches {
-			a.homeToolCard(c, st, idx)
+func (a *App) homeSearchResults(st style, colsAttr s.Attr) {
+	myui.Dynamic(func() {
+		_ = a.searchQuerySig.Get()
+		matches := a.matchedTools()
+		if len(matches) == 0 {
+			stateAlert("没有匹配的工具", st.Warning, lucide.Info())
+			return
 		}
+		myui.Textf("找到 %d 个工具", len(matches)).Style(s.FontSize(12), s.FontWeight(600), s.TextColor(st.TextSub))
+		myui.Box().Style(s.Width(s.Fill), colsAttr, s.GapX(14), s.GapY(14)).Children(func() {
+			for _, idx := range matches {
+				a.homeToolCard(st, idx)
+			}
+		})
 	})
 }
 
 // homeFavouriteRow is the quick row of the six most common jobs.
-func (a *App) homeFavouriteRow(c *myui.Context, st style) {
-	sectionTitleWithHint(c, st, "常用", "高频日常任务直达", len(homeFavourites))
-	myui.Grid(c).FillWidth().Columns(a.homeColumns()).GapX(14).GapY(14).Children(func() {
+func (a *App) homeFavouriteRow(st style, colsAttr s.Attr) {
+	sectionTitleWithHint(st, "常用", "高频日常任务直达", len(homeFavourites))
+	myui.Box().Style(s.Width(s.Fill), colsAttr, s.GapX(14), s.GapY(14)).Children(func() {
 		for _, id := range homeFavourites {
 			idx := a.toolIndex(id)
 			if idx < 0 {
 				continue
 			}
-			a.homeToolCard(c, st, idx)
+			a.homeToolCard(st, idx)
 		}
 	})
 }
 
 // homeGroups renders every group with its tools, matching the sidebar's sections.
-func (a *App) homeGroups(c *myui.Context, st style) {
-	for _, group := range toolGroups {
-		tools := a.toolsInGroup(group.Key)
-		if len(tools) == 0 {
-			continue
-		}
-		sectionTitleIcon(c, st, group.Icon(), group.Label, group.Hint, len(tools))
-		myui.Grid(c).FillWidth().Columns(a.homeColumns()).GapX(14).GapY(14).Children(func() {
-			for _, idx := range tools {
-				a.homeToolCard(c, st, idx)
+func (a *App) homeGroups(st style, colsAttr s.Attr) {
+	myui.DynamicOn(a.railOrderRev.Get, func(_ int) {
+		for _, group := range toolGroups {
+			tools := a.toolsInGroup(group.Key)
+			if len(tools) == 0 {
+				continue
 			}
-		})
-	}
+			sectionTitleIcon(st, group.Icon(), group.Label, group.Hint, len(tools))
+			myui.Box().Style(s.Width(s.Fill), colsAttr, s.GapX(14), s.GapY(14)).Children(func() {
+				for _, idx := range tools {
+					a.homeToolCard(st, idx)
+				}
+			})
+		}
+	})
 }
 
 // toolsInGroup lists one group's tools in the saved sidebar order.
@@ -173,57 +233,73 @@ func (a *App) homeColumns() int {
 }
 
 // homeToolCard 显示可点击的工具图标、名称与用途摘要。
-func (a *App) homeToolCard(c *myui.Context, st style, idx int) {
+func (a *App) homeToolCard(st style, idx int) {
 	tool := a.Tools[idx]
-	card := myui.ButtonBase(c).Key("home-card-" + tool.ID()).FillWidth().MinHeight(132).
-		Padding(16, 18, 16, 18).Gap(10).Radius(st.RadiusPanel).
-		Cursor(myui.CursorPointer).Label(tool.Name()).
+	hovered := myui.NewSignal(false)
+	card := myui.ButtonBase().Key("home-card-"+tool.ID()).Style(
+		s.Width(s.Fill),
+		s.MinHeight(132),
+		s.Padding(16, 18, 16, 18),
+		s.Gap(10),
+		s.Radius(st.RadiusPanel),
+		s.Direction(s.Vertical),
+		s.Align(s.Start),
+		s.Background(st.Card),
+		s.BorderWidth(1),
+		s.BorderColor(st.Divider),
+		s.Cursor(s.CursorPointer),
+		s.Hover(
+			s.Background(st.CardHover),
+			s.BorderColor(st.Brand),
+			s.Shadow(s.BoxShadow{X: 0, Y: 6, Blur: 16, Spread: 0, Color: s.RGBA(0, 0, 0, 0.07)}),
+		),
+		motionAttr(s.Hover(s.Y(-2.5), s.Scale(1.01))),
+		s.Pressed(
+			s.Background(st.Recessed),
+			s.BorderColor(st.BrandDeep),
+		),
+		motionPressedScale(0.985),
+		motionAttr(springTapAttr),
+	).Group().Label(tool.Name()).
 		FocusRingColor(st.Brand).FocusRingOffset(2).
-		Transition(motion(springTap))
-	card.Column().AlignItems(myui.Start)
-	hovered := card.Hovered()
-	pressed := card.Pressed()
-	switch {
-	case pressed:
-		card.Background(st.Recessed).Border(1, st.BrandDeep)
-		card = pressFeedback(card, true, 0.985)
-	case hovered:
-		card.Background(st.CardHover).Border(1, st.Brand).
-			Shadow(0, 6, 16, 0, myui.RGBA(0, 0, 0, 0.07))
-		card = hoverFeedback(card, true, -2, 1.008)
-	default:
-		card.Background(st.Card).Border(1, st.Divider)
-		card = hoverFeedback(card, false, 0, 1)
-	}
+		OnHover(func(in bool) { hovered.Set(in) })
 	card.Children(func() {
-		myui.Row(c).FillWidth().AlignItems(myui.Center).Children(func() {
-			myui.Row(c).Size(40, 40).Shrink(0).Radius(st.RadiusControl).
-				Justify(myui.Center).AlignItems(myui.Center).
-				Background(featureTintPlate(idx, st)).Children(func() {
+		myui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+			myui.Row().Style(
+				s.Width(40), s.Height(40), s.NoShrink(true),
+				s.Radius(st.RadiusControl), s.Justify(s.Center), s.Align(s.Center),
+				s.Background(featureTintPlate(idx, st)),
+				motionAttr(s.Of(
+					myui.Animate(&myui.Transition{Animation: elasticSpring, Pose: true, Colors: true}),
+					s.GroupHover(s.Scale(1.08), s.Rotate(-3)),
+				)),
+			).Children(func() {
 				if icon := tool.Icon(); icon != nil {
-					myui.Icon(c, icon).Width(21).Height(21).
-						TextColor(featureTint(idx, st))
+					myui.Icon(icon).Style(s.Width(21), s.Height(21), s.TextColor(featureTint(idx, st)))
 				}
 			})
-			myui.Spacer(c).Grow(1)
-			arrowTint := st.Divider
-			if hovered {
-				arrowTint = st.Brand
-			}
-			myui.Icon(c, lucide.ArrowUpRight()).Width(15).Height(15).TextColor(arrowTint)
+			myui.Spacer().Style(s.Grow(1))
+			myui.Icon(lucide.ArrowUpRight()).Style(
+				s.Width(15),
+				s.Height(15),
+				s.TextColor(func() s.Color {
+					if hovered.Get() {
+						return st.Brand
+					}
+					return st.Divider
+				}),
+			)
 		})
-		myui.Column(c).FillWidth().Gap(4).Children(func() {
-			myui.Text(c, tool.Name()).FontSize(15).FontWeight(600).
-				TextColor(st.Text).SingleLine()
+		myui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+			myui.Text(tool.Name()).Style(s.FontSize(15), s.FontWeight(600), s.TextColor(st.Text), s.SingleLine(true))
 			if summary := toolSummary[tool.ID()]; summary != "" {
-				myui.Text(c, summary).FontSize(11.5).LineHeight(1.45).
-					TextColor(st.TextSub)
+				myui.Text(summary).Style(s.FontSize(11.5), s.LineHeight(1.45), s.TextColor(st.TextSub))
 			}
 		})
 	})
-	if card.Clicked() {
+	card.OnClick(func() {
 		a.openTool(idx)
-	}
+	})
 }
 
 // openTool switches to a page. The landing page closes, the search clears, and the
@@ -231,6 +307,10 @@ func (a *App) homeToolCard(c *myui.Context, st style, idx int) {
 func (a *App) openTool(idx int) {
 	if idx < 0 || idx >= len(a.Tools) {
 		return
+	}
+	if a.Active != idx && a.Active >= 0 && a.Active < len(a.Tools) && a.Tools[a.Active].ID() == ToolCutout {
+		// 离开智能抠图页时释放缓存的大分辨率源图与蒙版，降低常驻内存。
+		cutout.ClearPreviewCache()
 	}
 	a.Active = idx
 	a.ShowHome = false
@@ -240,67 +320,72 @@ func (a *App) openTool(idx int) {
 	if a.collapsedGroups[group] {
 		a.collapsedGroups[group] = false
 		a.persistCollapsedGroups()
+		a.bumpRailOrder()
 	}
 	a.railRevealTool = idx
+	a.Sync()
 	a.Invalidate()
 }
 
 // homeComponentState states, on the landing page, whether the optional AI component
 // is installed. It is the honest counterpart of the AI card below it: a user who
 // clicks 放大 and finds "组件未安装" should have been told here first.
-func (a *App) homeComponentState(c *myui.Context, st style) {
-	upscaleTint := st.TextDim
-	upscaleText := "AI 高清放大：尚未检查"
-	cutoutTint := st.TextDim
-	cutoutText := "智能抠图：未检查"
-	for _, tool := range a.Tools {
-		switch page := tool.(type) {
-		case *UpscaleTool:
-			if page.env.Available {
-				upscaleTint = st.Success
-				upscaleText = "AI 高清放大：引擎可用"
-			} else if page.detected {
-				upscaleText = "AI 高清放大：未就绪"
-				if page.busy {
-					upscaleText = "AI 高清放大：正在检查"
+func (a *App) homeComponentState(st style) {
+	myui.Dynamic(func() {
+		_ = a.panelRev()
+		_ = a.settingsRevSig.Get()
+		upscaleTint := st.TextDim
+		upscaleText := "AI 高清放大：尚未检查"
+		cutoutTint := st.TextDim
+		cutoutText := "智能抠图：未检查"
+		for _, tool := range a.Tools {
+			switch page := tool.(type) {
+			case *UpscaleTool:
+				if page.env.Available {
+					upscaleTint = st.Success
+					upscaleText = "AI 高清放大：引擎可用"
+				} else if page.detected {
+					upscaleText = "AI 高清放大：未就绪"
+					if page.busy {
+						upscaleText = "AI 高清放大：正在检查"
+					}
 				}
-			}
-		case *CutoutTool:
-			readyModels := 0
-			for _, ok := range page.state.Models {
-				if ok {
-					readyModels++
+			case *CutoutTool:
+				readyModels := 0
+				for _, ok := range page.state.Models {
+					if ok {
+						readyModels++
+					}
 				}
-			}
-			switch {
-			case page.state.LibraryReady && readyModels > 0:
-				cutoutTint = st.Success
-				cutoutText = fmt.Sprintf("智能抠图：已就绪（%d 个模型）", readyModels)
-			case page.state.LibraryReady:
-				cutoutTint = st.Warning
-				cutoutText = "智能抠图：缺少模型"
-			case readyModels > 0:
-				cutoutTint = st.Warning
-				cutoutText = "智能抠图：缺少运行库"
-			default:
-				cutoutText = "智能抠图：未安装"
+				switch {
+				case page.state.LibraryReady && readyModels > 0:
+					cutoutTint = st.Success
+					cutoutText = fmt.Sprintf("智能抠图：已就绪（%d 个模型）", readyModels)
+				case page.state.LibraryReady:
+					cutoutTint = st.Warning
+					cutoutText = "智能抠图：缺少模型"
+				case readyModels > 0:
+					cutoutTint = st.Warning
+					cutoutText = "智能抠图：缺少运行库"
+				default:
+					cutoutText = "智能抠图：未安装"
+				}
 			}
 		}
-	}
-	myui.Row(c).FillWidth().Wrap().Padding(10, 14, 10, 14).Gap(10).AlignItems(myui.Center).
-		Radius(st.RadiusControl).Background(st.Section).Border(1, st.DividerTop).Children(func() {
-		myui.Row(c).Gap(7).AlignItems(myui.Center).Children(func() {
-			myui.Icon(c, lucide.Sparkles()).Width(14).Height(14).TextColor(upscaleTint)
-			myui.Text(c, upscaleText).FontSize(11.5).TextColor(st.TextSub)
+		myui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Padding(10, 14, 10, 14), s.Gap(10), s.Align(s.Center), s.Radius(st.RadiusControl), s.Background(st.Section), s.BorderWidth(1), s.BorderColor(st.DividerTop)).Children(func() {
+			myui.Row().Style(s.Gap(7), s.Align(s.Center)).Children(func() {
+				myui.Icon(lucide.Sparkles()).Style(s.Width(14), s.Height(14), s.TextColor(upscaleTint))
+				myui.Text(upscaleText).Style(s.FontSize(11.5), s.TextColor(st.TextSub))
+			})
+			myui.Row().Style(s.Width(1), s.Height(12), s.Background(st.Divider))
+			myui.Row().Style(s.Gap(7), s.Align(s.Center)).Children(func() {
+				myui.Icon(lucide.Scissors()).Style(s.Width(14), s.Height(14), s.TextColor(cutoutTint))
+				myui.Text(cutoutText).Style(s.FontSize(11.5), s.TextColor(st.TextSub))
+			})
+			myui.Spacer().Style(s.Grow(1))
+			a.ghostButton(st, "AI 放大", lucide.ArrowUpRight(), func() { a.openTool(a.toolIndex(ToolUpscale)) })
+			a.ghostButton(st, "智能抠图", lucide.ArrowUpRight(), func() { a.openTool(a.toolIndex(ToolCutout)) })
 		})
-		myui.Row(c).Width(1).Height(12).Background(st.Divider)
-		myui.Row(c).Gap(7).AlignItems(myui.Center).Children(func() {
-			myui.Icon(c, lucide.Scissors()).Width(14).Height(14).TextColor(cutoutTint)
-			myui.Text(c, cutoutText).FontSize(11.5).TextColor(st.TextSub)
-		})
-		myui.Spacer(c).Grow(1)
-		a.ghostButton(c, st, "AI 放大", lucide.ArrowUpRight(), func() { a.openTool(a.toolIndex(ToolUpscale)) })
-		a.ghostButton(c, st, "智能抠图", lucide.ArrowUpRight(), func() { a.openTool(a.toolIndex(ToolCutout)) })
 	})
 }
 
@@ -316,45 +401,46 @@ func (a *App) upscaleAvailable() bool {
 }
 
 // sectionTitleWithHint 显示分组标题与副标题。
-func sectionTitleWithHint(c *myui.Context, st style, title, hint string, count int) {
-	myui.Row(c).FillWidth().AlignItems(myui.Center).Gap(8).Children(func() {
-		myui.Row(c).Width(3).Height(14).Radius(2).Background(st.Brand)
-		myui.Text(c, title).FontSize(14).FontWeight(700).TextColor(st.Text)
+func sectionTitleWithHint(st style, title, hint string, count int) {
+	myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+		myui.Row().Style(s.Width(3), s.Height(14), s.Radius(2), s.Background(st.Brand))
+		myui.Text(title).Style(s.FontSize(14), s.FontWeight(700), s.TextColor(st.Text))
 		if hint != "" {
-			myui.Text(c, hint).FontSize(11.5).TextColor(st.TextDim).SingleLine()
+			myui.Text(hint).Style(s.FontSize(11.5), s.TextColor(st.TextDim), s.SingleLine(true))
 		}
-		myui.Spacer(c).Grow(1)
+		myui.Spacer().Style(s.Grow(1))
 		if count > 0 {
-			myui.Text(c, fmt.Sprintf("%d 项", count)).FontSize(11).TextColor(st.TextDim)
+			myui.Textf("%d 项", count).Style(s.FontSize(11), s.TextColor(st.TextDim))
 		}
 	})
 }
 
 // sectionTitleIcon is the same heading with a glyph, used for the group sections.
-func sectionTitleIcon(c *myui.Context, st style, icon *myui.SVG, title, hint string, count int) {
-	myui.Row(c).FillWidth().AlignItems(myui.Center).Gap(9).Padding(4, 0, 0, 0).Children(func() {
-		myui.Row(c).Size(28, 28).Radius(st.RadiusPill).
-			Justify(myui.Center).AlignItems(myui.Center).
-			Background(st.BrandSoft).Children(func() {
-			myui.Icon(c, icon).Width(14).Height(14).TextColor(st.Brand)
+func sectionTitleIcon(st style, icon *myui.SVG, title, hint string, count int) {
+	myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(9), s.Padding(4, 0, 0, 0)).Children(func() {
+		myui.Row().Style(s.Width(28), s.Height(28), s.Radius(st.RadiusPill), s.Justify(s.Center), s.Align(s.Center), s.Background(st.BrandSoft)).Children(func() {
+			myui.Icon(icon).Style(s.Width(14), s.Height(14), s.TextColor(st.Brand))
 		})
-		myui.Column(c).Grow(1).Gap(1).Children(func() {
-			myui.Text(c, title).FontSize(14).FontWeight(700).TextColor(st.Text)
+		myui.Column().Style(s.Grow(1), s.Gap(1)).Children(func() {
+			myui.Text(title).Style(s.FontSize(14), s.FontWeight(700), s.TextColor(st.Text))
 			if hint != "" {
-				myui.Text(c, hint).FontSize(11).TextColor(st.TextDim).SingleLine()
+				myui.Text(hint).Style(s.FontSize(11), s.TextColor(st.TextDim), s.SingleLine(true))
 			}
 		})
 		if count > 0 {
-			myui.Text(c, fmt.Sprintf("%d 项", count)).FontSize(11).TextColor(st.TextDim)
+			myui.Textf("%d 项", count).Style(s.FontSize(11), s.TextColor(st.TextDim))
 		}
 	})
 }
 
 // homeEntry is the sidebar's route back to the landing page.
-func (a *App) homeEntry(c *myui.Context, st style, labelAlpha float32) {
-	a.railFooterItem(c, st, "rail-home", lucide.House(), "首页", a.ShowHome && !a.ShowSettings, labelAlpha, func() {
+func (a *App) homeEntry(st style, labelAlphaFn func() float32) {
+	a.railFooterItem(st, "rail-home", lucide.House(), "首页", func() bool {
+		return a.showHomeSig.Get() && !a.showSettingsSig.Get()
+	}, labelAlphaFn, func() {
 		a.ShowHome = true
 		a.ShowSettings = false
 		a.searchQuery = ""
+		a.Sync()
 	})
 }

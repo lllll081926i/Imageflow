@@ -2,97 +2,131 @@ package ui
 
 // segmented.go is the design system's switch: a recessed track with a raised
 // pill that slides between segments.
-//
-// MyGo's built-in Segmented repaints the pill at its new place with no travel
-// in between, so a switch reads as a jump. This one keeps its own selection
-// position and animates it with a spring, which is what the original's
-// `.spring-indicator` did.
 
 import (
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 )
 
-// segmentSlide is the curve the indicator rides between segments.
-//
-// A spring overshoots a narrow track and makes the pill look like it is
-// overshooting its cell; a short eased slide reads as one control moving.
+// segmentSlide is the physical spring the indicator rides between segments.
 var segmentSlide = myui.Animation{
-	Duration: 180 * time.Millisecond,
-	Ease:     myui.EaseOut,
+	Spring: myui.SpringOptions{Duration: 260 * time.Millisecond, Bounce: 0.14},
+	Oklab:  true,
 }
 
 // segmentedSwitch draws the switch and reports the chosen index.
-//
-// The indicator is painted under the labels: the track's own background is the
-// recessed surface, and one raised pill carries the selection from segment to
-// segment instead of each cell painting and unpainting itself.
-func segmentedSwitch(c *myui.Context, selected *int, options []string) {
-	st := styles(c)
+func segmentedSwitch(selected *int, options []string) {
+	segmentedSwitchOn(selected, options, nil)
+}
+
+func segmentedSwitchOn(selected *int, options []string, onSelect func(int)) {
+	st := styles()
 	if len(options) == 0 {
 		return
 	}
-	// Clamp before anything is measured, so a stale index cannot place the pill
-	// outside the track.
-	if *selected < 0 || *selected >= len(options) {
+	if *selected < -1 || *selected >= len(options) {
 		*selected = 0
 	}
 
-	track := myui.Row(c).FillWidth().Padding(3).Radius(st.RadiusControl).
-		Background(st.Recessed).Label(options[*selected])
-	// The travel is measured in segment units, not pixels: the pill's width is only
-	// known when the track is painted, so the animated value is the position along
-	// the track and the painter turns it into pixels. AnimateTo must be called
-	// during the build, and its value drives this frame's paint.
-	pos := float32(*selected)
-	if !motionReduced {
-		// The travel is measured in segment units, not pixels: the pill's width is
-		// only known when the track is painted, so the animated value is the
-		// position along the track and the painter turns it into pixels. AnimateTo
-		// must be called during the build, and its value drives this frame's paint.
-		// With reduced motion the value is taken as final, so nothing keeps
-		// asking for frames.
-		pos = track.AnimateTo("segmented-pos", float32(*selected), segmentSlide)
-	}
-	// Draw paints before the children, so the pill sits under the labels; DrawOver
-	// would cover them.
+	selSig := bindControlSignal(selected)
+	notify := onScopeChanged()
+	var trackEl myui.Element
+	posAnim := myui.AnimateTo(func() float32 {
+		v := selSig.Get()
+		if v < 0 {
+			return 0
+		}
+		return float32(v)
+	}, segmentSlide)
+
+	myui.Effect(func() {
+		v := selSig.Get()
+		target := float32(max(0, v))
+		if motionReduced {
+			posAnim.Jump(target)
+		} else {
+			posAnim.Get()
+		}
+		if trackEl.Valid() {
+			trackEl.Repaint()
+		}
+	})
+
+	track := myui.Row().Ref(&trackEl).Style(
+		s.Width(s.Fill),
+		s.Padding(3),
+		s.Radius(st.RadiusControl),
+		s.Background(st.Recessed),
+	).Label(func() string {
+		idx := selSig.Get()
+		if idx >= 0 && idx < len(options) {
+			return options[idx]
+		}
+		return ""
+	})
+
 	track.Draw(func(p *myui.Painter, r myui.Rect) {
+		if selSig.Peek() < 0 {
+			return
+		}
 		n := float32(len(options))
 		pill := (r.W - 6) / n
 		if pill <= 0 {
 			return
 		}
-		x := r.X + 3 + pos*pill
-		p.Fill(myui.Rect{X: x, Y: r.Y + 3, W: pill, H: r.H - 6}, st.Card, st.RadiusPill)
-		p.Stroke(myui.Rect{X: x, Y: r.Y + 3, W: pill, H: r.H - 6},
-			st.Divider, st.RadiusPill, 1)
+		cur := float32(selSig.Peek())
+		if !motionReduced {
+			cur = posAnim.Peek()
+		}
+		x := r.X + 3 + cur*pill
+		pillRect := myui.Rect{X: x, Y: r.Y + 3, W: pill, H: r.H - 6}
+		p.Shadow(pillRect, st.RadiusPill, 0, 1, 3, 0, s.RGBA(0, 0, 0, 0.08))
+		p.Fill(pillRect, st.Card, st.RadiusPill)
+		p.Border(pillRect, st.Divider, 1, st.RadiusPill)
 	})
 
 	track.Children(func() {
 		for i, option := range options {
 			index := i
-			active := *selected == index
-			cell := myui.ButtonBase(c).Grow(1).Height(30).Radius(st.RadiusPill).
-				AlignItems(myui.Center).Justify(myui.Center).
-				Cursor(myui.CursorPointer).Label(option).
-				FocusRingColor(st.Brand).FocusRingOffset(1)
+			cell := myui.ButtonBase().Style(
+				s.Grow(1),
+				s.Height(30),
+				s.Radius(st.RadiusPill),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Cursor(s.CursorPointer),
+				s.Dynamic(func() s.Attr {
+					if selSig.Get() == index {
+						return s.Attr{}
+					}
+					return s.Of(
+						s.Hover(s.Opacity(0.85)),
+						s.Pressed(s.Opacity(0.65)),
+					)
+				}),
+			).Label(option).FocusRingColor(st.Brand).FocusRingOffset(1)
+
 			cell.Children(func() {
-				text := myui.Text(c, option).FontSize(12)
-				if active {
-					text.FontWeight(600).TextColor(st.Text)
-				} else {
-					text.TextColor(st.TextSub)
-				}
+				myui.Text(option).Style(
+					s.FontSize(12),
+					s.Dynamic(func() s.Attr {
+						if selSig.Get() == index {
+							return s.Of(s.FontWeight(600), s.TextColor(st.Text))
+						}
+						return s.Of(s.FontWeight(500), s.TextColor(st.TextSub))
+					}),
+				)
 			})
-			if !active && cell.Pressed() {
-				cell.Opacity(0.65)
-			} else if !active && cell.Hovered() {
-				cell.Opacity(0.85)
-			}
-			if cell.Clicked() {
+			cell.OnClick(func() {
 				*selected = index
-			}
+				selSig.Set(index)
+				if onSelect != nil {
+					onSelect(index)
+				}
+				notify()
+			})
 		}
 	})
 }

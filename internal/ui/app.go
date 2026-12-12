@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	mygostyle "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
 
 	"github.com/lllll081926i/imageflow-go/internal/appcache"
 	"github.com/lllll081926i/imageflow-go/internal/batch"
@@ -36,7 +36,7 @@ type Tool interface {
 	// Icon is the nav glyph.
 	Icon() *myui.SVG
 	// Panel builds the tool's parameters.
-	Panel(c *myui.Context, a *App)
+	Panel(a *App)
 	// PreviewCaption describes what the preview will hold, shown in the preview
 	// header. The preview itself is drawn once, by the input card.
 	PreviewCaption(a *App) string
@@ -50,14 +50,14 @@ type Tool interface {
 type previewWidget interface {
 	// PreviewPanel draws the tool's own preview inside the input card. The
 	// Element it builds is the whole preview area; the tool sizes it itself.
-	PreviewPanel(c *myui.Context, a *App)
+	PreviewPanel(a *App)
 }
 
 // App is the whole interface state.
 //
 // The batch goroutine updates Status, Progress, ProgressText and Running from
 // outside the UI thread, so those four are guarded by mu; the view reads them
-// through the accessors below.
+// through signals synchronized via Sync / post.
 type App struct {
 	clipboardCache appcache.Session
 	cacheJob       studioJob[appcache.Report]
@@ -96,6 +96,8 @@ type App struct {
 
 	// previewMu 保护预览图像、选中路径与请求版本；previewFocus 仅由界面线程使用。
 	lastPreview         image.Image
+	previewBitmap       *myui.Bitmap
+	previewBitmapSrc    image.Image
 	previewMu           sync.Mutex
 	previewPath         string
 	previewRevealPath   string
@@ -103,11 +105,12 @@ type App struct {
 	previewLoading      bool
 	previewFocusPending bool
 	previewLoadMu       sync.Mutex
-	previewFocus        myui.Handle
-	homeSearchFocus     myui.Handle
+	previewFocus        myui.Element
+	homeSearchFocus     myui.Element
 	lastPageKey         string
 	lastPagePos         int
-	pageEnter           myui.Motion
+	pageEnter           mygostyle.Attr
+	pageEnterY          float32
 	fileLayout          int
 	fileSelection       int
 	studioPreview       studioJob[image.Image]
@@ -210,6 +213,36 @@ type App struct {
 	// railSuppressClick swallows the click the engine reports for the release that
 	// ended a reorder drag, so dropping a row does not also switch to its page.
 	railSuppressClick bool
+
+	// Reactive signals driving MyGo 1.0 views. Lazily initialized by ensureSignals.
+	sigOnce             sync.Once
+	activeSig           *myui.Signal[int]
+	showSettingsSig     *myui.Signal[bool]
+	showHomeSig         *myui.Signal[bool]
+	searchQuerySig      *myui.Signal[string]
+	railCollapsedSig    *myui.Signal[bool]
+	fileLayoutSig       *myui.Signal[int]
+	railOrderRev        *myui.Signal[int]
+	railDragRev         *myui.Signal[int]
+	panelRevSig         *myui.Signal[int]
+	settingsRevSig      *myui.Signal[int]
+	itemsRevSig         *myui.Signal[uint64]
+	previewPathSig      *myui.Signal[string]
+	previewRevSig       *myui.Signal[uint64]
+	statusSig           *myui.Signal[string]
+	savedFlashSig       *myui.Signal[string]
+	runningSig          *myui.Signal[bool]
+	importingSig        *myui.Signal[bool]
+	progressSig         *myui.Signal[float32]
+	progressLabelSig    *myui.Signal[string]
+	updateSig           *myui.Signal[uint64]
+	railRevealSig       *myui.Signal[int]
+	reducedMotionSig    *myui.Signal[bool]
+	lastPillY           float32
+	hasLastPillY        bool
+	postUI              func(func())
+	railLongPressCancel func()
+	activePanelScope    *controlScope
 }
 
 // applyPendingSettings copies the folder history a background goroutine recorded
@@ -290,6 +323,16 @@ func (a *App) SetStatus(text string) {
 	a.mu.Lock()
 	a.Status = text
 	a.mu.Unlock()
+	if a.statusSig != nil {
+		a.post(func() {
+			if a.statusSig != nil {
+				cur := a.StatusLine()
+				if a.statusSig.Peek() != cur {
+					a.statusSig.Set(cur)
+				}
+			}
+		})
+	}
 }
 
 // SaveCollage schedules a write of the collage page's parameters.
@@ -344,6 +387,11 @@ func (a *App) flushCollage() {
 
 // FlushCollage writes the pending collage parameters now, for shutdown.
 func (a *App) FlushCollage() {
+	for _, tool := range a.Tools {
+		if c, ok := tool.(*CollageTool); ok && c.initialised {
+			c.persist(a)
+		}
+	}
 	a.collageMu.Lock()
 	if a.collageTimer != nil {
 		a.collageTimer.Stop()
@@ -401,6 +449,17 @@ func (a *App) SetProgress(percent float32, text string) {
 	a.Progress = percent
 	a.ProgressText = text
 	a.mu.Unlock()
+	if a.progressSig != nil || a.progressLabelSig != nil {
+		a.post(func() {
+			pct, plabel := a.ProgressState()
+			if a.progressSig != nil && a.progressSig.Peek() != pct {
+				a.progressSig.Set(pct)
+			}
+			if a.progressLabelSig != nil && a.progressLabelSig.Peek() != plabel {
+				a.progressLabelSig.Set(plabel)
+			}
+		})
+	}
 }
 
 // ProgressState returns the progress percentage and its caption.
@@ -415,6 +474,13 @@ func (a *App) SetRunning(on bool) {
 	a.mu.Lock()
 	a.Running = on
 	a.mu.Unlock()
+	if a.runningSig != nil {
+		a.post(func() {
+			if a.runningSig != nil && a.runningSig.Peek() != on {
+				a.runningSig.Set(on)
+			}
+		})
+	}
 }
 
 // IsRunning reports whether a batch is in flight.
@@ -446,6 +512,32 @@ func (a *App) Preview() image.Image {
 		return a.studioOutput
 	}
 	return a.lastPreview
+}
+
+// SourcePreview returns the raw unedited source preview image.
+func (a *App) SourcePreview() image.Image {
+	a.previewMu.Lock()
+	defer a.previewMu.Unlock()
+	return a.lastPreview
+}
+
+// hasRawPreview checks whether a source preview is loaded without reading ActiveTool across goroutines.
+func (a *App) hasRawPreview() bool {
+	a.previewMu.Lock()
+	defer a.previewMu.Unlock()
+	return a.lastPreview != nil
+}
+
+// setStudioPreview stores a tool-specific processed preview without overwriting the shared source image.
+func (a *App) setStudioPreview(toolID string, img image.Image) {
+	a.previewMu.Lock()
+	a.studioOutput = img
+	a.studioToolID = toolID
+	a.studioSourceVersion = a.previewVersion
+	a.studioPreviewError = ""
+	a.studioPreviewBusy = false
+	a.previewMu.Unlock()
+	a.syncPreview()
 }
 
 // NewApp builds the application shell with every tool registered.
@@ -497,6 +589,8 @@ func NewApp(s settings.Settings) *App {
 		&EmoteTool{},
 		&UpscaleTool{engine: s.AIEnginePath, models: s.AIModelsDir},
 		&CutoutTool{},
+		&MetadataTool{},
+		&DedupeTool{},
 	}
 	a.settingsBase = a.Session.SettingsSnapshot()
 	// The row order is validated against the tool list, so it is seeded only after
@@ -570,6 +664,8 @@ const (
 	ToolEmote      = "emote"
 	ToolUpscale    = "upscale"
 	ToolCutout     = "cutout"
+	ToolMetadata   = "metadata"
+	ToolDedupe     = "dedupe"
 )
 
 // toolByNameInternal finds a registered tool by its label without a *testing.T.
@@ -582,70 +678,252 @@ func (a *App) toolByNameInternal(name string) Tool {
 	return nil
 }
 
+// ensureSignals initializes the reactive signals used by the 1.0 view tree.
+func (a *App) ensureSignals() {
+	a.sigOnce.Do(func() {
+		a.activeSig = myui.NewSignal(a.Active)
+		a.showSettingsSig = myui.NewSignal(a.ShowSettings)
+		a.showHomeSig = myui.NewSignal(a.ShowHome)
+		a.searchQuerySig = myui.NewSignal(a.searchQuery)
+		a.railCollapsedSig = myui.NewSignal(a.railCollapsed)
+		a.fileLayoutSig = myui.NewSignal(a.fileLayout)
+		a.railOrderRev = myui.NewSignal(0)
+		a.railDragRev = myui.NewSignal(0)
+		a.panelRevSig = myui.NewSignal(0)
+		a.settingsRevSig = myui.NewSignal(0)
+		a.itemsRevSig = myui.NewSignal(uint64(0))
+		a.previewPathSig = myui.NewSignal(a.selectedPreviewPath())
+		a.previewRevSig = myui.NewSignal(uint64(0))
+		a.statusSig = myui.NewSignal(a.StatusLine())
+		a.savedFlashSig = myui.NewSignal(a.SettingsSavedFlash())
+		a.runningSig = myui.NewSignal(a.IsRunning())
+		a.importingSig = myui.NewSignal(a.IsImporting())
+		pct, plabel := a.ProgressState()
+		a.progressSig = myui.NewSignal(pct)
+		a.progressLabelSig = myui.NewSignal(plabel)
+		a.updateSig = myui.NewSignal(uint64(0))
+		a.railRevealSig = myui.NewSignal(a.railRevealTool)
+		a.reducedMotionSig = myui.NewSignal(a.Settings.UIReducedMotion)
+	})
+}
+
+func (a *App) post(fn func()) {
+	if fn == nil {
+		return
+	}
+	if a.postUI != nil {
+		a.postUI(fn)
+		return
+	}
+	if a.Window != nil {
+		a.Window.Update(fn)
+		return
+	}
+	fn()
+}
+
+func (a *App) panelRev() int {
+	a.ensureSignals()
+	return a.panelRevSig.Get()
+}
+
+func (a *App) bumpPanel() {
+	a.ensureSignals()
+	a.panelRevSig.Set(a.panelRevSig.Peek() + 1)
+}
+
+func (a *App) bumpRailDrag() {
+	a.ensureSignals()
+	a.railDragRev.Set(a.railDragRev.Peek() + 1)
+}
+
+func (a *App) bumpRailOrder() {
+	a.ensureSignals()
+	a.railOrderRev.Set(a.railOrderRev.Peek() + 1)
+}
+
+func (a *App) syncItems() {
+	a.ensureSignals()
+	a.itemsRevSig.Set(a.itemsRevSig.Peek() + 1)
+}
+
+func (a *App) syncPreview() {
+	a.ensureSignals()
+	if p := a.selectedPreviewPath(); p != a.previewPathSig.Peek() {
+		a.previewPathSig.Set(p)
+	}
+	a.previewRevSig.Set(a.previewRevSig.Peek() + 1)
+}
+
+func (a *App) syncPanelControls() {
+	a.activePanelScope.syncAll()
+	a.bumpPanel()
+}
+
+// Sync pushes current plain Go state into reactive signals on the UI thread.
+func (a *App) Sync() {
+	a.ensureSignals()
+	a.applyPendingSettings()
+	motionReduced = a.Settings.UIReducedMotion
+
+	a.pickerMu.Lock()
+	pending := a.pendingDone
+	a.pendingDone = nil
+	a.pickerMu.Unlock()
+	for _, fn := range pending {
+		if fn != nil {
+			fn()
+		}
+	}
+
+	if a.Active != a.activeSig.Peek() {
+		a.activeSig.Set(a.Active)
+	}
+	if a.ShowSettings != a.showSettingsSig.Peek() {
+		a.showSettingsSig.Set(a.ShowSettings)
+	}
+	if a.ShowHome != a.showHomeSig.Peek() {
+		a.showHomeSig.Set(a.ShowHome)
+	}
+	if a.searchQuery != a.searchQuerySig.Peek() {
+		a.searchQuerySig.Set(a.searchQuery)
+	}
+	if a.railCollapsed != a.railCollapsedSig.Peek() {
+		a.railCollapsedSig.Set(a.railCollapsed)
+	}
+	if a.fileLayout != a.fileLayoutSig.Peek() {
+		a.fileLayoutSig.Set(a.fileLayout)
+	}
+	if a.Settings.UIReducedMotion != a.reducedMotionSig.Peek() {
+		a.reducedMotionSig.Set(a.Settings.UIReducedMotion)
+	}
+	if s := a.StatusLine(); s != a.statusSig.Peek() {
+		a.statusSig.Set(s)
+	}
+	if sf := a.SettingsSavedFlash(); sf != a.savedFlashSig.Peek() {
+		a.savedFlashSig.Set(sf)
+	}
+	if r := a.IsRunning(); r != a.runningSig.Peek() {
+		a.runningSig.Set(r)
+	}
+	if imp := a.IsImporting(); imp != a.importingSig.Peek() {
+		a.importingSig.Set(imp)
+	}
+	pct, plabel := a.ProgressState()
+	if pct != a.progressSig.Peek() {
+		a.progressSig.Set(pct)
+	}
+	if plabel != a.progressLabelSig.Peek() {
+		a.progressLabelSig.Set(plabel)
+	}
+	if p := a.selectedPreviewPath(); p != a.previewPathSig.Peek() {
+		a.previewPathSig.Set(p)
+	}
+	if a.railRevealTool != a.railRevealSig.Peek() {
+		a.railRevealSig.Set(a.railRevealTool)
+	}
+	a.settingsRevSig.Set(a.settingsRevSig.Peek() + 1)
+	a.itemsRevSig.Set(a.itemsRevSig.Peek() + 1)
+	a.previewRevSig.Set(a.previewRevSig.Peek() + 1)
+	a.updateSig.Set(a.updateSig.Peek() + 1)
+	a.activePanelScope.syncAll()
+	a.bumpPanel()
+}
+
 // View is the root view handed to the window.
 //
 // The shell is three floating cards over the window's own background: the tool
 // rail, the input area and the settings panel. The window keeps its native title
 // bar, so the app draws no second one.
-func (a *App) View(c *myui.Context) {
-	theme.Apply(c)
-	a.applyPendingSettings()
-	st := styles(c)
-	// The design contract turns every animation off when the user asks for
-	// reduced motion; the flag is read by the transition presets below.
-	motionReduced = a.Settings.UIReducedMotion
-	// Lobe's own primary is near-black; ImageFlow has one brand blue, so the
-	// frame theme is re-pointed at it for every built-in widget.
-	applyBrandTheme(c, st)
+func (a *App) View() {
+	// Seed root signals from current fields at mount time so mutations made before
+	// opening a window or Tester (e.g. ShowSettings/Active after AddPaths) are never stale.
+	a.sigOnce = sync.Once{}
+	a.ensureSignals()
+	c := myui.Current()
+	a.postUI = c.Post
+	c.SetThemes(brandTheme(false), brandTheme(true))
+	sizeReader := c.Size()
+	myui.Watch(func() float32 { return sizeReader.Get().Width }, func(w, _ float32) {
+		a.windowWidth = w
+	})
 
-	myui.Column(c).Fill().Background(st.Shell).Padding(0, 16, 16, 16).Children(func() {
-		// One read per frame: the layout below and the rail's width rule both need it.
-		a.windowWidth, _ = c.Size()
-		// The rail's width is animated here, not on the rail itself: a sibling only
-		// reflows when the value it reads changes, and a transition on the rail's
-		// own Width repaints it after the row was already laid out. Feeding the
-		// animated number to the layout every frame is what makes the cards beside
-		// it glide instead of snapping once the animation ends.
-		root := myui.Row(c).FillWidth().Grow(1).Gap(16).AlignItems(myui.Stretch)
-		// The rail gives up its width before the cards do: on a window narrow enough
-		// that 216 + 420 leaves the input card nothing, it shows as the icon strip
-		// without the user having to collapse it.
-		railWidth := a.railTargetWidth()
-		if a.railCollapsedAuto() {
-			railWidth = railCollapsedWidth
-		}
-		if !motionReduced {
-			railWidth = root.AnimateTo("rail-width", railWidth, railWidthSpring)
-		}
-		root.Children(func() {
-			// The rail carries its own key. Keyed siblings are matched by key across
-			// frames, and without one it was matched positionally against the page,
-			// whose key changes on every switch — so the rail was rebuilt alongside
-			// the page it sits next to, and its own animation state went with it.
-			a.rail(c, st, railWidth)
-			// The reveal request is consumed by the rail's own build: one frame asks for
-			// the scroll, and the next frame's layout is already there.
-			a.railRevealTool = -1
-			// The page container is keyed by what it shows, so switching tools or
-			// opening the settings builds a new element and plays the directional handover.
-			page := myui.Row(c).Grow(1).FillHeight().Gap(16).
-				AlignItems(myui.Stretch).Key(a.pageKey()).
-				Transition(motion(a.pageTransition()))
-			page.Children(func() {
-				if a.ShowSettings {
-					a.settingsPage(c, st)
-					return
+	myui.DynamicOn(func() bool { return c.Theme().Dark }, func(dark bool) {
+		// Set the frame theme before building child styles.
+		motionReduced = a.Settings.UIReducedMotion
+		st := newStyle(dark)
+
+		myui.Column().Style(
+			mygostyle.Width(mygostyle.Fill),
+			mygostyle.Height(mygostyle.Fill),
+			mygostyle.Background(st.Shell),
+			mygostyle.Padding(0, 16, 16, 16),
+		).Children(func() {
+			root := myui.Row().Style(
+				mygostyle.Width(mygostyle.Fill),
+				mygostyle.Grow(1),
+				mygostyle.Gap(16),
+				mygostyle.Align(mygostyle.Stretch),
+			)
+			railTargetFn := func() float32 {
+				w := sizeReader.Get().Width
+				if a.railCollapsedSig.Get() || (w > 0 && w < railAutoCollapseWidth) {
+					return railCollapsedWidth
 				}
-				if a.ShowHome {
-					a.homePage(c, st)
-					return
+				return railWidth
+			}
+			var railWidthFn func() float32
+			if a.Settings.UIReducedMotion {
+				railWidthFn = railTargetFn
+			} else {
+				railWidthAnim := myui.AnimateTo(railTargetFn, railWidthSpring)
+				railWidthFn = func() float32 {
+					if a.reducedMotionSig.Get() {
+						return railTargetFn()
+					}
+					return railWidthAnim.Get()
 				}
-				tool := a.ActiveTool()
-				if tool == nil {
-					return
-				}
-				a.inputCard(c, st)
-				a.settingsCard(c, st, tool)
+			}
+			root.Children(func() {
+				a.rail(st, railWidthFn)
+				pageBox := myui.Row().Style(
+					mygostyle.Grow(1),
+					mygostyle.Height(mygostyle.Fill),
+					mygostyle.Align(mygostyle.Stretch),
+				)
+				pageBox.Children(func() {
+					myui.Dynamic(func() {
+						showSettings := a.showSettingsSig.Get()
+						showHome := a.showHomeSig.Get()
+						activeIdx := a.activeSig.Get()
+						curKey := a.pageKeyOf(showSettings, showHome, activeIdx)
+						enterAttr := a.nextPageEnterAttr(curKey, showSettings, showHome, activeIdx)
+						page := myui.Row().Style(
+							mygostyle.Width(mygostyle.Fill),
+							mygostyle.Height(mygostyle.Fill),
+							mygostyle.Gap(16),
+							mygostyle.Align(mygostyle.Stretch),
+							motionAttr(mygostyle.Of(myui.Animate(&pageSwap))),
+							enterAttr,
+						).Key(curKey)
+						page.Children(func() {
+							if showSettings {
+								a.settingsPage(st)
+								return
+							}
+							if showHome {
+								a.homePage(st)
+								return
+							}
+							tool := a.ActiveTool()
+							if tool == nil {
+								return
+							}
+							a.inputCard(st)
+							a.settingsCard(st, tool)
+						})
+					})
+				})
 			})
 		})
 	})
@@ -654,76 +932,72 @@ func (a *App) View(c *myui.Context) {
 // pageKey names what the content area is showing. Changing it is what makes the
 // page hand over with an animation instead of swapping in place.
 func (a *App) pageKey() string {
-	if a.ShowSettings {
+	return a.pageKeyOf(a.ShowSettings, a.ShowHome, a.Active)
+}
+
+func (a *App) pageKeyOf(showSettings, showHome bool, active int) string {
+	if showSettings {
 		return "page-settings"
 	}
-	if a.ShowHome {
+	if showHome {
 		return "page-home"
 	}
-	return fmt.Sprintf("page-tool-%d", a.Active)
+	return fmt.Sprintf("page-tool-%d", active)
 }
 
-// pageSwap is the page handover: a plain fade, nothing else.
-//
-// Shadows is set only to opt out of MyGo's default: a Transition with no
-// property flags animates *all* of them, including position and size. The page
-// is the rail's sibling in the same row, so its x and width change on every
-// frame of the rail's width animation. Animating those a second time, with a
-// different curve, made the cards trail the rail by more than 150 DIP mid-way
-// through a collapse. Shadows alone means the layout is followed immediately;
-// Enter still fades because a Motion drives it, not the property flags.
-//
-// There is no Exit. A cross-fade needs a copy of the old page drawn under the
-// new one, and two semi-transparent full-window layouts composited every frame
-// flickered as their alphas crossed.
 var pageSwapCurve = myui.Animation{
-	Duration: 240 * time.Millisecond,
-	Ease:     myui.EaseOut,
+	Spring: myui.SpringOptions{Duration: 320 * time.Millisecond, Bounce: 0.08},
+	Oklab:  true,
 }
 
-var pageSwap = myui.ElementTransition{
-	Animation: &pageSwapCurve,
-	Shadows:   true,
-	Enter:     &myui.Motion{Y: 12, Opacity: 0.38, Scale: 0.992},
+var pageSwap = myui.Transition{
+	Animation: pageSwapCurve,
+	Opacity:   true,
+	Pose:      true,
+	Shadow:    true,
 }
 
-func (a *App) pageTransition() myui.ElementTransition {
-	curKey := a.pageKey()
-	if curKey != a.lastPageKey {
-		a.pageEnter = a.computePageEnter(curKey)
+func (a *App) nextPageEnterAttr(curKey string, showSettings, showHome bool, active int) mygostyle.Attr {
+	if curKey != a.lastPageKey || a.lastPageKey == "" {
+		a.pageEnter = a.computePageEnter(curKey, active)
 		a.lastPageKey = curKey
-		if !a.ShowHome && !a.ShowSettings {
-			a.lastPagePos = a.railToolOrdinal(a.Active)
+		if !showHome && !showSettings {
+			a.lastPagePos = a.railToolOrdinal(active)
 		}
 	}
-	enter := a.pageEnter
-	tr := pageSwap
-	tr.Enter = &enter
-	return tr
+	return a.pageEnter
 }
 
-func (a *App) computePageEnter(curKey string) myui.Motion {
+func (a *App) computePageEnter(curKey string, active int) mygostyle.Attr {
 	if a.lastPageKey == "" {
-		return myui.Motion{Opacity: 0.72}
+		a.pageEnterY = 0
+		return mygostyle.Enter(mygostyle.Opacity(0.72))
 	}
 	switch {
 	case curKey == "page-settings":
-		return myui.Motion{Y: 14, Opacity: 0.38, Scale: 0.992}
+		a.pageEnterY = 14
+		return mygostyle.Enter(mygostyle.Y(14), mygostyle.Opacity(0.38), mygostyle.Scale(0.992))
 	case curKey == "page-home":
-		return myui.Motion{X: -18, Opacity: 0.38, Scale: 0.992}
+		a.pageEnterY = 0
+		return mygostyle.Enter(mygostyle.X(-18), mygostyle.Opacity(0.38), mygostyle.Scale(0.992))
 	case a.lastPageKey == "page-home":
-		return myui.Motion{X: 18, Opacity: 0.38, Scale: 0.992}
+		a.pageEnterY = 0
+		return mygostyle.Enter(mygostyle.X(18), mygostyle.Opacity(0.38), mygostyle.Scale(0.992))
 	case a.lastPageKey == "page-settings":
-		return myui.Motion{Y: -12, Opacity: 0.38, Scale: 0.992}
+		a.pageEnterY = -12
+		return mygostyle.Enter(mygostyle.Y(-12), mygostyle.Opacity(0.38), mygostyle.Scale(0.992))
 	default:
-		nextPos := a.railToolOrdinal(a.Active)
+		nextPos := a.railToolOrdinal(active)
 		if nextPos > a.lastPagePos {
-			return myui.Motion{Y: 14, Opacity: 0.38, Scale: 0.992}
+			a.pageEnterY = 14
+			return mygostyle.Enter(mygostyle.Y(14), mygostyle.Opacity(0.38), mygostyle.Scale(0.992))
 		}
 		if nextPos < a.lastPagePos {
-			return myui.Motion{Y: -14, Opacity: 0.38, Scale: 0.992}
+			a.pageEnterY = -14
+			return mygostyle.Enter(mygostyle.Y(-14), mygostyle.Opacity(0.38), mygostyle.Scale(0.992))
 		}
-		return *pageSwap.Enter
+		a.pageEnterY = 12
+		return mygostyle.Enter(mygostyle.Y(12), mygostyle.Opacity(0.38), mygostyle.Scale(0.992))
 	}
 }
 
@@ -771,33 +1045,55 @@ const (
 	railRowGap    = 2
 )
 
-// The pill travels between rows on the shell's curve too. It used to be a 300 ms
-// spring with a bounce while the page faded over 200 ms and the rail narrowed
-// over 260 ms: three different durations in one window. One curve makes the
-// whole shell read as a single movement.
-var railPillCurve = shellCurve
+// smoothSpringEase starts with zero initial acceleration for calm visual launch,
+// then lands with a subtle, Apple-like elastic settle.
+func smoothSpringEase(t float32) float32 {
+	if t <= 0 {
+		return 0
+	}
+	if t >= 1 {
+		return 1
+	}
+	// Quintic smootherstep launch blended with a gentle damped overshoot near arrival.
+	t2 := t * t
+	t3 := t2 * t
+	u := t3 * (t*(6*t-15) + 10)
+	overshoot := (1 - t) * t3 * (2*t - 1) * 0.45
+	return u + overshoot
+}
 
-// railWidthSpring is the shell's own curve, shared with the page handover so a
-// collapse and a page switch that happen together settle on the same frame.
-// No bounce: a 144 DIP width change with a bounce reads as a wobble across the
-// whole window.
-var railWidthSpring = shellCurve
+// railPillCurve glides calmly off its previous row and settles elastically onto the destination.
+var railPillCurve = myui.Animation{
+	Duration: 340 * time.Millisecond,
+	Ease:     smoothSpringEase,
+	Oklab:    true,
+}
+
+// railWidthSpring is critically damped (zero bounce) so collapsing the sidebar never wobbles the window.
+var railWidthSpring = myui.Animation{
+	Spring: myui.SpringOptions{Duration: 300 * time.Millisecond, Bounce: 0},
+	Oklab:  true,
+}
 
 // applyBrandTheme points the frame theme's accent at the brand colour.
 //
 // Every built-in widget (switch, slider, checkbox, focus ring, text selection)
 // reads these tokens, so one assignment here is what keeps the whole window on
 // the single brand blue instead of Lobe's near-black default.
-func applyBrandTheme(c *myui.Context, st style) {
-	base := theme.TokensOf(c).Theme()
+func brandTheme(dark bool) *myui.Theme {
+	st := newStyle(dark)
+	base := myui.LightTheme()
+	if st.Dark {
+		base = myui.DarkTheme()
+	}
 	base.Accent = st.Brand
 	base.AccentHover = st.BrandHover
 	base.AccentPressed = st.BrandDeep
-	base.AccentText = myui.RGB(255, 255, 255)
-	base.Focus = myui.Color{R: st.Brand.R, G: st.Brand.G, B: st.Brand.B, A: 230}
+	base.AccentText = mygostyle.RGB(255, 255, 255)
+	base.Focus = mygostyle.RGBA(st.Brand.R, st.Brand.G, st.Brand.B, 0.90)
 	base.FocusRingWidth = 2
 	base.FocusRingOffset = 1
-	base.Selection = myui.RGBA(st.Brand.R, st.Brand.G, st.Brand.B, 0.24)
+	base.Selection = mygostyle.RGBA(st.Brand.R, st.Brand.G, st.Brand.B, 0.24)
 	base.Background = st.Shell
 	base.Text = st.Text
 	base.TextMuted = st.TextSub
@@ -817,7 +1113,11 @@ func applyBrandTheme(c *myui.Context, st style) {
 	// Lobe's default control radius (8) is tighter than this system's 12, which
 	// made inputs and switches read as a different app's widgets.
 	base.Radius = st.RadiusControl
-	c.SetTheme(base)
+	return base
+}
+
+func applyBrandTheme(st style) {
+	myui.Current().SetTheme(brandTheme(st.Dark))
 }
 
 // statusLabel is the header's one-line state: what the batch is doing, or 就绪.
@@ -833,7 +1133,7 @@ func (a *App) statusLabel() string {
 }
 
 // statusTint colours that state: brand while working, muted otherwise.
-func (a *App) statusTint(st style) myui.Color {
+func (a *App) statusTint(st style) mygostyle.Color {
 	if a.IsRunning() {
 		return st.Brand
 	}
@@ -843,55 +1143,64 @@ func (a *App) statusTint(st style) myui.Color {
 // rail is the tool navigation card: bare coloured icons, one gradient pill for
 // the active tool, exactly as the original sidebar. It collapses to a strip of
 // icons, which is the original's 收起侧栏 action.
-func (a *App) rail(c *myui.Context, st style, width float32) {
-	// A fixed key: the rail keeps its element (and therefore its pill's animation
-	// channels and the width it animates) across page switches, which is what stops
-	// it from being rebuilt alongside the page beside it.
-	rail := myui.Column(c).Width(width).Shrink(0).FillHeight().Key("rail").
-		Padding(10, 12, 10, 12).Gap(0).
-		Radius(st.RadiusCard).Background(st.Sidebar).Border(1, st.Divider).
-		Shadow(0, 2, 12, 0, myui.RGBA(0, 0, 0, 0.04)).Clip().Label("工具卡")
+// rail draws the vertical tool card on the left.
+func (a *App) rail(st style, widthFn func() float32) {
+	rail := myui.Column().Style(
+		mygostyle.Width(widthFn),
+		mygostyle.NoShrink(true),
+		mygostyle.Height(mygostyle.Fill),
+		mygostyle.Padding(10, 12, 10, 12),
+		mygostyle.Gap(0),
+		mygostyle.Radius(st.RadiusCard),
+		mygostyle.Background(st.Sidebar),
+		mygostyle.BorderWidth(1),
+		mygostyle.BorderColor(st.Divider),
+		mygostyle.Shadow(mygostyle.BoxShadow{X: 0, Y: 2, Blur: 12, Spread: 0, Color: mygostyle.RGBA(0, 0, 0, 0.04)}),
+		mygostyle.Overflow(mygostyle.Clip),
+	).Key("rail").Label("工具卡")
 
-	// Label visibility is derived from the animated width rather than a boolean
-	// threshold: the text fades on the very frames the rail narrows, with no
-	// second animation to fall out of step, and no one-frame jump mid-collapse.
-	labelAlpha := railLabelAlpha(width)
+	labelAlphaFn := func() float32 { return railLabelAlpha(widthFn()) }
 
 	rail.Children(func() {
-		myui.Box(c).FillWidth().Grow(1).MinHeight(0).Clip().Children(func() {
-			myui.Scroll(c).Key("rail-scroll").Fill().Scrollbars(false).Children(func() {
-				myui.Column(c).FillWidth().Padding(2, 0, 12, 0).Children(func() {
-					a.railList(c, st, labelAlpha)
+		myui.Box().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip)).Children(func() {
+			myui.ScrollView().Key("rail-scroll").Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill)).Scrollbars(false).Children(func() {
+				myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Padding(2, 0, 12, 0)).Children(func() {
+					a.railList(st, labelAlphaFn)
 				})
 			})
 			// Soft bottom fade keeps scrolled rows from slicing harshly against the footer divider.
-			myui.Row(c).FillWidth().Height(22).Absolute().Bottom(0).Left(0).ZIndex(2).
-				IgnoreInput(true).
-				Gradient(myui.RGBA(st.Sidebar.R, st.Sidebar.G, st.Sidebar.B, 0), st.Sidebar, 180)
+			myui.Row().Style(
+				mygostyle.Width(mygostyle.Fill),
+				mygostyle.Height(22),
+				mygostyle.Position(mygostyle.Absolute),
+				mygostyle.Bottom(0),
+				mygostyle.Left(0),
+				mygostyle.ZIndex(2),
+				myui.GradientFill(myui.LinearGradient{From: mygostyle.RGBA(st.Sidebar.R, st.Sidebar.G, st.Sidebar.B, 0), To: st.Sidebar, Angle: 180}),
+			).IgnoreInput(true)
 		})
 
-		myui.Column(c).FillWidth().Gap(2).Padding(2, 0, 6, 0).Children(func() {
-			myui.Row(c).FillWidth().Height(1).Background(st.DividerTop).Margin(0, 4, 6, 4)
-			// 首页 returns to the landing page. It sits with the settings row because
-			// both are shell destinations rather than tools.
-			a.homeEntry(c, st, labelAlpha)
-			// 全局设置 toggles: selecting it while the settings page shows returns
-			// to the tool page, which is why the settings header carries no second
-			// back button.
-			a.railFooterItem(c, st, "rail-settings", lucide.Settings(), "全局设置", a.ShowSettings, labelAlpha, func() {
+		myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(2), mygostyle.Padding(2, 0, 6, 0)).Children(func() {
+			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(1), mygostyle.Background(st.DividerTop), mygostyle.Margin(0, 4, 6, 4))
+			a.homeEntry(st, labelAlphaFn)
+			a.railFooterItem(st, "rail-settings", lucide.Settings(), "全局设置", func() bool {
+				return a.showSettingsSig.Get()
+			}, labelAlphaFn, func() {
 				a.ShowSettings = !a.ShowSettings
 				a.ShowHome = false
+				a.Sync()
 			})
-			// The collapse action the original sidebar had. Its icon flips, so the
-			// same button both opens and closes the rail.
-			icon := lucide.PanelLeft()
-			label := "收起侧栏"
-			if a.railCollapsed {
-				icon = lucide.PanelLeftOpen()
-				label = "展开侧栏"
-			}
-			a.railFooterItem(c, st, "rail-collapse", icon, label, false, labelAlpha, func() {
-				a.railCollapsed = !a.railCollapsed
+			myui.DynamicOn(a.railCollapsedSig.Get, func(collapsed bool) {
+				icon := lucide.PanelLeft()
+				label := "收起侧栏"
+				if collapsed {
+					icon = lucide.PanelLeftOpen()
+					label = "展开侧栏"
+				}
+				a.railFooterItem(st, "rail-collapse", icon, label, nil, labelAlphaFn, func() {
+					a.railCollapsed = !a.railCollapsed
+					a.Sync()
+				})
 			})
 		})
 	})
@@ -909,284 +1218,318 @@ func railLabelAlpha(width float32) float32 {
 	return (width - railLabelFadeFrom) / (railLabelFadeTo - railLabelFadeFrom)
 }
 
-// ObserveInput (not HandleInput) is enough because the rows keep their normal click
-// handling: the observer only tracks the gesture, and a plain click reaches the row
-// as it always did. The gestures themselves have two phases — a press must hold
-// still for railLongPress before anything lifts — which is why Dragged, available
-// only as it moves, cannot express them.
-// The pill is a single element that travels between rows instead of each row
-// painting its own highlight. Per-row highlights cannot animate: the old row loses
-// its gradient in the same frame the new row gains one, so the selection jumps. A
-// single pill has an identity across frames, so its Top is a value the framework
-// can interpolate.
-//
-// The list itself observes the pointer. A row cannot: the carried row is the thing
-// being moved, so a pointer position measured inside it changes as the row slides,
-// and a drag driven by those coordinates stalls or runs away. The list's own box
-// does not move, so its local coordinates are a stable frame of reference for the
-// whole gesture.
-//
-// The pill is always built, including on the settings page where it fades out.
-// MyGo identifies an unkeyed child by its position among its siblings; removing
-// the first child used to renumber all thirteen rows, so opening the settings
-// rebuilt the entire rail, reset every row's hover/focus state and restarted the
-// pill's travel from the top. Keeping the child (and keying every row) makes the
-// list's shape constant across every page switch.
-// railList draws the grouped navigation.
-//
-// A group header is a row of its own: clicking it folds the group away, which is
-// what keeps twenty-five tools readable in a 216 DIP column. The rows inside a
-// group follow the saved permutation, so a user's own order is preserved inside
-// whatever section a tool belongs to.
-//
-// The selection pill is placed at the active tool's planned row, not at a computed
-// pitch times an index: a header and a group gap break the fixed pitch, so the
-// list's own row table is the only source of truth for a y coordinate.
-func (a *App) railList(c *myui.Context, st style, labelAlpha float32) {
-	rows := a.railRows()
-	visible := !a.ShowSettings && !a.ShowHome
-
-	list := myui.Column(c).FillWidth().Gap(railRowGap)
+func (a *App) railList(st style, labelAlphaFn func() float32) {
+	sizeReader := myui.Current().Size()
+	railLayoutKey := myui.NewMemo(func() string {
+		rev := a.railOrderRev.Get()
+		collapsed := a.railCollapsedSig.Get()
+		w := sizeReader.Get().Width
+		auto := collapsed || (w > 0 && w < railAutoCollapseWidth)
+		if w > 0 {
+			a.windowWidth = w
+		}
+		return fmt.Sprintf("%d|%t", rev, auto)
+	})
+	railRowsRebuildKey := myui.NewMemo(func() string {
+		rev := a.railOrderRev.Get()
+		collapsed := a.railCollapsedSig.Get()
+		w := sizeReader.Get().Width
+		auto := collapsed || (w > 0 && w < railAutoCollapseWidth)
+		hasFoldedGroup := false
+		for _, g := range toolGroups {
+			if !a.groupExpanded(g.Key) {
+				hasFoldedGroup = true
+				break
+			}
+		}
+		if hasFoldedGroup && auto {
+			return fmt.Sprintf("%d|auto-unfold", rev)
+		}
+		return fmt.Sprintf("%d", rev)
+	})
+	list := myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(railRowGap))
 	list.Children(func() {
-		// The pill is always built, even with no active row to point at: MyGo
-		// identifies an unkeyed child by its position among its siblings, so
-		// removing the first child renumbers every row after it.
-		pill := myui.Row(c).FillWidth().Height(railRowHeight).
-			Radius(st.RadiusControl).Absolute().Top(0).Left(0).ZIndex(-1).
-			Key("rail-pill").Gradient(st.Brand, st.BrandGradientTo, 90).
-			Shadow(0, 4, 12, 0, st.BrandGlow).Label("选中指示")
-		target, alpha := float32(0), float32(0)
-		if visible {
-			if y := a.railToolRowY(a.Active); y >= 0 {
-				target, alpha = y, 1
+		visibleFn := func() bool {
+			return !a.showSettingsSig.Get() && !a.showHomeSig.Get()
+		}
+		pillTargetY := func() float32 {
+			_ = railLayoutKey.Get()
+			if !visibleFn() {
+				if a.hasLastPillY {
+					return a.lastPillY
+				}
+				if y := a.railToolRowY(a.activeSig.Get()); y >= 0 {
+					return y
+				}
+				return 0
+			}
+			if y := a.railToolRowY(a.activeSig.Get()); y >= 0 {
+				a.lastPillY = y
+				a.hasLastPillY = true
+				return y
+			}
+			if a.hasLastPillY {
+				return a.lastPillY
+			}
+			return 0
+		}
+		pillTargetAlpha := func() float32 {
+			_ = railLayoutKey.Get()
+			if !visibleFn() {
+				return 0
+			}
+			if a.railToolRowY(a.activeSig.Get()) >= 0 {
+				return 1
+			}
+			return 0
+		}
+		var pillTopFn func() float32
+		var pillAlphaFn func() float32
+		if a.Settings.UIReducedMotion {
+			pillTopFn = pillTargetY
+			pillAlphaFn = pillTargetAlpha
+		} else {
+			pillY := myui.AnimateTo(pillTargetY, railPillCurve)
+			pillAlpha := myui.AnimateTo(pillTargetAlpha, shellCurve)
+			pillTopFn = func() float32 {
+				if a.reducedMotionSig.Get() {
+					return pillTargetY()
+				}
+				return pillY.Get()
+			}
+			pillAlphaFn = func() float32 {
+				if a.reducedMotionSig.Get() {
+					return pillTargetAlpha()
+				}
+				return pillAlpha.Get()
 			}
 		}
-		y := target
-		if !motionReduced {
-			y = pill.AnimateTo("rail-pill-top", target, railPillCurve)
-			alpha = pill.AnimateTo("rail-pill-alpha", alpha, shellCurve)
-		}
-		pill.Top(y).Opacity(alpha)
+		myui.Row().Style(
+			mygostyle.Width(mygostyle.Fill),
+			mygostyle.Height(railRowHeight),
+			mygostyle.Radius(st.RadiusControl),
+			mygostyle.Position(mygostyle.Absolute),
+			mygostyle.Top(pillTopFn),
+			mygostyle.Left(0),
+			mygostyle.ZIndex(-1),
+			myui.GradientFill(myui.LinearGradient{From: st.Brand, To: st.BrandGradientTo, Angle: 90, Oklab: true}),
+			mygostyle.Shadow(mygostyle.BoxShadow{X: 0, Y: 4, Blur: 12, Spread: 0, Color: st.BrandGlow}),
+			myui.LiveOpacity(pillAlphaFn),
+		).Key("rail-pill").Label("选中指示")
 
-		// Header and rows are laid out in one flow, so the y the pill uses and the
-		// y the layout produces stay the same number. A header's own height is
-		// written explicitly, which is what makes the two agree across the group
-		// gap as well.
-		for _, row := range rows {
-			if row.Header {
-				a.railGroupHeader(c, st, row.Group, labelAlpha)
-				continue
+		myui.DynamicOn(railRowsRebuildKey.Get, func(_ string) {
+			rows := a.railRows()
+			for _, row := range rows {
+				if row.Header {
+					a.railGroupHeader(st, row.Group, labelAlphaFn)
+					continue
+				}
+				tool := a.Tools[row.Tool]
+				toolIdx := row.Tool
+				selectAlphaFn := func() float32 {
+					if a.activeSig.Get() == toolIdx && !a.showSettingsSig.Get() && !a.showHomeSig.Get() {
+						return pillAlphaFn()
+					}
+					return 0
+				}
+				a.railItem(st, row, tool, labelAlphaFn, selectAlphaFn)
 			}
-			tool := a.Tools[row.Tool]
-			rowAlpha := float32(0)
-			if row.Tool == a.Active {
-				rowAlpha = alpha
-			}
-			a.railItem(c, st, row, tool, labelAlpha, rowAlpha)
-		}
+		})
 	})
 }
 
-// railGroupHeader draws one section heading: its glyph, its label, and a chevron
-// that says whether the section is open.
-//
-// 收起侧栏时不构建标题或分组占位。
-func (a *App) railGroupHeader(c *myui.Context, st style, key string, labelAlpha float32) {
+func (a *App) railGroupHeader(st style, key string, labelAlphaFn func() float32) {
 	group, ok := groupByKey(key)
 	if !ok {
 		return
 	}
 	open := a.groupExpanded(key)
-	if labelAlpha <= 0.02 {
-		return
-	}
-	row := myui.ButtonBase(c).Key("rail-group-" + key).FillWidth().
-		Height(railHeaderHeight).Gap(6).AlignItems(myui.Center).
-		Radius(st.RadiusPill).Cursor(myui.CursorPointer).
-		Label(group.Label).Expanded(open).FocusRingColor(st.Brand).FocusRingOffset(1)
-	row = row.Justify(myui.Start).PaddingX(railItemPadding)
-	if row.Hovered() {
-		row.Background(st.Recessed)
-	}
-	if !open && !a.ShowHome && !a.ShowSettings && a.ActiveTool() != nil && toolGroupKey(a.ActiveTool()) == key {
-		row.Background(st.BrandSoft)
-	}
-	row.Opacity(labelAlpha)
-	row.Children(func() {
-		myui.Icon(c, group.Icon()).Width(12).Height(12).TextColor(st.TextDim)
-		myui.Text(c, group.Label).FontSize(11).FontWeight(600).
-			LetterSpacing(0.2).TextColor(st.TextDim).NoWrap()
-		myui.Spacer(c).Grow(1)
-		icon := lucide.ChevronDown()
-		if !open {
-			icon = lucide.ChevronRight()
-		}
-		myui.Icon(c, icon).Width(12).Height(12).TextColor(st.TextDim)
+	myui.Show(func() bool { return labelAlphaFn() > 0.02 }, func() {
+		row := myui.ButtonBase().Key("rail-group-"+key).Style(
+			mygostyle.Width(mygostyle.Fill),
+			mygostyle.Height(railHeaderHeight),
+			mygostyle.Gap(6),
+			mygostyle.Align(mygostyle.Center),
+			mygostyle.Justify(mygostyle.Start),
+			mygostyle.PaddingX(railItemPadding),
+			mygostyle.Radius(st.RadiusPill),
+			mygostyle.Cursor(mygostyle.CursorPointer),
+			mygostyle.Background(func() mygostyle.Color {
+				_ = a.activeSig.Get()
+				_ = a.showHomeSig.Get()
+				_ = a.showSettingsSig.Get()
+				if !open && !a.ShowHome && !a.ShowSettings && a.ActiveTool() != nil && toolGroupKey(a.ActiveTool()) == key {
+					return st.BrandSoft
+				}
+				return mygostyle.Color{}
+			}),
+			mygostyle.Hover(mygostyle.Background(st.Recessed)),
+			motionPressedScale(0.985),
+			motionAttr(springTapAttr),
+			myui.LiveOpacity(labelAlphaFn),
+		).Label(group.Label).Expanded(open).FocusRingColor(st.Brand).FocusRingOffset(1)
+		row.Children(func() {
+			myui.Icon(group.Icon()).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.TextColor(st.TextDim))
+			myui.Text(group.Label).Style(mygostyle.FontSize(11), mygostyle.FontWeight(600), mygostyle.LetterSpacing(0.2), mygostyle.TextColor(st.TextDim), mygostyle.NoWrap(true))
+			myui.Spacer().Style(mygostyle.Grow(1))
+			icon := lucide.ChevronDown()
+			if !open {
+				icon = lucide.ChevronRight()
+			}
+			chev := myui.Icon(icon).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.TextColor(st.TextDim))
+			if !motionReduced {
+				chev.ContentTransition(fadeMotion)
+			}
+		})
+		row.OnClick(func() {
+			a.toggleGroup(key)
+			a.bumpRailOrder()
+		})
 	})
-	if row.Clicked() {
-		a.toggleGroup(key)
-	}
 }
 
-// mixColor blends two straight-alpha colours. The selection indicator and the
-// selected row's icon, label and plate fade on the same value so the palette
-// never snaps a frame ahead of the gradient behind it.
-func mixColor(from, to myui.Color, k float32) myui.Color {
+func mixColor(from, to mygostyle.Color, k float32) mygostyle.Color {
 	k = max(float32(0), min(float32(1), k))
 	ch := func(a, b uint8) uint8 {
 		return uint8(float32(a) + (float32(b)-float32(a))*k + 0.5)
 	}
-	return myui.Color{
-		R: ch(from.R, to.R), G: ch(from.G, to.G),
-		B: ch(from.B, to.B), A: ch(from.A, to.A),
-	}
+	return mygostyle.RGBA(
+		ch(from.R, to.R),
+		ch(from.G, to.G),
+		ch(from.B, to.B),
+		float32(ch(from.A, to.A))/255.0,
+	)
 }
 
-// railItem draws one tool row.
-//
-// The rows keep the flow layout that aligns their plates to one axis, and a
-// reorder moves them with a translation: a carried row follows the pointer, is
-// scaled up and takes a shadow, which is the only cue that says the pointer is now
-// carrying it rather than pressing it. The gesture itself lives on the list
-// (railPointerInput), so it has a coordinate frame that does not move.
-func (a *App) railItem(c *myui.Context, st style, row railRow, tool Tool, labelAlpha, selectAlpha float32) {
+func (a *App) railItem(st style, row railRow, tool Tool, labelAlphaFn, selectAlphaFn func() float32) {
 	toolIndex := row.Tool
 	rest := row.Y
-	carried := a.railDragTool == toolIndex
-	// A press outside the open sections can no longer be carried: the row it was
-	// pointing at is not visible, so the list has no slot to move it to.
-	visible := carried || a.railToolRowY(toolIndex) >= 0
-	if !visible {
-		return
-	}
-	active := a.Active == toolIndex && !a.ShowSettings && !a.ShowHome
-	item := myui.ButtonBase(c).Key(railRowKey(toolIndex) + "-row").
-		FillWidth().Height(railRowHeight).Gap(11).
-		AlignItems(myui.Center).Radius(st.RadiusControl).
-		Cursor(myui.CursorPointer).Label(tool.Name()).
-		FocusRingColor(st.Brand).FocusRingOffset(1).
-		Transition(motion(springTap))
-	if labelAlpha <= 0.02 {
-		item.Tooltip(tool.Name())
-	}
 
-	// Where the row belongs, and where the drag has taken it. Positions are
-	// ordinals among the visible tool rows: a group header is a label, not a slot,
-	// so it never counts as a step of travel.
-	target := rest
-	displaced := false
-	switch {
-	case carried:
-		target = a.railDragY
-	case a.railDragTool >= 0:
-		from, to := a.railDragFromPos, a.railDragTo
-		pos := a.railToolOrdinal(toolIndex)
-		pitch := float32(railRowHeight + railRowGap)
-		switch {
-		case pos < 0:
-		case pos == from:
-			// The carried row's own gap travels to its future slot.
-			target = rest + float32(to-from)*pitch
-			displaced = true
-		case from < to && pos > from && pos <= to:
-			// Rows between the old and the new slot step up one place.
-			target = rest - pitch
-			displaced = true
-		case from > to && pos >= to && pos < from:
-			// Rows between step down one place.
-			target = rest + pitch
-			displaced = true
+	targetYFn := func() float32 {
+		_ = a.railDragRev.Get()
+		if a.railDragTool == toolIndex {
+			return a.railDragY
 		}
-	}
-
-	top := target
-	if !motionReduced {
-		switch {
-		case carried:
-			// A spring following a moving target oscillates, so the carried row
-			// trails the pointer on a short ease: it reads as a heavy card being
-			// carried rather than as a lag.
-			top = item.AnimateTo(railRowKey(toolIndex), target, railDragFollow)
-		default:
-			// A displaced row, and a row coming back, settle on the reorder spring:
-			// a small overshoot is what says a row was pushed out of the way.
-			top = item.AnimateTo(railRowKey(toolIndex), target, railReorderSpring)
+		if a.railDragTool >= 0 {
+			from, to := a.railDragFromPos, a.railDragTo
+			pos := a.railToolOrdinal(toolIndex)
+			pitch := float32(railRowHeight + railRowGap)
+			switch {
+			case pos < 0:
+			case pos == from:
+				return rest + float32(to-from)*pitch
+			case from < to && pos > from && pos <= to:
+				return rest - pitch
+			case from > to && pos >= to && pos < from:
+				return rest + pitch
+			}
 		}
+		return rest
 	}
-	// A flow child is moved by a translation, not by Top: Top is for an absolutely
-	// placed element, so setting it here would shift the row relative to the
-	// column's padding box on top of the flow position and push every later row
-	// further down. The translation is the offset from the row's own place, which
-	// is what makes it animation-safe and layout-neutral.
-	item.Translate(0, top-rest)
+	animY := myui.AnimateTo(targetYFn, railReorderSpring)
 
-	if carried {
-		// The carried row paints above the ones it passes over. Its lift is a
-		// pose, applied below: a static Scale would snap between two sizes in
-		// the frame the long press fires.
-		item.ZIndex(3)
-		item.Shadow(0, 8, 20, 0, myui.RGBA(0, 0, 0, 0.22))
-	} else if displaced {
-		item.ZIndex(1)
-	}
-	// The item keeps one alignment in every state: the plate sits at one x whether
-	// the rail is open or collapsed, and only the label appears beside it.
-	item = item.Justify(myui.Start).PaddingX(railItemPadding)
-	// The row itself paints no selection: the pill behind it does, and it slides
-	// between rows. Only the press and hover states belong to the row.
-	switch {
-	case carried:
-		item.Background(st.Card).Border(1, st.Divider)
-	case item.Pressed():
-		item.Background(st.DividerTop)
-	case item.Hovered() && !active:
-		item.Background(st.Recessed)
-	}
-	if carried {
-		// The lift is what says the pointer is carrying the row. It is a pose, on
-		// the same short curve the row's translation uses.
-		item = pressFeedback(item, true, 1.04)
-	} else {
-		item = pressFeedback(item, item.Pressed(), 0.99)
-	}
+	item := myui.ButtonBase().Key(railRowKey(toolIndex)+"-row").
+		Style(
+			mygostyle.Width(mygostyle.Fill),
+			mygostyle.Height(railRowHeight),
+			mygostyle.Gap(11),
+			mygostyle.Align(mygostyle.Center),
+			mygostyle.Justify(mygostyle.Start),
+			mygostyle.PaddingX(railItemPadding),
+			mygostyle.Radius(st.RadiusControl),
+			mygostyle.Cursor(mygostyle.CursorPointer),
+			mygostyle.Y(func() float32 {
+				_ = a.railDragRev.Get()
+				if a.railDragTool == toolIndex {
+					return a.railDragY - rest
+				}
+				return animY.Get() - rest
+			}),
+			mygostyle.Dynamic(func() mygostyle.Attr {
+				_ = a.railDragRev.Get()
+				if a.railDragTool == toolIndex {
+					return mygostyle.Of(
+						mygostyle.ZIndex(3),
+						mygostyle.Shadow(mygostyle.BoxShadow{X: 0, Y: 8, Blur: 20, Spread: 0, Color: mygostyle.RGBA(0, 0, 0, 0.22)}),
+						mygostyle.Background(st.Card),
+						mygostyle.BorderWidth(1),
+						mygostyle.BorderColor(st.Divider),
+						mygostyle.Scale(1.04),
+					)
+				}
+				if a.activeSig.Get() == toolIndex && !a.showSettingsSig.Get() && !a.showHomeSig.Get() {
+					return mygostyle.Of(
+						mygostyle.ZIndex(0),
+						mygostyle.Pressed(mygostyle.Background(st.DividerTop)),
+					)
+				}
+				return mygostyle.Of(
+					mygostyle.ZIndex(0),
+					mygostyle.Hover(mygostyle.Background(st.Recessed)),
+					mygostyle.Pressed(mygostyle.Background(st.DividerTop)),
+				)
+			}),
+			motionPressedScale(0.985),
+			motionAttr(springTapAttr),
+		).
+		Group().
+		Label(tool.Name()).
+		Tooltip(func() string {
+			if labelAlphaFn() <= 0.02 {
+				return tool.Name()
+			}
+			return ""
+		}).
+		FocusRingColor(st.Brand).FocusRingOffset(1)
+
 	item.Children(func() {
-		// The coloured plate is what makes the rail read as a set of tools rather
-		// than a text menu: the original sidebar tinted a square behind every icon.
-		// The plate keeps one fixed size in every state: growing it on selection
-		// pushed the label right, so the active row read as misaligned.
-		// Palette changes ride selectAlpha, the indicator's own fade, so opening
-		// the settings page cannot leave white glyphs on a vanishing gradient.
-		plateTint := mixColor(featureTintPlate(toolIndex, st),
-			myui.Color{R: 255, G: 255, B: 255, A: 56}, selectAlpha)
-		myui.Row(c).Size(featurePlateSize, featurePlateSize).Radius(st.RadiusPill).
-			Justify(myui.Center).AlignItems(myui.Center).
-			Background(plateTint).Children(func() {
+		myui.Row().Style(
+			mygostyle.Width(featurePlateSize),
+			mygostyle.Height(featurePlateSize),
+			mygostyle.Radius(st.RadiusPill),
+			mygostyle.Justify(mygostyle.Center),
+			mygostyle.Align(mygostyle.Center),
+			mygostyle.Background(func() mygostyle.Color {
+				return mixColor(featureTintPlate(toolIndex, st), mygostyle.RGBA(255, 255, 255, 56.0/255.0), selectAlphaFn())
+			}),
+			motionAttr(mygostyle.Of(
+				myui.Animate(&myui.Transition{Animation: elasticSpring, Pose: true, Colors: true}),
+				mygostyle.GroupHover(mygostyle.Scale(1.08)),
+			)),
+		).Children(func() {
 			if icon := tool.Icon(); icon != nil {
-				myui.Icon(c, icon).Width(17).Height(17).
-					TextColor(mixColor(featureTint(toolIndex, st), myui.RGB(255, 255, 255), selectAlpha))
+				myui.Icon(icon).Style(
+					mygostyle.Width(17),
+					mygostyle.Height(17),
+					mygostyle.TextColor(func() mygostyle.Color {
+						return mixColor(featureTint(toolIndex, st), mygostyle.RGB(255, 255, 255), selectAlphaFn())
+					}),
+				)
 			}
 		})
-		// The label is always built, and only fades as the rail narrows. Building
-		// it conditionally shifted the row's own children between frames too.
-		label := myui.Text(c, tool.Name()).FontSize(13.5).NoWrap().Opacity(labelAlpha).
-			TextColor(mixColor(st.Text, myui.RGB(255, 255, 255), selectAlpha))
-		// Weight has no in-between value; switch it once the gradient is already
-		// half faded, so no bold text is left standing alone on the first frame.
-		if selectAlpha > 0.5 {
-			label.FontWeight(600)
-		} else {
-			label.FontWeight(500)
+		myui.Text(tool.Name()).Style(
+			mygostyle.FontSize(13.5),
+			mygostyle.NoWrap(true),
+			myui.LiveOpacity(labelAlphaFn),
+			mygostyle.TextColor(func() mygostyle.Color {
+				return mixColor(st.Text, mygostyle.RGB(255, 255, 255), selectAlphaFn())
+			}),
+			mygostyle.Dynamic(func() mygostyle.Attr {
+				if selectAlphaFn() > 0.5 {
+					return mygostyle.FontWeight(600)
+				}
+				return mygostyle.FontWeight(500)
+			}),
+		)
+	})
+	a.railRowGesture(item, toolIndex)
+	myui.Watch(func() int { return a.railRevealSig.Get() }, func(v, _ int) {
+		if v == toolIndex {
+			item.ScrollIntoView(myui.ScrollIntoViewOptions{})
+			a.railRevealTool = -1
 		}
 	})
-	// Activation stays on Clicked: the engine has already decided what counts as a
-	// click (in bounds, no drag), so re-deriving it here would disagree with the
-	// accessibility tree and with the tester. A drop sets railSuppressClick, which
-	// swallows the click the engine reports for the release that ended the drag.
-	a.railRowGesture(c, item, toolIndex)
-	if a.railRevealTool == toolIndex {
-		item.ScrollIntoView()
-	}
-	if item.Clicked() {
+	item.OnClick(func() {
 		if a.railSuppressClick {
 			a.railSuppressClick = false
 		} else {
@@ -1194,49 +1537,32 @@ func (a *App) railItem(c *myui.Context, st style, row railRow, tool Tool, labelA
 			a.ShowSettings = false
 			a.ShowHome = false
 			a.searchQuery = ""
+			a.Sync()
 		}
-	}
+	})
 }
 
-// railRowGesture runs one row's long press and drag while it is being built.
-//
-// It is called every frame the row exists, which is what makes a held press keep
-// asking for frames until it either lifts or ends. The pointer's movement comes
-// from Dragged, which reports the pointer's travel in the window's axes for this
-// frame: a delta survives the row's own translation, where an absolute local
-// position would feed the row's movement back into its target and stall.
-func (a *App) railRowGesture(c *myui.Context, item myui.Element, toolIndex int) {
-	item.HandleInput(func(ev myui.InputEvent) bool {
-		switch ev.Kind {
-		case myui.InputPointerDown:
-			a.beginRailPress(c, toolIndex, ev.Y)
-			// Not consumed: the engine still records the press, so a plain click
-			// reaches the row as it always did.
-			return false
-		case myui.InputPointerUp:
-			if a.railDragTool != toolIndex {
-				a.resetRailPress()
-				return false
-			}
-			// The row is dropped where it was carried to, not where the pointer
-			// happened to be inside it.
-			a.commitRailDrag()
-			// A drop is not a click: the row travelled, so opening its page would
-			// fight the gesture that just ended.
-			a.railSuppressClick = true
-			return true
+func (a *App) railRowGesture(item myui.Element, toolIndex int) {
+	var pressing bool
+	var lastWinY float32
+	item.OnPointer(func(ev myui.PointerEvent) {
+		if ev.Button != 0 && ev.Kind != myui.PointerMove {
+			return
 		}
-		return false
-	})
-
-	// Accumulate the pointer's travel while the press lasts.
-	if a.railPressTool == toolIndex {
-		if _, dy, ok := item.Dragged(); ok {
+		switch ev.Kind {
+		case myui.PointerPress:
+			pressing = true
+			lastWinY = ev.Window.Y
+			a.beginRailPress(toolIndex, ev.Y)
+		case myui.PointerMove:
+			if !pressing || a.railPressTool != toolIndex {
+				return
+			}
+			dy := ev.Window.Y - lastWinY
+			lastWinY = ev.Window.Y
 			a.railPressMoved += absFloat32(dy)
 			if a.railDragTool == toolIndex {
 				a.railDragY += dy
-				// The travel is bounded by the visible tool rows, not by the whole
-				// list: a group folded away has no slots to drop into.
 				lastPos := a.railToolCount() - 1
 				maxY := a.railDragYOfOrdinal(lastPos)
 				minY := a.railDragYOfOrdinal(0)
@@ -1249,92 +1575,162 @@ func (a *App) railRowGesture(c *myui.Context, item myui.Element, toolIndex int) 
 				if next := a.railDragTargetFromPointer(); next != a.railDragTo {
 					a.railDragTo = next
 				}
+				a.bumpRailDrag()
 			}
+		case myui.PointerRelease, myui.PointerCancel:
+			if !pressing {
+				return
+			}
+			pressing = false
+			if a.railDragTool != toolIndex {
+				a.resetRailPress()
+				return
+			}
+			a.commitRailDrag()
+			a.railSuppressClick = true
+			a.bumpRailOrder()
+			a.bumpRailDrag()
 		}
-		if item.Pressed() {
-			a.noticeRailLift(c, true)
-		}
-	}
+	})
 }
 
-// railFooterItem draws one of the rail's own actions, below the tool list.
-func (a *App) railFooterItem(c *myui.Context, st style, key string, icon *myui.SVG, text string, active bool, labelAlpha float32, onClick func()) {
-	item := myui.ButtonBase(c).Key(key).FillWidth().Height(44).Gap(11).AlignItems(myui.Center).
-		Radius(st.RadiusControl).Cursor(myui.CursorPointer).
-		Label(text).FocusRingColor(st.Brand).FocusRingOffset(1).
-		Transition(motion(springTap))
-	if labelAlpha <= 0.02 {
-		item.Tooltip(text)
-	}
-	// The same fixed alignment as the tool rows, so the footer's icons land on the
-	// tool plates' axis and stay there while the rail animates.
-	item = item.Justify(myui.Start).PaddingX(railItemPadding)
-
-	// The settings row's highlight fades in on the shell curve while the tool
-	// indicator fades out on the same curve. Switching it on instantly made two
-	// blue rows appear at once for a frame, which read as the rail repainting.
-	target := float32(0)
-	if active {
-		target = 1
-	}
-	highlight := target
-	if !motionReduced {
-		highlight = item.AnimateTo("footer-highlight", target, shellCurve)
-	}
-	switch {
-	case item.Pressed():
-		item.Background(st.DividerTop)
-	case item.Hovered() && highlight < 0.5:
-		item.Background(st.Recessed)
-	}
-	item = pressFeedback(item, item.Pressed(), 0.99)
-	item.Children(func() {
-		// The gradient is an overlay so its opacity can be animated without
-		// changing the element's identity or its layout box.
-		myui.Row(c).Fill().Absolute().Radius(st.RadiusControl).ZIndex(-1).
-			Key(key+"-highlight").Opacity(highlight).
-			Gradient(st.Brand, st.BrandGradientTo, 90)
-		myui.Row(c).Size(featurePlateSize, featurePlateSize).
-			Justify(myui.Center).AlignItems(myui.Center).Children(func() {
-			myui.Icon(c, icon).Width(19).Height(19).
-				TextColor(mixColor(st.TextSub, myui.RGB(255, 255, 255), highlight))
-		})
-		label := myui.Text(c, text).FontSize(13.5).NoWrap().Opacity(labelAlpha).
-			TextColor(mixColor(st.Text, myui.RGB(255, 255, 255), highlight))
-		if highlight > 0.5 {
-			label.FontWeight(600)
-		} else {
-			label.FontWeight(500)
+func (a *App) railFooterItem(st style, key string, icon *myui.SVG, text string, activeFn func() bool, labelAlphaFn func() float32, onClick func()) {
+	var highlightFn func() float32
+	if activeFn == nil {
+		highlightFn = func() float32 { return 0 }
+	} else if a.Settings.UIReducedMotion {
+		highlightFn = func() float32 {
+			if activeFn() {
+				return 1
+			}
+			return 0
 		}
-		if badge := a.updateBadge(); badge != "" && key == "rail-settings" {
-			myui.Spacer(c).Grow(1)
-			myui.Row(c).Opacity(labelAlpha).Children(func() {
-				statusPill(c, badge, st.Brand)
+	} else {
+		highlight := myui.AnimateTo(func() float32 {
+			if activeFn() {
+				return 1
+			}
+			return 0
+		}, shellCurve)
+		highlightFn = func() float32 {
+			if a.reducedMotionSig.Get() {
+				if activeFn() {
+					return 1
+				}
+				return 0
+			}
+			return highlight.Get()
+		}
+	}
+
+	item := myui.ButtonBase().Key(key).Style(
+		mygostyle.Width(mygostyle.Fill),
+		mygostyle.Height(44),
+		mygostyle.Gap(11),
+		mygostyle.Align(mygostyle.Center),
+		mygostyle.Justify(mygostyle.Start),
+		mygostyle.PaddingX(railItemPadding),
+		mygostyle.Radius(st.RadiusControl),
+		mygostyle.Cursor(mygostyle.CursorPointer),
+		mygostyle.Dynamic(func() mygostyle.Attr {
+			if highlightFn() < 0.5 {
+				return mygostyle.Hover(mygostyle.Background(st.Recessed))
+			}
+			return mygostyle.Attr{}
+		}),
+		mygostyle.Pressed(mygostyle.Background(st.DividerTop)),
+		motionPressedScale(0.985),
+		motionAttr(springTapAttr),
+	).Label(text).Tooltip(func() string {
+		if labelAlphaFn() <= 0.02 {
+			return text
+		}
+		return ""
+	}).FocusRingColor(st.Brand).FocusRingOffset(1)
+
+	item.Children(func() {
+		if activeFn != nil {
+			myui.Row().Style(
+				mygostyle.Width(mygostyle.Fill),
+				mygostyle.Height(mygostyle.Fill),
+				mygostyle.Position(mygostyle.Absolute),
+				mygostyle.Radius(st.RadiusControl),
+				mygostyle.ZIndex(-1),
+				myui.LiveOpacity(highlightFn),
+				myui.GradientFill(myui.LinearGradient{From: st.Brand, To: st.BrandGradientTo, Angle: 90, Oklab: true}),
+			).Key(key + "-highlight")
+		}
+
+		myui.Row().Style(
+			mygostyle.Width(featurePlateSize),
+			mygostyle.Height(featurePlateSize),
+			mygostyle.Justify(mygostyle.Center),
+			mygostyle.Align(mygostyle.Center),
+		).Children(func() {
+			myui.Icon(icon).Style(
+				mygostyle.Width(19),
+				mygostyle.Height(19),
+				mygostyle.TextColor(func() mygostyle.Color {
+					return mixColor(st.TextSub, mygostyle.RGB(255, 255, 255), highlightFn())
+				}),
+			)
+		})
+		myui.Text(text).Style(
+			mygostyle.FontSize(13.5),
+			mygostyle.NoWrap(true),
+			myui.LiveOpacity(labelAlphaFn),
+			mygostyle.TextColor(func() mygostyle.Color {
+				return mixColor(st.Text, mygostyle.RGB(255, 255, 255), highlightFn())
+			}),
+			mygostyle.Dynamic(func() mygostyle.Attr {
+				if highlightFn() > 0.5 {
+					return mygostyle.FontWeight(600)
+				}
+				return mygostyle.FontWeight(500)
+			}),
+		)
+		if key == "rail-settings" {
+			myui.Dynamic(func() {
+				_ = a.updateSig.Get()
+				if badge := a.updateBadge(); badge != "" {
+					myui.Spacer().Style(mygostyle.Grow(1))
+					myui.Row().Style(myui.LiveOpacity(labelAlphaFn)).Children(func() {
+						statusPill(badge, st.Brand)
+					})
+				}
 			})
 		}
 	})
-	if item.Clicked() {
-		onClick()
-	}
+	item.OnClick(onClick)
 }
 
-// inputCard is the middle column: the tool's output location, its preview and the
-// large drop area that holds the file list once it has files.
-func (a *App) inputCard(c *myui.Context, st style) {
-	c.Key("input-card")
-	card := myui.Column(c).Grow(1).FillHeight().Radius(st.RadiusCard).
-		Background(st.Card).Border(1, st.Divider).
-		Shadow(0, 2, 12, 0, myui.RGBA(0, 0, 0, 0.04)).Clip().Label("输入卡").
-		Focusable().Bind(&a.previewFocus)
-	// The arrow keys step through the file list, which is what the shared preview
-	// shows. A tool that draws its own preview binds them itself: leaving these on
-	// meant the arrows silently switched a preview nobody can see and the canvas
-	// never received the nudge it advertised.
+func (a *App) inputCard(st style) {
+	c := myui.Current()
+	cb := c.Clipboard()
+	sizeReader := c.Size()
+
+	card := myui.Column().Style(
+		mygostyle.Grow(1),
+		mygostyle.Height(mygostyle.Fill),
+		mygostyle.Radius(st.RadiusCard),
+		mygostyle.Background(st.Card),
+		mygostyle.BorderWidth(1),
+		mygostyle.BorderColor(st.Divider),
+		mygostyle.Shadow(mygostyle.BoxShadow{X: 0, Y: 2, Blur: 12, Spread: 0, Color: mygostyle.RGBA(0, 0, 0, 0.04)}),
+		mygostyle.Overflow(mygostyle.Clip),
+	).Key("input-card").Label("输入卡").Focusable().Ref(&a.previewFocus)
+
 	tool := a.ActiveTool()
 	if upscaleTool, ok := tool.(*UpscaleTool); ok {
-		services := c.Services()
-		card.OnShortcut(myui.Ctrl, myui.KeyV, func() { upscaleTool.pasteClipboard(a, services) })
+		myui.Shortcut(myui.Cmd, myui.KeyV, func() { upscaleTool.pasteClipboard(a, cb) })
+	} else {
+		myui.Shortcut(myui.Cmd, myui.KeyV, func() { a.pasteClipboardImage(cb) })
 	}
+	myui.Shortcut(myui.Cmd, myui.KeyC, func() {
+		if img := a.Preview(); img != nil {
+			a.copyImageToClipboard(img, cb)
+		}
+	})
 	if _, ownPreview := tool.(previewWidget); !ownPreview || a.Session.Len() == 0 {
 		card = card.
 			OnShortcut(0, myui.KeyLeft, func() { a.movePreview(-1) }).
@@ -1342,87 +1738,122 @@ func (a *App) inputCard(c *myui.Context, st style) {
 			OnShortcut(0, myui.KeyRight, func() { a.movePreview(1) }).
 			OnShortcut(0, myui.KeyDown, func() { a.movePreview(1) })
 	}
-	a.previewMu.Lock()
-	focus := a.previewFocusPending
-	a.previewFocusPending = false
-	a.previewMu.Unlock()
-	if focus {
-		a.previewFocus.Focus(c)
-	}
+	myui.Watch(func() uint64 { return a.previewRevSig.Get() }, func(_, _ uint64) {
+		a.previewMu.Lock()
+		focus := a.previewFocusPending
+		a.previewFocusPending = false
+		a.previewMu.Unlock()
+		if focus {
+			a.previewFocus.Focus()
+		}
+	})
+	myui.Watch(func() int {
+		_ = a.itemsRevSig.Get()
+		_ = a.previewRevSig.Get()
+		return a.panelRev()
+	}, func(_, _ int) {
+		if toolPreviewMode(tool.ID()) != previewNone {
+			a.requestStudioPreview(tool)
+		}
+	})
+
 	card.Children(func() {
-		a.inputHeader(c, st)
-		if toolPreviewMode(tool.ID()) == previewNone {
-			myui.Row(c).FillWidth().Grow(1).MinHeight(0).Padding(4, 16, 16, 16).Clip().AlignItems(myui.Stretch).Children(func() {
-				a.dropArea(c, st)
-			})
-			return
-		}
-		a.requestStudioPreview(tool)
-		if a.studioPreviewError != "" && a.studioToolID == tool.ID() {
-			warnAlert(c, "预览失败："+a.studioPreviewError)
-		}
-		// A tool that composes several inputs draws its own preview area: the
-		// single-picture preview below shows one file, which is the wrong question
-		// for a collage. It is chosen by the tool's type, not by whether a picture
-		// happens to be decoded: a failed decode must not drop the canvas. An empty
-		// list keeps the shared dashed target: with nothing to compose, the canvas
-		// would be a large empty frame next to a hint saying what to do.
-		if widget, ok := tool.(previewWidget); ok && widget != nil && (a.Session.Len() > 0 || tool.ID() == ToolCompare) {
-			myui.Row(c).FillWidth().Grow(1).MinHeight(0).Padding(16, 16, 0, 16).Clip().AlignItems(myui.Stretch).Label("预览边界").
-				Key(fmt.Sprintf("preview-%d", a.Active)).
-				Transition(motion(springSoft)).Children(func() {
-				widget.PreviewPanel(c, a)
-			})
-			myui.Row(c).FillWidth().Padding(12, 16, 16, 16).
-				AlignItems(myui.Stretch).Children(func() {
-				a.dropAreaCompact(c, st)
-			})
-			return
-		}
-		if img := a.Preview(); img != nil {
-			// Padding on a wrapper keeps the preview inside the card's edges;
-			// a margin on a growing element is ignored by the row layout. The
-			// preview takes the room the drag target does not: it grows, so the
-			// picture stays large while the drop area keeps its minimum. The key
-			// is the tool index so a switch lifts the new frame in.
-			preview := myui.Row(c).FillWidth().MinHeight(0).Padding(16, 16, 0, 16).Clip().AlignItems(myui.Stretch).Label("预览边界").
-				Key(fmt.Sprintf("preview-%d", a.Active)).Transition(motion(springSoft))
-			compact := toolPreviewMode(tool.ID()) == previewCompact
-			if compact {
-				_, height := c.Size()
-				preview.Height(min(232, height*.28))
-			} else {
-				preview.Grow(1)
+		a.inputHeader(st)
+		myui.Dynamic(func() {
+			_ = a.studioPreview.changed()
+			a.previewMu.Lock()
+			errText, errTool := a.studioPreviewError, a.studioToolID
+			a.previewMu.Unlock()
+			if errText != "" && errTool == tool.ID() {
+				warnAlert("预览失败：" + errText)
 			}
-			preview.Children(func() {
-				caption := ""
-				if tool := a.ActiveTool(); tool != nil {
-					caption = tool.PreviewCaption(a)
-				}
-				a.previewArea(c, st, img, caption)
-			})
-			if (tool.ID() == ToolRichText || tool.ID() == ToolStudio) && a.Session.Len() == 0 {
-				return
+		})
+		kindMemo := myui.NewMemo(func() string {
+			_ = a.itemsRevSig.Get()
+			if toolPreviewMode(tool.ID()) == previewNone {
+				return "none"
 			}
-			files := myui.Row(c).FillWidth().Padding(12, 16, 16, 16).AlignItems(myui.Stretch)
-			if compact {
-				files.Grow(1).MinHeight(0).Clip()
+			if widget, ok := tool.(previewWidget); ok && widget != nil && (a.Session.Len() > 0 || tool.ID() == ToolCompare) {
+				return "widget"
 			}
-			files.Children(func() {
+			_ = a.previewRevSig.Get()
+			_ = a.studioPreview.changed()
+			if a.Preview() != nil {
+				return "image"
+			}
+			return "empty"
+		})
+		myui.DynamicOn(kindMemo.Get, func(kind string) {
+			switch kind {
+			case "none":
+				myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Padding(4, 16, 16, 16), mygostyle.Overflow(mygostyle.Clip), mygostyle.Align(mygostyle.Stretch)).Children(func() {
+					a.dropArea(st)
+				})
+			case "widget":
+				widget, _ := tool.(previewWidget)
+				myui.Row().Style(
+					mygostyle.Width(mygostyle.Fill),
+					mygostyle.Grow(1),
+					mygostyle.MinHeight(0),
+					mygostyle.Padding(16, 16, 0, 16),
+					mygostyle.Overflow(mygostyle.Clip),
+					mygostyle.Align(mygostyle.Stretch),
+					springSoftAttr,
+				).Label("预览边界").Key(fmt.Sprintf("preview-%d", a.Active)).Children(func() {
+					widget.PreviewPanel(a)
+				})
+				myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Padding(12, 16, 16, 16), mygostyle.Align(mygostyle.Stretch)).Children(func() {
+					a.dropAreaCompact(st)
+				})
+			case "image":
+				compact := toolPreviewMode(tool.ID()) == previewCompact
+				heightAttr := mygostyle.Grow(1)
 				if compact {
-					a.dropArea(c, st)
-				} else {
-					a.dropAreaCompact(c, st)
+					heightAttr = mygostyle.Height(func() float32 {
+						return min(232, sizeReader.Get().Height*.28)
+					})
 				}
-			})
-			return
-		}
-		// The header is 52 DIP tall on its own, so the target needs only a hair of
-		// space under it: the same 16 on all four sides left the top edge looking
-		// empty.
-		myui.Row(c).FillWidth().Grow(1).Padding(4, 16, 16, 16).
-			AlignItems(myui.Stretch).Children(func() {
-			a.dropArea(c, st)
+				preview := myui.Row().Style(
+					mygostyle.Width(mygostyle.Fill),
+					heightAttr,
+					mygostyle.MinHeight(0),
+					mygostyle.Padding(16, 16, 0, 16),
+					mygostyle.Overflow(mygostyle.Clip),
+					mygostyle.Align(mygostyle.Stretch),
+					springSoftAttr,
+				).Label("预览边界").Key(fmt.Sprintf("preview-%d", a.Active))
+				preview.Children(func() {
+					myui.Dynamic(func() {
+						_ = a.previewRevSig.Get()
+						_ = a.studioPreview.changed()
+						img := a.Preview()
+						if img == nil {
+							return
+						}
+						caption := tool.PreviewCaption(a)
+						a.previewArea(st, img, caption)
+					})
+				})
+				if (tool.ID() == ToolRichText || tool.ID() == ToolStudio) && a.Session.Len() == 0 {
+					return
+				}
+				filesAttrs := []mygostyle.Attr{mygostyle.Width(mygostyle.Fill), mygostyle.Padding(12, 16, 16, 16), mygostyle.Align(mygostyle.Stretch)}
+				if compact {
+					filesAttrs = append(filesAttrs, mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip))
+				}
+				files := myui.Row().Style(filesAttrs...)
+				files.Children(func() {
+					if compact {
+						a.dropArea(st)
+					} else {
+						a.dropAreaCompact(st)
+					}
+				})
+			default:
+				myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.Padding(4, 16, 16, 16), mygostyle.Align(mygostyle.Stretch)).Children(func() {
+					a.dropArea(st)
+				})
+			}
 		})
 	})
 }
@@ -1446,413 +1877,622 @@ func toolPreviewMode(toolID string) previewMode {
 	}
 }
 
-func (a *App) dropAreaCompact(c *myui.Context, st style) {
-	items := a.visibleInputRows()
-	height := float32(154)
-	if a.fileLayout != 0 {
-		height = 206
-	}
-	area := myui.Column(c).FillWidth().Height(height).MinHeight(0).Gap(6).Padding(10).Clip().
-		Radius(st.RadiusPanel).Border(1, st.DividerTop).Background(st.Section).
-		Label("拖放区")
-	area.Children(func() {
-		myui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(myui.Center).Children(func() {
-			myui.Text(c, fmt.Sprintf("%d 个文件", len(items))).FontSize(11).
-				FontWeight(500).TextColor(st.TextDim)
-			myui.Spacer(c).Grow(1)
-			myui.Box(c).Width(156).Key("file-layout").Children(func() {
-				segmented(c, &a.fileLayout, []string{"列表", "网格", "紧凑"})
-			})
-			a.ghostButton(c, st, "添加更多", lucide.Plus(), a.pickFiles)
-			a.ghostButton(c, st, "选择文件夹", lucide.FolderOpen(), a.pickDirectory)
-		})
-		a.fileBrowser(c, st, items)
-	})
-	if files := area.DroppedFiles(); len(files) > 0 {
+func (a *App) dropAreaCompact(st style) {
+	area := myui.Column().Style(
+		mygostyle.Width(mygostyle.Fill),
+		mygostyle.Height(func() mygostyle.Length {
+			if a.fileLayoutSig.Get() != 0 {
+				return mygostyle.Px(206)
+			}
+			return mygostyle.Px(154)
+		}),
+		mygostyle.MinHeight(0),
+		mygostyle.Gap(6),
+		mygostyle.Padding(10),
+		mygostyle.Overflow(mygostyle.Clip),
+		mygostyle.Radius(st.RadiusPanel),
+		mygostyle.BorderWidth(1),
+		mygostyle.BorderColor(st.DividerTop),
+		mygostyle.Background(st.Section),
+	).Label("拖放区").OnFileDrop(func(files []string) {
 		a.AddPaths(files)
-	}
+	})
+	area.Children(func() {
+		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Wrap(true), mygostyle.Gap(6), mygostyle.Align(mygostyle.Center)).Children(func() {
+			myui.Text(func() string {
+				_ = a.itemsRevSig.Get()
+				_ = a.activeSig.Get()
+				return fmt.Sprintf("%d 个文件", len(a.visibleInputRows()))
+			}).Style(mygostyle.FontSize(11), mygostyle.FontWeight(500), mygostyle.TextColor(st.TextDim))
+			myui.Spacer().Style(mygostyle.Grow(1))
+			myui.Box().Style(mygostyle.Width(156)).Key("file-layout").Children(func() {
+				scope := &controlScope{onChange: func() { a.fileLayoutSig.Set(a.fileLayout) }}
+				defer beginControlScope(scope)()
+				segmented(&a.fileLayout, []string{"列表", "网格", "紧凑"})
+			})
+			a.ghostButton(st, "添加更多", lucide.Plus(), a.pickFiles)
+			a.ghostButton(st, "选择文件夹", lucide.FolderOpen(), a.pickDirectory)
+		})
+		a.fileBrowser(st, nil)
+	})
 }
 
-func (a *App) inputHeader(c *myui.Context, st style) {
-	myui.Row(c).FillWidth().MinHeight(52).Wrap().Padding(10, 18).Gap(10).AlignItems(myui.Center).
+func (a *App) inputHeader(st style) {
+	c := myui.Current()
+	cb := c.Clipboard()
+	sizeReader := c.Size()
+	myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.MinHeight(52), mygostyle.Wrap(true), mygostyle.Padding(10, 18), mygostyle.Gap(10), mygostyle.Align(mygostyle.Center)).
 		Children(func() {
-			title := "输入项"
-			if (a.ActiveTool().ID() == ToolRichText || a.ActiveTool().ID() == ToolStudio) && a.Session.Len() == 0 {
-				title = "画布"
-			}
-			myui.Text(c, title).FontSize(14).FontWeight(600).TextColor(st.Text).NoWrap()
-			count := fmt.Sprintf("%d", a.Session.Len())
-			if title == "输入项" {
-				myui.Row(c).Height(20).PaddingX(7).Radius(999).
-					Justify(myui.Center).AlignItems(myui.Center).
-					Background(st.Recessed).Children(func() {
-					myui.Text(c, count).FontSize(11).FontWeight(600).TextColor(st.TextSub)
-				})
-			}
-			myui.Spacer(c).Grow(1)
-			if a.windowWidth == 0 || a.windowWidth >= 1160 {
-				outLabel := "原目录"
-				outTip := "默认输出到源文件同目录"
-				if dir := a.outputFolder(); dir != "" {
-					outLabel = truncate(filepath.Base(dir), 14)
-					outTip = "输出目录：" + dir
+			tool := a.ActiveTool()
+			isCanvasTool := tool != nil && (tool.ID() == ToolRichText || tool.ID() == ToolStudio)
+			titleFn := func() string {
+				_ = a.itemsRevSig.Get()
+				if isCanvasTool && a.Session.Len() == 0 {
+					return "画布"
 				}
-				myui.Row(c).Height(26).PaddingX(9).Radius(999).AlignItems(myui.Center).Gap(5).
-					Background(st.Recessed).Border(1, st.DividerTop).Tooltip(outTip).Children(func() {
-					myui.Icon(c, lucide.Folder()).Width(11).Height(11).TextColor(st.TextDim)
-					myui.Text(c, outLabel).FontSize(11).TextColor(st.TextSub).NoWrap()
+				return "输入项"
+			}
+			myui.Text(titleFn).Style(mygostyle.FontSize(14), mygostyle.FontWeight(600), mygostyle.TextColor(st.Text), mygostyle.NoWrap(true))
+			myui.Show(func() bool { return titleFn() == "输入项" }, func() {
+				myui.Row().Style(mygostyle.Height(20), mygostyle.Padding(0, 7, 0, 7), mygostyle.Radius(999), mygostyle.Justify(mygostyle.Center), mygostyle.Align(mygostyle.Center), mygostyle.Background(st.Recessed)).Children(func() {
+					myui.Text(func() string {
+						_ = a.itemsRevSig.Get()
+						return fmt.Sprintf("%d", a.Session.Len())
+					}).Style(mygostyle.FontSize(11), mygostyle.FontWeight(600), mygostyle.TextColor(st.TextSub))
+				})
+			})
+			myui.Spacer().Style(mygostyle.Grow(1))
+			myui.Show(func() bool { w := sizeReader.Get().Width; return w == 0 || w >= 1160 }, func() {
+				outTip := func() string {
+					_ = a.settingsRevSig.Get()
+					if dir := a.outputFolder(); dir != "" {
+						return "输出目录：" + dir
+					}
+					return "默认输出到源文件同目录"
+				}
+				myui.Row().Style(mygostyle.Height(26), mygostyle.Padding(0, 9, 0, 9), mygostyle.Radius(999), mygostyle.Align(mygostyle.Center), mygostyle.Gap(5), mygostyle.Background(st.Recessed), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.DividerTop)).Tooltip(outTip).Children(func() {
+					myui.Icon(lucide.Folder()).Style(mygostyle.Width(11), mygostyle.Height(11), mygostyle.TextColor(st.TextDim))
+					myui.Text(func() string {
+						_ = a.settingsRevSig.Get()
+						if dir := a.outputFolder(); dir != "" {
+							return truncate(filepath.Base(dir), 14)
+						}
+						return "原目录"
+					}).Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextSub), mygostyle.NoWrap(true))
+				})
+			})
+			a.ghostButtonState(st, "选择输出位置", lucide.FolderOpen(), false, false, a.pickOutputDirectory).
+				Disabled(func() bool { return a.runningSig.Get() })
+			if upscaleTool, ok := tool.(*UpscaleTool); ok {
+				a.ghostButtonState(st, "粘贴图片", lucide.ClipboardPaste(), false, false, func() { upscaleTool.pasteClipboard(a, cb) }).
+					Disabled(func() bool { return a.runningSig.Get() })
+			} else {
+				myui.Show(func() bool { w := sizeReader.Get().Width; return w == 0 || w >= 1200 }, func() {
+					a.ghostButtonState(st, "粘贴", lucide.ClipboardPaste(), false, false, func() { a.pasteClipboardImage(cb) }).
+						Disabled(func() bool { return a.runningSig.Get() }).Tooltip("从剪贴板导入图片 (Ctrl+V)")
 				})
 			}
-			a.ghostButtonState(c, st, "选择输出位置", lucide.FolderOpen(), a.IsRunning(), false, a.pickOutputDirectory)
-			if tool, ok := a.ActiveTool().(*UpscaleTool); ok {
-				services := c.Services()
-				a.ghostButtonState(c, st, "粘贴图片", lucide.ClipboardPaste(), a.IsRunning(), false, func() { tool.pasteClipboard(a, services) })
-			}
-			if a.Session.Len() > 0 {
-				a.ghostButtonState(c, st, "清空", lucide.Trash2(), a.IsRunning(), false, a.clearInputs)
-			}
+			myui.Show(func() bool { _ = a.itemsRevSig.Get(); return a.Session.Len() > 0 }, func() {
+				a.ghostButtonState(st, "清空", lucide.Trash2(), false, false, a.clearInputs).
+					Disabled(func() bool { return a.runningSig.Get() })
+			})
 		})
 }
 
-func ghostButtonOf(c *myui.Context, st style, text string, icon *myui.SVG, onClick func()) myui.Element {
-	return ghostButtonOfState(c, st, text, icon, false, false, onClick)
+func ghostButtonOf(st style, text string, icon *myui.SVG, onClick func()) myui.Element {
+	return ghostButtonOfState(st, text, icon, false, false, onClick)
 }
 
-func (a *App) ghostButton(c *myui.Context, st style, text string, icon *myui.SVG, onClick func()) myui.Element {
-	return ghostButtonOfState(c, st, text, icon, false, false, onClick)
+func (a *App) ghostButton(st style, text string, icon *myui.SVG, onClick func()) myui.Element {
+	return ghostButtonOfState(st, text, icon, false, false, onClick)
 }
 
-func (a *App) ghostButtonState(c *myui.Context, st style, text string, icon *myui.SVG, disabled, loading bool, onClick func()) myui.Element {
-	return ghostButtonOfState(c, st, text, icon, disabled, loading, onClick)
+func (a *App) ghostButtonState(st style, text string, icon *myui.SVG, disabled, loading bool, onClick func()) myui.Element {
+	return ghostButtonOfState(st, text, icon, disabled, loading, onClick)
 }
 
-func (a *App) previewArea(c *myui.Context, st style, img image.Image, caption string) {
-	box := myui.Column(c).Fill().Grow(1).Padding(12).Gap(8).
-		MinHeight(0).Clip().Radius(st.RadiusPanel).Background(st.Section).Border(1, st.DividerTop).
-		Label("图片预览").OnClick(func() { a.previewFocus.Focus(c) })
+func (a *App) previewArea(st style, img image.Image, caption string) {
+	box := myui.Column().Style(
+		mygostyle.Width(mygostyle.Fill),
+		mygostyle.Height(mygostyle.Fill),
+		mygostyle.Grow(1),
+		mygostyle.Padding(12),
+		mygostyle.Gap(8),
+		mygostyle.MinHeight(0),
+		mygostyle.Overflow(mygostyle.Clip),
+		mygostyle.Radius(st.RadiusPanel),
+		mygostyle.Background(st.Section),
+		mygostyle.BorderWidth(1),
+		mygostyle.BorderColor(st.DividerTop),
+	).Label("图片预览").OnClick(func() { a.previewFocus.Focus() })
 	box.Children(func() {
-		myui.Row(c).FillWidth().AlignItems(myui.Center).Gap(6).Children(func() {
-			myui.Icon(c, lucide.Image()).Width(13).Height(13).TextColor(st.TextDim)
-			myui.Text(c, "预览").FontSize(11).FontWeight(500).TextColor(st.TextSub)
+		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Align(mygostyle.Center), mygostyle.Gap(6)).Children(func() {
+			myui.Icon(lucide.Image()).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(st.TextDim))
+			myui.Text("预览").Style(mygostyle.FontSize(11), mygostyle.FontWeight(500), mygostyle.TextColor(st.TextSub))
 			a.previewMu.Lock()
 			loading := a.previewLoading
 			updating := a.studioPreviewBusy && a.studioToolID == a.ActiveTool().ID()
 			a.previewMu.Unlock()
 			if loading {
-				myui.Text(c, "加载中…").FontSize(11).TextColor(st.TextDim)
+				myui.Text("加载中…").Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim))
 			} else if updating {
-				myui.Text(c, "更新中…").FontSize(11).TextColor(st.TextDim)
+				myui.Text("更新中…").Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim))
 			}
 			if caption != "" {
-				myui.Row(c).Width(1).Height(10).Background(st.Divider).MarginX(2)
-				myui.Text(c, caption).FontSize(11).TextColor(st.TextDim).SingleLine()
+				myui.Row().Style(mygostyle.Width(1), mygostyle.Height(10), mygostyle.Background(st.Divider), mygostyle.Margin(0, 2, 0, 2))
+				myui.Text(caption).Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim), mygostyle.SingleLine(true))
 			}
-			myui.Spacer(c).Grow(1)
+			myui.Spacer().Style(mygostyle.Grow(1))
 			b := img.Bounds()
-			myui.Row(c).PaddingX(7).PaddingY(2).Radius(6).Background(st.Card).
-				Border(1, st.DividerTop).Children(func() {
-				myui.Text(c, fmt.Sprintf("%d × %d", b.Dx(), b.Dy())).FontSize(10.5).
-					FontWeight(500).TextColor(st.TextSub)
+			cb := myui.Current().Clipboard()
+			copyBtn := myui.ButtonBase().Style(
+				mygostyle.Padding(2, 7, 2, 7),
+				mygostyle.Radius(6),
+				mygostyle.Gap(4),
+				mygostyle.Align(mygostyle.Center),
+				mygostyle.Cursor(mygostyle.CursorPointer),
+				mygostyle.Background(st.Card),
+				mygostyle.BorderWidth(1),
+				mygostyle.BorderColor(st.DividerTop),
+				mygostyle.Hover(mygostyle.Background(st.Recessed), mygostyle.BorderColor(st.Brand)),
+				motionPressedScale(0.96),
+				motionAttr(springTapAttr),
+			).Label("复制预览").Tooltip("复制预览图到剪贴板 (Ctrl+C)").OnClick(func() {
+				a.copyImageToClipboard(img, cb)
+			})
+			copyBtn.Children(func() {
+				myui.Icon(lucide.ClipboardCopy()).Style(mygostyle.Width(11), mygostyle.Height(11), mygostyle.TextColor(st.TextSub))
+				myui.Text("复制").Style(mygostyle.FontSize(10.5), mygostyle.FontWeight(500), mygostyle.TextColor(st.TextSub))
+			})
+			myui.Row().Style(mygostyle.Padding(2, 7, 2, 7), mygostyle.Radius(6), mygostyle.Background(st.Card), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.DividerTop)).Children(func() {
+				myui.Textf("%d × %d", b.Dx(), b.Dy()).Style(mygostyle.FontSize(10.5), mygostyle.FontWeight(500), mygostyle.TextColor(st.TextSub))
 			})
 		})
-		stage := myui.Box(c).FillWidth().Grow(1).MinHeight(0).Clip().
-			Radius(st.RadiusControl).Background(st.Shell).Border(1, st.Divider)
+		stage := myui.Box().Style(
+			mygostyle.Width(mygostyle.Fill),
+			mygostyle.Grow(1),
+			mygostyle.MinHeight(0),
+			mygostyle.Overflow(mygostyle.Clip),
+			mygostyle.Radius(st.RadiusControl),
+			mygostyle.Background(st.Shell),
+			mygostyle.BorderWidth(1),
+			mygostyle.BorderColor(st.Divider),
+		)
 		stage.Draw(func(p *myui.Painter, r myui.Rect) {
 			drawCheckerboard(p, r, st.Dark)
 		})
 		stage.Children(func() {
-			myui.Image(c, myui.NewBitmap(img)).Fill().Fit(myui.Contain).Label("预览图像")
-		})
-	})
-}
-
-// dropArea is the large dashed target: it holds the empty hint, or the file rows
-// once the tool has inputs.
-func (a *App) dropArea(c *myui.Context, st style) {
-	items := a.visibleInputRows()
-	// The frame is drawn by hand: the framework's dashes are 3:1 and thin out at
-	// the corners, which on a panel this tall reads as a broken line.
-	area := myui.Column(c).Fill().Grow(1).MinHeight(0).Clip().Gap(10).Padding(18).
-		Radius(st.RadiusPanel).Label("拖放区").Transition(motion(springSoft))
-	dragging := area.FileDragOver()
-	if len(items) > 0 || dragging {
-		area.Border(1, st.Divider)
-	}
-	if len(items) > 0 && !dragging {
-		// With files in the list the target turns into a plain panel: a dashed
-		// frame around a scrollable list reads as a placeholder that was never
-		// filled, which is the opposite of what it holds.
-		area.Background(st.Recessed)
-	}
-	if dragging {
-		area.Background(st.BrandSoft).Border(1, st.Brand)
-	}
-	if len(items) == 0 && !dragging {
-		area.Draw(func(p *myui.Painter, r myui.Rect) {
-			dashedFrame(p, myui.Rect{X: r.X + 0.5, Y: r.Y + 0.5, W: r.W - 1, H: r.H - 1},
-				st.RadiusPanel, 1.5, st.Divider)
-		})
-	}
-	area.Children(func() {
-		if len(items) == 0 {
-			empty := myui.Column(c).Fill().Gap(12).AlignItems(myui.Center).
-				Justify(myui.Center)
-			empty.Children(func() {
-				badge := myui.Row(c).Size(64, 64).Radius(999).Justify(myui.Center).
-					AlignItems(myui.Center).Background(st.BrandSoft).Border(1, myui.RGBA(st.Brand.R, st.Brand.G, st.Brand.B, 0.22))
-				badge = hoverFeedback(badge, dragging, -3, 1.08)
-				badge.Children(func() {
-					myui.Icon(c, lucide.Upload()).Width(26).Height(26).TextColor(st.Brand)
-				})
-				prompt := workflowFor(a.ActiveTool()).input
-				if dragging {
-					prompt = "松开鼠标以添加图片或文件夹"
+			if img != a.previewBitmapSrc {
+				if a.previewBitmap != nil {
+					a.previewBitmap.Update(img)
+				} else {
+					a.previewBitmap = myui.NewBitmap(img)
 				}
-				myui.Text(c, prompt).FontSize(13.5).
-					FontWeight(500).TextColor(st.TextSub)
-				myui.Row(c).Gap(8).PaddingY(2).Children(func() {
-					a.ghostButton(c, st, "添加文件", lucide.Plus(), a.pickFiles)
-					a.ghostButton(c, st, "添加文件夹", lucide.FolderOpen(), a.pickDirectory)
-				})
-				myui.Text(c, "支持拖入文件或文件夹 · JPG / PNG / WebP / AVIF / HEIC / GIF").
-					FontSize(11).TextColor(st.TextDim)
-			})
-			return
-		}
-		// With files present the header row carries the count and the add action;
-		// the rows below need no repeated hint because right-click removal is
-		// discoverable on hover.
-		myui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(myui.Center).PaddingY(2).Children(func() {
-			myui.Text(c, fmt.Sprintf("%d 个文件", len(items))).FontSize(11).
-				FontWeight(500).TextColor(st.TextDim)
-			myui.Spacer(c).Grow(1)
-			myui.Box(c).Width(156).Key("file-layout").Children(func() {
-				segmented(c, &a.fileLayout, []string{"列表", "网格", "紧凑"})
-			})
-			a.ghostButton(c, st, "添加更多", lucide.Plus(), a.pickFiles)
-		})
-		a.fileBrowser(c, st, items)
-	})
-	if files := area.DroppedFiles(); len(files) > 0 {
-		a.AddPaths(files)
-	}
-	if len(items) == 0 && area.Clicked() {
-		a.pickFiles()
-	}
-}
-
-// settingsCard is the right column: the tool's header, parameters and the action bar.
-func (a *App) settingsCard(c *myui.Context, st style, tool Tool) {
-	panelWidth := float32(420)
-	panelPad := float32(16)
-	if a.windowWidth > 0 && a.windowWidth < 1080 {
-		panelWidth = 384
-		panelPad = 14
-	}
-	card := myui.Column(c).Width(panelWidth).FillHeight().Radius(st.RadiusCard).
-		Background(st.Card).Border(1, st.Divider).
-		Shadow(0, 2, 12, 0, myui.RGBA(0, 0, 0, 0.04)).Clip().Label("参数卡")
-	if !a.IsRunning() && !a.IsImporting() {
-		card.OnShortcut(myui.Ctrl, myui.KeyEnter, func() {
-			_, _, disabled, action := a.pageAction(tool)
-			if !disabled && action != nil {
-				action()
+				a.previewBitmapSrc = img
+			}
+			im := myui.Image(a.previewBitmap).Fit(myui.Contain).Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill)).Label("预览图像")
+			if !motionReduced {
+				im.ContentTransition(fadeMotion)
 			}
 		})
+	})
+}
+
+func (a *App) dropArea(st style) {
+	dragging := myui.NewSignal(false)
+	hasItems := func() bool {
+		_ = a.itemsRevSig.Get()
+		_ = a.activeSig.Get()
+		return len(a.visibleInputRows()) > 0
 	}
+	hasItemsPeek := func() bool {
+		return len(a.visibleInputRows()) > 0
+	}
+	var areaEl myui.Element
+	area := myui.Column().Ref(&areaEl).Style(
+		mygostyle.Width(mygostyle.Fill),
+		mygostyle.Height(mygostyle.Fill),
+		mygostyle.Grow(1),
+		mygostyle.MinHeight(0),
+		mygostyle.Overflow(mygostyle.Clip),
+		mygostyle.Gap(10),
+		mygostyle.Padding(18),
+		mygostyle.Radius(st.RadiusPanel),
+		mygostyle.Dynamic(func() mygostyle.Attr {
+			drag := dragging.Get()
+			nonEmpty := hasItems()
+			switch {
+			case drag:
+				return mygostyle.Of(mygostyle.BorderWidth(1), mygostyle.BorderColor(st.Brand), mygostyle.Background(st.BrandSoft))
+			case nonEmpty:
+				return mygostyle.Of(mygostyle.BorderWidth(1), mygostyle.BorderColor(st.Divider), mygostyle.Background(st.Recessed))
+			default:
+				return mygostyle.Attr{}
+			}
+		}),
+		springSoftAttr,
+	).Label("拖放区").
+		OnFileDragOver(func(over bool) { dragging.Set(over) }).
+		OnFileDrop(func(files []string) { a.AddPaths(files) }).
+		OnClick(func() {
+			if !hasItemsPeek() {
+				a.pickFiles()
+			}
+		})
+
+	myui.Effect(func() {
+		_ = dragging.Get()
+		_ = hasItems()
+		areaEl.Repaint()
+	})
+
+	area.Draw(func(p *myui.Painter, r myui.Rect) {
+		if !hasItemsPeek() && !dragging.Peek() {
+			dashedFrame(p, myui.Rect{X: r.X + 0.5, Y: r.Y + 0.5, W: r.W - 1, H: r.H - 1},
+				st.RadiusPanel, 1.5, st.Divider)
+		}
+	})
+
+	area.Children(func() {
+		myui.Show(func() bool { return !hasItems() }, func() {
+			empty := myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.Gap(12), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center))
+			empty.Children(func() {
+				myui.Row().Style(
+					mygostyle.Width(64),
+					mygostyle.Height(64),
+					mygostyle.Radius(999),
+					mygostyle.Justify(mygostyle.Center),
+					mygostyle.Align(mygostyle.Center),
+					mygostyle.Background(st.BrandSoft),
+					mygostyle.BorderWidth(1),
+					mygostyle.BorderColor(mygostyle.RGBA(st.Brand.R, st.Brand.G, st.Brand.B, 0.22)),
+					mygostyle.Dynamic(func() mygostyle.Attr {
+						if dragging.Get() {
+							return mygostyle.Of(mygostyle.Y(-3), mygostyle.Scale(1.08))
+						}
+						return mygostyle.Attr{}
+					}),
+					myui.Animate(&myui.Transition{Animation: hoverPose, Pose: true}),
+				).Children(func() {
+					myui.Icon(lucide.Upload()).Style(mygostyle.Width(26), mygostyle.Height(26), mygostyle.TextColor(st.Brand))
+				})
+				myui.Text(func() string {
+					if dragging.Get() {
+						return "松开鼠标以添加图片或文件夹"
+					}
+					return workflowFor(a.ActiveTool()).input
+				}).Style(mygostyle.FontSize(13.5), mygostyle.FontWeight(500), mygostyle.TextColor(st.TextSub))
+				myui.Row().Style(mygostyle.Gap(8), mygostyle.Padding(2, 0, 2, 0)).Children(func() {
+					a.ghostButton(st, "添加文件", lucide.Plus(), a.pickFiles)
+					a.ghostButton(st, "添加文件夹", lucide.FolderOpen(), a.pickDirectory)
+				})
+				myui.Text("支持拖入文件或文件夹 · JPG / PNG / WebP / AVIF / HEIC / GIF").
+					Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim))
+			})
+		})
+		myui.Show(hasItems, func() {
+			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Wrap(true), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center), mygostyle.Padding(2, 0, 2, 0)).Children(func() {
+				cntText := myui.Text(func() string {
+					_ = a.itemsRevSig.Get()
+					_ = a.activeSig.Get()
+					return fmt.Sprintf("%d 个文件", len(a.visibleInputRows()))
+				}).Style(mygostyle.FontSize(11), mygostyle.FontWeight(500), mygostyle.TextColor(st.TextDim))
+				if !motionReduced {
+					cntText.ContentTransition(numericMotion)
+				}
+				myui.Spacer().Style(mygostyle.Grow(1))
+				a.ghostButton(st, "按名排序", lucide.ArrowDown(), func() {
+					a.Session.Sort("name")
+					a.syncItems()
+					a.SetStatus("队列已按名称排序")
+				}).Disabled(func() bool { return a.runningSig.Get() || a.importingSig.Get() }).Tooltip("按文件名升序排列")
+				a.ghostButton(st, "倒序", lucide.ArrowLeftRight(), func() {
+					a.Session.Sort("reverse")
+					a.syncItems()
+					a.SetStatus("队列顺序已翻转")
+				}).Disabled(func() bool { return a.runningSig.Get() || a.importingSig.Get() }).Tooltip("翻转当前队列顺序")
+				myui.Box().Style(mygostyle.Width(156)).Key("file-layout").Children(func() {
+					scope := &controlScope{onChange: func() { a.fileLayoutSig.Set(a.fileLayout) }}
+					defer beginControlScope(scope)()
+					segmented(&a.fileLayout, []string{"列表", "网格", "紧凑"})
+				})
+				a.ghostButton(st, "添加更多", lucide.Plus(), a.pickFiles)
+			})
+			a.fileBrowser(st, nil)
+		})
+	})
+}
+
+func (a *App) settingsCard(st style, tool Tool) {
+	c := myui.Current()
+	sizeReader := c.Size()
+	panelPadFn := func() float32 {
+		if w := sizeReader.Get().Width; w > 0 && w < 1080 {
+			return 14
+		}
+		return 16
+	}
+	headerPadAttr := mygostyle.Dynamic(func() mygostyle.Attr {
+		pad := panelPadFn()
+		return mygostyle.Padding(10, pad, 10, pad)
+	})
+	bodyPadAttr := mygostyle.Dynamic(func() mygostyle.Attr {
+		return mygostyle.Padding(panelPadFn())
+	})
+	card := myui.Column().Style(
+		mygostyle.Width(func() float32 {
+			if w := sizeReader.Get().Width; w > 0 && w < 1080 {
+				return 384
+			}
+			return 420
+		}),
+		mygostyle.Height(mygostyle.Fill),
+		mygostyle.Radius(st.RadiusCard),
+		mygostyle.Background(st.Card),
+		mygostyle.BorderWidth(1),
+		mygostyle.BorderColor(st.Divider),
+		mygostyle.Shadow(mygostyle.BoxShadow{X: 0, Y: 2, Blur: 12, Spread: 0, Color: mygostyle.RGBA(0, 0, 0, 0.04)}),
+		mygostyle.Overflow(mygostyle.Clip),
+	).Label("参数卡")
+	myui.Shortcut(myui.Cmd, myui.KeyEnter, func() {
+		if a.IsRunning() || a.IsImporting() {
+			return
+		}
+		_, _, disabled, action := a.pageAction(tool)
+		if !disabled && action != nil {
+			action()
+		}
+	})
 	switch current := tool.(type) {
 	case *EditTool:
-		card.OnShortcut(myui.Ctrl, myui.KeyZ, func() {
+		myui.Shortcut(myui.Cmd, myui.KeyZ, func() {
 			if current.steps != nil {
 				if prev, ok := current.steps.Undo(); ok {
 					current.apply(prev)
+					a.syncPanelControls()
 					a.Invalidate()
 				}
 			}
-		}).OnShortcut(myui.Ctrl|myui.Shift, myui.KeyZ, func() {
+		})
+		myui.Shortcut(myui.Cmd|myui.Shift, myui.KeyZ, func() {
 			if current.steps != nil {
 				if next, ok := current.steps.Redo(); ok {
 					current.apply(next)
+					a.syncPanelControls()
 					a.Invalidate()
 				}
 			}
 		})
 	case *AnnotateTool:
-		card.OnShortcut(myui.Ctrl, myui.KeyZ, func() {
+		myui.Shortcut(myui.Cmd, myui.KeyZ, func() {
 			if current.steps != nil {
 				if prev, ok := current.steps.Undo(); ok {
 					current.marks = append([]engine.AnnotateMark(nil), prev...)
 					current.selected = len(current.marks) - 1
+					current.bumpMarks(a)
+					a.syncPanelControls()
 					a.Invalidate()
 				}
 			}
-		}).OnShortcut(myui.Ctrl|myui.Shift, myui.KeyZ, func() {
+		})
+		myui.Shortcut(myui.Cmd|myui.Shift, myui.KeyZ, func() {
 			if current.steps != nil {
 				if next, ok := current.steps.Redo(); ok {
 					current.marks = append([]engine.AnnotateMark(nil), next...)
 					current.selected = len(current.marks) - 1
+					current.bumpMarks(a)
+					a.syncPanelControls()
+					a.Invalidate()
+				}
+			}
+		})
+	case *GradeTool:
+		myui.Shortcut(myui.Cmd, myui.KeyZ, func() {
+			if current.steps != nil {
+				if prev, ok := current.steps.Undo(); ok {
+					current.applyParams(prev)
+					a.syncPanelControls()
+					a.Invalidate()
+				}
+			}
+		})
+		myui.Shortcut(myui.Cmd|myui.Shift, myui.KeyZ, func() {
+			if current.steps != nil {
+				if next, ok := current.steps.Redo(); ok {
+					current.applyParams(next)
+					a.syncPanelControls()
 					a.Invalidate()
 				}
 			}
 		})
 	}
 	card.Children(func() {
-		myui.Row(c).FillWidth().MinHeight(52).Padding(10, panelPad, 10, panelPad).Gap(10).
-			AlignItems(myui.Center).Children(func() {
-			myui.Row(c).Size(28, 28).Radius(st.RadiusPill).Shrink(0).
-				Justify(myui.Center).AlignItems(myui.Center).
-				Background(featureTintPlate(a.Active, st)).Children(func() {
+		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.MinHeight(52), headerPadAttr, mygostyle.Gap(10), mygostyle.Align(mygostyle.Center)).Children(func() {
+			myui.Row().Style(mygostyle.Width(28), mygostyle.Height(28), mygostyle.Radius(st.RadiusPill), mygostyle.NoShrink(true), mygostyle.Justify(mygostyle.Center), mygostyle.Align(mygostyle.Center), mygostyle.Background(featureTintPlate(a.Active, st))).Children(func() {
 				if icon := tool.Icon(); icon != nil {
-					myui.Icon(c, icon).Width(15).Height(15).TextColor(featureTint(a.Active, st))
+					myui.Icon(icon).Style(mygostyle.Width(15), mygostyle.Height(15), mygostyle.TextColor(featureTint(a.Active, st)))
 				}
 			})
-			myui.Text(c, tool.Name()).FontSize(14).FontWeight(600).TextColor(st.Text).NoWrap()
-			myui.Spacer(c).Grow(1)
-			if caption := strings.TrimSpace(tool.PreviewCaption(a)); caption != "" {
-				myui.Row(c).PaddingX(8).PaddingY(3).Radius(999).Background(st.Recessed).
-					Border(1, st.DividerTop).Children(func() {
-					myui.Text(c, truncate(caption, 20)).FontSize(10.5).FontWeight(500).
-						TextColor(st.TextSub).NoWrap()
-				})
-			}
-		})
-		myui.Row(c).FillWidth().Height(1).Background(st.DividerTop)
-		// The panel is keyed by tool so a switch lifts the new parameters in
-		// rather than swapping the text in place.
-		myui.Scroll(c).FillWidth().Grow(1).
-			Key(fmt.Sprintf("panel-%d", a.Active)).
-			Transition(motion(springSoft)).Children(func() {
-			myui.Column(c).FillWidth().Padding(panelPad).Gap(12).Children(func() {
-				tool.Panel(c, a)
+			myui.Text(tool.Name()).Style(mygostyle.FontSize(14), mygostyle.FontWeight(600), mygostyle.TextColor(st.Text), mygostyle.NoWrap(true))
+			myui.Spacer().Style(mygostyle.Grow(1))
+			myui.Dynamic(func() {
+				_ = a.panelRev()
+				_ = a.itemsRevSig.Get()
+				if caption := strings.TrimSpace(tool.PreviewCaption(a)); caption != "" {
+					myui.Row().Style(mygostyle.Padding(3, 8, 3, 8), mygostyle.Radius(999), mygostyle.Background(st.Recessed), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.DividerTop)).Children(func() {
+						myui.Text(truncate(caption, 20)).Style(mygostyle.FontSize(10.5), mygostyle.FontWeight(500), mygostyle.TextColor(st.TextSub), mygostyle.NoWrap(true))
+					})
+				}
 			})
 		})
-		a.actionBar(c, st)
-	})
-}
-
-// operationFeedback gives App.Status a visible, accessible outlet. The icon and
-// wording carry the state as well as the colour; long errors stay available as
-// a tooltip instead of stretching the action bar.
-func (a *App) operationFeedback(c *myui.Context, st style) {
-	text := a.StatusLine()
-	if text == "拖入图片或文件夹开始" && (a.ActiveTool().ID() == ToolRichText || a.ActiveTool().ID() == ToolStudio) {
-		return
-	}
-	if text == "" {
-		return
-	}
-	tint := st.TextSub
-	icon := lucide.Info()
-	kind := "info"
-	busy := strings.Contains(text, "正在")
-	switch {
-	case strings.Contains(text, "失败"):
-		tint = st.Danger
-		icon = lucide.CircleX()
-		kind = "error"
-	case busy:
-		tint = st.Brand
-		kind = "busy"
-	case strings.Contains(text, "没有找到") || strings.Contains(text, "先添加") || strings.Contains(text, "为空"):
-		tint = st.Warning
-		icon = lucide.TriangleAlert()
-		kind = "warn"
-	case strings.Contains(text, "完成") || strings.Contains(text, "已保存") ||
-		strings.Contains(text, "已更新") || strings.Contains(text, "已生成") ||
-		strings.Contains(text, "已添加") || strings.Contains(text, "已清空"):
-		tint = st.Success
-		icon = lucide.CircleCheck()
-		kind = "ok"
-	}
-	bg := st.Section
-	border := st.DividerTop
-	if kind != "info" {
-		bg = myui.Color{R: tint.R, G: tint.G, B: tint.B, A: 20}
-		border = myui.Color{R: tint.R, G: tint.G, B: tint.B, A: 42}
-	}
-	row := myui.Row(c).FillWidth().MinHeight(30).Padding(6, 10, 6, 10).Gap(7).
-		AlignItems(myui.Center).Radius(st.RadiusPill).Background(bg).Border(1, border).
-		Key("op-feedback-"+kind).Transition(motion(springSoft)).
-		Role(myui.RoleStatus).Label(text).Tooltip(text)
-	row.Children(func() {
-		if busy {
-			loadingIcon(c, 13, tint)
-		} else {
-			myui.Icon(c, icon).Width(13).Height(13).TextColor(tint)
-		}
-		myui.Text(c, text).FontSize(11.5).TextColor(tint).SingleLine()
-	})
-}
-
-// actionBar is the primary action, the cancel action and the progress.
-func (a *App) actionBar(c *myui.Context, st style) {
-	percent, caption := a.ProgressState()
-	importing := a.IsImporting()
-	running := a.IsRunning() || importing
-	cancelLabel := "停止处理"
-	if importing {
-		cancelLabel = "取消导入"
-	}
-
-	myui.Row(c).FillWidth().Height(1).Background(st.DividerTop)
-	myui.Column(c).FillWidth().Gap(10).Padding(12, 16, 14, 16).Children(func() {
-		if running || percent > 0 {
-			myui.Column(c).FillWidth().Gap(5).Children(func() {
-				track := myui.Row(c).FillWidth().Height(5).Radius(999).Background(st.Recessed)
-				targetPct := max(float32(2), min(float32(100), percent))
-				pct := targetPct
-				if !motionReduced {
-					pct = track.AnimateTo("progress-pct", targetPct, smoothCurve)
-				}
-				track.Children(func() {
-					myui.Row(c).Height(5).Radius(999).
-						Gradient(st.Brand, st.BrandGradientTo, 90).
-						WidthPercent(pct)
-				})
-				if caption != "" {
-					myui.Text(c, caption).FontSize(11).TextColor(st.TextDim).SingleLine()
-				}
-				if tool, ok := a.ActiveTool().(*UpscaleTool); ok && a.IsRunning() {
-					if name, percent, _ := tool.runState.snapshot(); name != "" {
-						progress := fmt.Sprintf("%s · %d%%", name, percent)
-						myui.Text(c, progress).FontSize(11).TextColor(st.TextSub).SingleLine().Tooltip(progress)
+		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(1), mygostyle.Background(st.DividerTop))
+		myui.ScrollView().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), springSoftAttr).
+			Key(fmt.Sprintf("panel-%d", a.Active)).Children(func() {
+			myui.Column().Style(mygostyle.Width(mygostyle.Fill), bodyPadAttr, mygostyle.Gap(12)).Children(func() {
+				scope := &controlScope{onChange: func() { a.bumpPanel() }}
+				a.activePanelScope = scope
+				setFallbackControlScope(scope)
+				myui.OnCleanup(func() {
+					if a.activePanelScope == scope {
+						a.activePanelScope = nil
 					}
+				})
+				func() {
+					defer beginControlScope(scope)()
+					tool.Panel(a)
+				}()
+			})
+		})
+		a.actionBar(st)
+	})
+}
+
+func (a *App) operationFeedback(st style) {
+	myui.Dynamic(func() {
+		text := a.statusSig.Get()
+		tool := a.ActiveTool()
+		if text == "拖入图片或文件夹开始" && tool != nil && (tool.ID() == ToolRichText || tool.ID() == ToolStudio) {
+			return
+		}
+		if text == "" {
+			return
+		}
+		tint := st.TextSub
+		icon := lucide.Info()
+		kind := "info"
+		busy := strings.Contains(text, "正在")
+		switch {
+		case strings.Contains(text, "失败"):
+			tint = st.Danger
+			icon = lucide.CircleX()
+			kind = "error"
+		case busy:
+			tint = st.Brand
+			kind = "busy"
+		case strings.Contains(text, "没有找到") || strings.Contains(text, "先添加") || strings.Contains(text, "为空"):
+			tint = st.Warning
+			icon = lucide.TriangleAlert()
+			kind = "warn"
+		case strings.Contains(text, "完成") || strings.Contains(text, "已保存") ||
+			strings.Contains(text, "已更新") || strings.Contains(text, "已生成") ||
+			strings.Contains(text, "已添加") || strings.Contains(text, "已清空"):
+			tint = st.Success
+			icon = lucide.CircleCheck()
+			kind = "ok"
+		}
+		bg := st.Section
+		border := st.DividerTop
+		if kind != "info" {
+			bg = mygostyle.RGBA(tint.R, tint.G, tint.B, 20.0/255.0)
+			border = mygostyle.RGBA(tint.R, tint.G, tint.B, 42.0/255.0)
+		}
+		row := myui.Row().Style(
+			mygostyle.Width(mygostyle.Fill),
+			mygostyle.MinHeight(30),
+			mygostyle.Padding(6, 10, 6, 10),
+			mygostyle.Gap(7),
+			mygostyle.Align(mygostyle.Center),
+			mygostyle.Radius(st.RadiusPill),
+			mygostyle.Background(bg),
+			mygostyle.BorderWidth(1),
+			mygostyle.BorderColor(border),
+			springSoftAttr,
+		).Key("op-feedback-" + kind).Role(myui.RoleStatus).Label(text).Tooltip(text)
+		row.Children(func() {
+			if busy {
+				loadingIcon(13, tint)
+			} else {
+				myui.Icon(icon).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(tint))
+			}
+			myui.Text(text).Style(mygostyle.FontSize(11.5), mygostyle.TextColor(tint), mygostyle.SingleLine(true))
+		})
+	})
+}
+
+func (a *App) actionBar(st style) {
+	myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(1), mygostyle.Background(st.DividerTop))
+	myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(10), mygostyle.Padding(12, 16, 14, 16)).Children(func() {
+		myui.Show(func() bool {
+			return a.runningSig.Get() || a.importingSig.Get() || a.progressSig.Get() > 0
+		}, func() {
+			myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(5)).Children(func() {
+				track := myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(5), mygostyle.Radius(999), mygostyle.Background(st.Recessed))
+				pctAnim := myui.AnimateTo(func() float32 {
+					return max(float32(2), min(float32(100), a.progressSig.Get()))
+				}, smoothCurve)
+				track.Children(func() {
+					myui.Row().Style(
+						mygostyle.Height(5),
+						mygostyle.Radius(999),
+						myui.GradientFill(myui.LinearGradient{From: st.Brand, To: st.BrandGradientTo, Angle: 90}),
+						mygostyle.Width(func() mygostyle.Length { return mygostyle.Percent(pctAnim.Get()) }),
+					)
+				})
+				myui.Show(func() bool { return a.progressLabelSig.Get() != "" }, func() {
+					myui.Text(a.progressLabelSig).Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim), mygostyle.SingleLine(true))
+				})
+				myui.Dynamic(func() {
+					_ = a.progressSig.Get()
+					_ = a.runningSig.Get()
+					if tool, ok := a.ActiveTool().(*UpscaleTool); ok && a.IsRunning() {
+						if name, percent, _ := tool.runState.snapshot(); name != "" {
+							progress := fmt.Sprintf("%s · %d%%", name, percent)
+							myui.Text(progress).Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextSub), mygostyle.SingleLine(true)).Tooltip(progress)
+						}
+					}
+				})
+			})
+		})
+		a.operationFeedback(st)
+
+		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
+			myui.Dynamic(func() {
+				importing := a.importingSig.Get()
+				running := a.runningSig.Get() || importing
+				_ = a.panelRev()
+				_ = a.itemsRevSig.Get()
+				_ = a.statusSig.Get()
+				if running {
+					cancelLabel := "停止处理"
+					if importing {
+						cancelLabel = "取消导入"
+					}
+					run := myui.ButtonBase().Style(
+						mygostyle.Grow(1),
+						mygostyle.Height(46),
+						mygostyle.Radius(st.RadiusControl),
+						mygostyle.Gap(8),
+						mygostyle.Justify(mygostyle.Center),
+						mygostyle.Align(mygostyle.Center),
+						mygostyle.Cursor(mygostyle.CursorPointer),
+						mygostyle.BorderWidth(1),
+						mygostyle.BorderColor(st.Divider),
+						mygostyle.Background(st.Recessed),
+						mygostyle.Hover(mygostyle.Background(mygostyle.RGBA(st.Danger.R, st.Danger.G, st.Danger.B, 0.10)), mygostyle.BorderColor(st.Danger)),
+						mygostyle.Pressed(mygostyle.Background(st.DividerTop), mygostyle.BorderColor(st.Danger)),
+						motionPressedScale(0.98),
+						motionAttr(springTapAttr),
+					).Label(cancelLabel)
+					run.Children(func() {
+						myui.Icon(lucide.X()).Style(mygostyle.Width(16), mygostyle.Height(16), mygostyle.TextColor(st.Danger))
+						myui.Text(cancelLabel).Style(mygostyle.FontSize(14), mygostyle.FontWeight(600), mygostyle.TextColor(st.Text))
+					})
+					run.OnClick(func() {
+						a.Cancel()
+					})
+					return
+				}
+				tool := a.ActiveTool()
+				label, icon, disabled, action := a.pageAction(tool)
+				primaryButton(st, label, icon, disabled, false, action).
+					Style(mygostyle.Grow(1), mygostyle.Height(46))
+				if a.completedOutputPath() != "" {
+					if len(a.queueableOutputs()) > 0 {
+						a.ghostButton(st, "送入队列", lucide.ArrowUpRight(), a.sendOutputsToQueue).Tooltip("将结果图载入输入队列，切到下一工具继续处理")
+					}
+					a.ghostButton(st, "查看结果", lucide.FolderOpen(), a.openCompletedOutput)
 				}
 			})
-		}
-		a.operationFeedback(c, st)
-
-		myui.Row(c).FillWidth().Gap(8).AlignItems(myui.Center).Children(func() {
-			if running {
-				run := myui.ButtonBase(c).Grow(1).Height(46).Radius(st.RadiusControl).Gap(8).
-					Justify(myui.Center).AlignItems(myui.Center).Cursor(myui.CursorPointer).
-					Label(cancelLabel).Transition(motion(springTap)).Border(1, st.Divider)
-				switch {
-				case run.Pressed():
-					run.Background(st.DividerTop).Border(1, st.Danger)
-				case run.Hovered():
-					run.Background(myui.RGBA(st.Danger.R, st.Danger.G, st.Danger.B, 0.10)).
-						Border(1, st.Danger)
-				default:
-					run.Background(st.Recessed)
-				}
-				run = pressFeedback(run, run.Pressed(), 0.985)
-				run.Children(func() {
-					myui.Icon(c, lucide.X()).Width(16).Height(16).TextColor(st.Danger)
-					myui.Text(c, cancelLabel).FontSize(14).FontWeight(600).TextColor(st.Text)
-				})
-				if run.Clicked() {
-					a.Cancel()
-				}
-				return
-			}
-			tool := a.ActiveTool()
-			label, icon, disabled, action := a.pageAction(tool)
-			primaryButton(c, st, label, icon, disabled, false, action).
-				Grow(1).Height(46)
-			if a.completedOutputPath() != "" {
-				a.ghostButton(c, st, "查看结果", lucide.FolderOpen(), a.openCompletedOutput)
-			}
 		})
 	})
 }
@@ -1865,25 +2505,32 @@ func (a *App) ActiveTool() Tool {
 	return a.Tools[a.Active]
 }
 
-// Invalidate asks the window for a new frame.
+// Invalidate asks the window for a new frame and synchronizes 1.0 signals on the UI thread.
 func (a *App) Invalidate() {
-	if a.Window != nil {
-		a.Window.Invalidate()
+	if a.postUI != nil || a.Window != nil {
+		a.post(func() {
+			a.Sync()
+			if a.Window != nil {
+				a.Window.Invalidate()
+			}
+		})
+		return
 	}
+	a.Sync()
 }
 
 // hexOf turns a UI colour into the "#RRGGBB" form the engines take.
-func hexOf(c myui.Color) string {
+func hexOf(c mygostyle.Color) string {
 	return fmt.Sprintf("#%02X%02X%02X", c.R, c.G, c.B)
 }
 
 // colorOf parses "#RRGGBB" into a UI colour.
-func colorOf(value string) myui.Color {
+func colorOf(value string) mygostyle.Color {
 	value = strings.TrimSpace(value)
 	if value == "" {
-		return myui.RGB(0, 122, 255)
+		return mygostyle.RGB(0, 122, 255)
 	}
-	return myui.Hex(value)
+	return mygostyle.Hex(value)
 }
 
 const (

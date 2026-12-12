@@ -82,9 +82,10 @@ func TestAllToolPreviewsStayInsideInputCard(t *testing.T) {
 		for index, tool := range app.Tools {
 			t.Run(fmt.Sprintf("%s/%d", tool.ID(), size[0]), func(t *testing.T) {
 				app.openTool(index)
-				tester := myui.NewTester(app.View, size[0], size[1])
+				tester := myui.NewTester(app.View, float32(size[0]), float32(size[1]))
 				for mode := range 3 {
 					app.fileLayout = mode
+					app.Sync()
 					tester.Frame()
 					tester.Frame()
 					card, ok := tester.Find("输入卡")
@@ -201,11 +202,11 @@ func TestPreviewKeepsSpaceAndFileRemovalHasAnExplicitAction(t *testing.T) {
 	seedInputs(t, app, 3)
 	app.openTool(app.toolIndex(ToolEdit))
 	tester := myui.NewTester(app.View, 1440, 900)
-	preview, ok := tester.Access("图片预览")
+	preview, ok := tester.AccessNamed("图片预览")
 	if !ok || preview.Bounds.H < 350 {
 		t.Fatalf("预览未获得主要操作空间：%+v", preview)
 	}
-	files, ok := tester.Access("拖放区")
+	files, ok := tester.AccessNamed("拖放区")
 	if !ok || files.Bounds.H > 200 {
 		t.Fatalf("文件列表挤占预览空间：%+v", files)
 	}

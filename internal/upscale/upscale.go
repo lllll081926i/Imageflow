@@ -210,7 +210,7 @@ func modelStatusesContext(ctx context.Context, modelsRoot string) []ModelStatus 
 			continue
 		}
 		if st.Installed {
-			hash, err := dirHashContext(ctx, m.Dir(modelsRoot), m.ParamFile, m.BinFile)
+			hash, err := cachedModelHash(ctx, m, modelsRoot)
 			if err != nil {
 				st.Note = "无法计算哈希：" + err.Error()
 				out = append(out, st)

@@ -6,36 +6,42 @@ import (
 	"os"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lllll081926i/imageflow-go/internal/appcache"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 )
 
-func (a *App) cacheSection(c *myui.Context, st style) {
+func (a *App) cacheSection(st style) {
 	if time.Now().After(a.cacheNextScan) {
 		if _, busy, _ := a.cacheJob.snapshot(); !busy {
 			a.requestCache(false)
 		}
 	}
-	report, busy, err := a.cacheJob.snapshot()
-	settingsSection(c, st, lucide.Trash2(), "缓存", func() {
-		metricRow(c, st, "磁盘缓存", humanSize(report.Total()))
-		metricRow(c, st, "缩略图", humanSize(report.Thumbnails))
-		metricRow(c, st, "临时原图", humanSize(report.Clipboard))
-		metricRow(c, st, "压缩工具", humanSize(report.Tools))
-		metricRow(c, st, "下载暂存", humanSize(report.Staging))
-		if report.InUse > 0 {
-			metricRow(c, st, "使用中", humanSize(report.InUse))
-		}
-		if busy {
-			myui.Text(c, "正在处理缓存").FontSize(11).TextColor(st.TextDim)
-		}
-		if err != nil {
-			warnAlert(c, "缓存处理失败："+err.Error())
-		}
-		myui.Row(c).Gap(8).Children(func() {
-			a.ghostButtonState(c, st, "一键清理缓存", lucide.Trash2(), busy || a.cacheOperationBlocked(), false, func() { a.requestCache(true) })
-			a.ghostButtonState(c, st, "刷新", lucide.RefreshCw(), busy, false, func() { a.requestCache(false) })
+	settingsSection(st, lucide.Trash2(), "缓存", func() {
+		myui.Dynamic(func() {
+			_ = a.cacheJob.changed()
+			_ = a.runningSig.Get()
+			_ = a.importingSig.Get()
+			report, busy, err := a.cacheJob.snapshot()
+			metricRow(st, "磁盘缓存", humanSize(report.Total()))
+			metricRow(st, "缩略图", humanSize(report.Thumbnails))
+			metricRow(st, "临时原图", humanSize(report.Clipboard))
+			metricRow(st, "压缩工具", humanSize(report.Tools))
+			metricRow(st, "下载暂存", humanSize(report.Staging))
+			if report.InUse > 0 {
+				metricRow(st, "使用中", humanSize(report.InUse))
+			}
+			if busy {
+				myui.Text("正在处理缓存").Style(s.FontSize(11), s.TextColor(st.TextDim))
+			}
+			if err != nil {
+				warnAlert("缓存处理失败：" + err.Error())
+			}
+			myui.Row().Style(s.Gap(8)).Children(func() {
+				a.ghostButtonState(st, "一键清理缓存", lucide.Trash2(), busy || a.cacheOperationBlocked(), false, func() { a.requestCache(true) })
+				a.ghostButtonState(st, "刷新", lucide.RefreshCw(), busy, false, func() { a.requestCache(false) })
+			})
 		})
 	})
 }
@@ -53,6 +59,14 @@ func (a *App) cacheOperationBlocked() bool {
 				return true
 			}
 			if _, busy, _ := current.modelImport.snapshot(); busy {
+				return true
+			}
+		}
+		if current, ok := tool.(*CutoutTool); ok {
+			if _, busy, _ := current.libraryDownload.snapshot(); busy {
+				return true
+			}
+			if _, busy, _ := current.modelDownload.snapshot(); busy {
 				return true
 			}
 		}
@@ -87,4 +101,5 @@ func (a *App) requestCache(clean bool) {
 		}
 		return report, err
 	})
+	a.cacheJob.bump(a)
 }

@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 )
 
@@ -178,11 +179,11 @@ func TestWorkflowPreviewSkipsDuplicateSelection(t *testing.T) {
 func TestWorkflowDeleteDoesNotStealParameterInput(t *testing.T) {
 	app := newTestApp(t)
 	seedInputs(t, app, 2)
-	value := "参数"
-	tester := myui.NewTester(func(c *myui.Context) {
-		myui.Row(c).Fill().Children(func() {
-			app.inputCard(c, newStyle(false))
-			myui.TextInput(c, &value).Width(200).Height(40).Label("参数文本")
+	value := myui.NewSignal("参数")
+	tester := myui.NewTester(func() {
+		myui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			app.inputCard(newStyle(false))
+			myui.TextInput(value).Style(s.Width(200), s.Height(40)).Label("参数文本")
 		})
 	}, 1000, 800)
 	if err := tester.Click("参数文本"); err != nil {

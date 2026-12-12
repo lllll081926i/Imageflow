@@ -164,6 +164,7 @@ func selectStartupTool(app *appui.App, index int) {
 	if index >= 0 && index < len(app.Tools) {
 		app.Active = index
 		app.ShowHome = false
+		app.Sync()
 	}
 }
 

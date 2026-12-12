@@ -8,11 +8,14 @@ package engine
 // script can share one source.
 
 import (
+	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
+	"image/png"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -50,9 +53,12 @@ type IconRequest struct {
 	Padding     int    `json:"padding"`
 	Radius      int    `json:"radius"`
 	Sizes       []int  `json:"sizes"`
-	WithICO     bool   `json:"with_ico"`
-	WithFavicon bool   `json:"with_favicon"`
-	WithSVG     bool   `json:"with_svg"`
+	WithICO      bool   `json:"with_ico"`
+	WithFavicon  bool   `json:"with_favicon"`
+	WithSVG      bool   `json:"with_svg"`
+	WithICNS     bool   `json:"with_icns,omitempty"`
+	WithManifest bool   `json:"with_manifest,omitempty"`
+	FitMode      string `json:"fit_mode,omitempty"` // "cover" (default) or "contain"
 }
 
 // BuildIconSet writes every requested file into OutputDir.
@@ -99,6 +105,11 @@ func BuildIconSet(req IconRequest) Result {
 	}
 	if req.WithFavicon {
 		for _, s := range FaviconSizes {
+			needSizes[s] = true
+		}
+	}
+	if req.WithICNS {
+		for _, s := range []int{16, 32, 64, 128, 256, 512, 1024} {
 			needSizes[s] = true
 		}
 	}
@@ -198,6 +209,25 @@ func BuildIconSet(req IconRequest) Result {
 		}
 		written = append(written, target)
 	}
+	if req.WithICNS {
+		target := filepath.Join(req.OutputDir, "icon.icns")
+		if err := writeIconICNS(resized, target); err != nil {
+			return Fail("WRITE_FAILED", err.Error())
+		}
+		written = append(written, target)
+	}
+	if req.WithManifest {
+		target := filepath.Join(req.OutputDir, "site.webmanifest")
+		var entries []string
+		for _, sz := range sizes {
+			entries = append(entries, fmt.Sprintf(`{"src":"icon-%dx%d.png","sizes":"%dx%d","type":"image/png"}`, sz, sz, sz, sz))
+		}
+		manifest := `{"name":"App","short_name":"App","icons":[` + strings.Join(entries, ",") + `],"display":"standalone"}`
+		if err := writeBytes(target, []byte(manifest)); err != nil {
+			return Fail("WRITE_FAILED", err.Error())
+		}
+		written = append(written, target)
+	}
 
 	out := OK()
 	out.OutputDir = req.OutputDir
@@ -206,6 +236,38 @@ func BuildIconSet(req IconRequest) Result {
 	out.Width = square.Bounds().Dx()
 	out.Height = square.Bounds().Dy()
 	return out
+}
+
+// writeIconICNS writes a pure-Go macOS .icns container using PNG-backed icon types
+// (icp4 16, icp5 32, icp6 64, ic07 128, ic08 256, ic09 512, ic10 1024).
+func writeIconICNS(resized map[int]image.Image, target string) error {
+	types := []struct {
+		size   int
+		fourCC string
+	}{
+		{16, "icp4"}, {32, "icp5"}, {64, "icp6"},
+		{128, "ic07"}, {256, "ic08"}, {512, "ic09"}, {1024, "ic10"},
+	}
+	var body bytes.Buffer
+	for _, entry := range types {
+		img, ok := resized[entry.size]
+		if !ok || img == nil {
+			continue
+		}
+		var pngBuf bytes.Buffer
+		if err := png.Encode(&pngBuf, img); err != nil {
+			return err
+		}
+		chunkLen := uint32(8 + pngBuf.Len())
+		body.WriteString(entry.fourCC)
+		_ = binary.Write(&body, binary.BigEndian, chunkLen)
+		body.Write(pngBuf.Bytes())
+	}
+	var out bytes.Buffer
+	out.WriteString("icns")
+	_ = binary.Write(&out, binary.BigEndian, uint32(8+body.Len()))
+	out.Write(body.Bytes())
+	return writeBytes(target, out.Bytes())
 }
 
 // clampIconSizes keeps only sizes an icon can be, deduplicated and ascending.
@@ -239,17 +301,25 @@ func iconEntries(square image.Image, sizes []int) []image.Image {
 // padding and corner radius.
 func iconSquare(src image.Image, req IconRequest) (image.Image, error) {
 	b := src.Bounds()
-	side := b.Dx()
-	if b.Dy() < side {
-		side = b.Dy()
+	var square image.Image
+	var side int
+	if strings.EqualFold(strings.TrimSpace(req.FitMode), "contain") && b.Dx() != b.Dy() {
+		side = max(b.Dx(), b.Dy())
+		contained := image.NewNRGBA(image.Rect(0, 0, side, side))
+		ox := (side - b.Dx()) / 2
+		oy := (side - b.Dy()) / 2
+		draw.Draw(contained, image.Rect(ox, oy, ox+b.Dx(), oy+b.Dy()), src, b.Min, draw.Src)
+		square = contained
+	} else {
+		side = min(b.Dx(), b.Dy())
+		x0 := b.Min.X + (b.Dx()-side)/2
+		y0 := b.Min.Y + (b.Dy()-side)/2
+		square = imaging.Crop(src, image.Rect(x0, y0, x0+side, y0+side))
 	}
-	x0 := b.Min.X + (b.Dx()-side)/2
-	y0 := b.Min.Y + (b.Dy()-side)/2
-	square := imaging.Crop(src, image.Rect(x0, y0, x0+side, y0+side))
 
 	padding := clampInt(req.Padding, 0, 40)
 	radius := clampInt(req.Radius, 0, 50)
-	if padding == 0 && radius == 0 {
+	if padding == 0 && radius == 0 && strings.TrimSpace(req.Background) == "" {
 		return square, nil
 	}
 

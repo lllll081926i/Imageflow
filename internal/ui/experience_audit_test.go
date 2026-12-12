@@ -78,21 +78,21 @@ func TestAuditAnnotationIgnoresLetterbox(t *testing.T) {
 	if !found {
 		t.Fatal("缺少标注画布")
 	}
-	tester.ClickAt(box.X+2, box.Y+box.H/2)
+	tester.ClickAt(myui.Point{X: box.X + 2, Y: box.Y + box.H/2})
 	tester.Frame()
 	if len(tool.marks) != 0 {
 		t.Fatal("留白区创建了标注")
 	}
-	tester.Press(box.X+box.W/2, box.Y+box.H/2)
-	tester.Move(box.X+box.W-2, box.Y+box.H-2)
-	tester.Release(box.X+box.W-2, box.Y+box.H-2)
+	tester.Press(myui.Point{X: box.X + box.W/2, Y: box.Y + box.H/2}, 0)
+	tester.MoveTo(myui.Point{X: box.X + box.W - 2, Y: box.Y + box.H - 2})
+	tester.Release(myui.Point{X: box.X + box.W - 2, Y: box.Y + box.H - 2})
 	tester.Frame()
 	if len(tool.marks) != 1 || tool.marks[0].X2 > 40 || tool.marks[0].Y2 > 800 {
 		t.Fatalf("图片内绘制或边界限制错误：%+v", tool.marks)
 	}
-	tester.Press(box.X+box.W/2, box.Y+box.H*.8)
-	tester.Move(box.X+box.W/2-3, box.Y+box.H*.2)
-	tester.Release(box.X+box.W/2-3, box.Y+box.H*.2)
+	tester.Press(myui.Point{X: box.X + box.W/2, Y: box.Y + box.H*.8}, 0)
+	tester.MoveTo(myui.Point{X: box.X + box.W/2 - 3, Y: box.Y + box.H*.2})
+	tester.Release(myui.Point{X: box.X + box.W/2 - 3, Y: box.Y + box.H*.2})
 	tester.Frame()
 	if len(tool.marks) != 2 || tool.marks[1].Y2 >= tool.marks[1].Y1 {
 		t.Fatal("反向拖动被误判为单击")
@@ -112,12 +112,12 @@ func TestAuditCollageIgnoresLetterbox(t *testing.T) {
 	if !found {
 		t.Fatal("缺少拼图画布")
 	}
-	tester.ClickAt(box.X+2, box.Y+box.H/2)
+	tester.ClickAt(myui.Point{X: box.X + 2, Y: box.Y + box.H/2})
 	tester.Frame()
 	if len(tool.marks) != 0 || tool.draftMark != nil {
 		t.Fatal("留白区创建了拼图标注")
 	}
-	tester.ClickAt(box.X+box.W/2, box.Y+box.H/2)
+	tester.ClickAt(myui.Point{X: box.X + box.W/2, Y: box.Y + box.H/2})
 	tester.Frame()
 	if len(tool.marks) != 1 {
 		t.Fatal("图片内无法创建拼图标注")
@@ -224,7 +224,7 @@ func TestAuditPDFPasswordIsMasked(t *testing.T) {
 	defer app.CancelStudioWork()
 	useTool(t, app, "转 PDF")
 	tester := myui.NewTester(app.View, 1440, 900)
-	password, found := tester.Access("打开密码")
+	password, found := tester.AccessNamed("打开密码")
 	if !found || !password.Password {
 		t.Fatal("PDF 密码仍以明文显示")
 	}
@@ -265,10 +265,10 @@ func TestAuditReorderInputsByDragging(t *testing.T) {
 			if !found {
 				t.Fatal("找不到拖动目标")
 			}
-			tester.Press(from.X+10, from.Y+10)
-			tester.Move(from.X+22, from.Y+10)
-			tester.Move(to.X+to.W*.75, to.Y+to.H*.75)
-			tester.Release(to.X+to.W*.75, to.Y+to.H*.75)
+			tester.Press(myui.Point{X: from.X + 10, Y: from.Y + 10}, 0)
+			tester.MoveTo(myui.Point{X: from.X + 22, Y: from.Y + 10})
+			tester.MoveTo(myui.Point{X: to.X + to.W*.75, Y: to.Y + to.H*.75})
+			tester.Release(myui.Point{X: to.X + to.W*.75, Y: to.Y + to.H*.75})
 			tester.Frame()
 			rows := app.Session.Snapshot()
 			if rows[0].Path != inputs[1] || rows[2].Path != inputs[0] {
@@ -320,10 +320,10 @@ func TestAuditPagesWithInputsAndScrolledParameters(t *testing.T) {
 				t.Fatal("缺少参数卡")
 			}
 			for range 12 {
-				tester.Scroll(panel.X+panel.W/2, panel.Y+200, 0, 400)
+				tester.Scroll(myui.Point{X: panel.X + panel.W/2, Y: panel.Y + 200}, 0, 400)
 				tester.Frame()
 			}
-			button, found := tester.Access(app.actionLabel())
+			button, found := tester.AccessNamed(app.actionLabel())
 			if !found || button.Offscreen || button.Bounds.Y+button.Bounds.H > 900 {
 				t.Fatal("滚动参数后开始处理按钮不可见")
 			}

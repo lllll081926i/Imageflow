@@ -86,10 +86,10 @@ func BasicEdit(req EditRequest) Result {
 	}
 	opts := codec.SaveOptions{Quality: quality, MetadataSource: req.InputPath}
 	if format == "jpg" || format == "jpeg" {
-		// A JPEG cannot carry the transparent corners a rounded edit produces, so
-		// the requested background is what they get.
-		if strings.TrimSpace(req.Background) != "" {
-			opts.SRGB = true
+		// Composite transparency onto the user's chosen background color before JPEG export
+		// without falsely tagging unconverted wide-gamut pixels as sRGB.
+		if strings.TrimSpace(req.Background) != "" && !imageIsOpaque(img) {
+			img = compositeOnto(img, colorOrDefault(req.Background, color.NRGBA{R: 255, G: 255, B: 255, A: 255}))
 		}
 	}
 	if err := codec.Save(img, target, opts); err != nil {
@@ -187,81 +187,52 @@ func RenderEdit(src image.Image, req EditRequest) (image.Image, error) {
 	return img, nil
 }
 
-// rotateAndCrop rotates and trims empty transparent border rows/columns via inward scan.
+// rotateAndCrop rotates and crops to the largest inscribed rectangle with zero transparent corners.
 func rotateAndCrop(src image.Image, angle float64) image.Image {
+	sb := src.Bounds()
+	sw, sh := float64(sb.Dx()), float64(sb.Dy())
 	rotated := imaging.Rotate(src, angle, color.NRGBA{})
-	nrgba := asNRGBA(rotated)
-	w, h := nrgba.Bounds().Dx(), nrgba.Bounds().Dy()
-	if w <= 0 || h <= 0 {
+	rb := rotated.Bounds()
+	rw, rh := rb.Dx(), rb.Dy()
+	if sw <= 0 || sh <= 0 || rw <= 0 || rh <= 0 {
 		return rotated
 	}
-	minY := 0
-	for minY < h {
-		row := nrgba.Pix[minY*nrgba.Stride:]
-		hit := false
-		for x := 3; x < w*4; x += 4 {
-			if row[x] != 0 {
-				hit = true
-				break
-			}
-		}
-		if hit {
-			break
-		}
-		minY++
+	rad := math.Abs(angle) * math.Pi / 180
+	// Normalize into [0, pi/2] by symmetry.
+	rad = math.Mod(rad, math.Pi)
+	if rad > math.Pi/2 {
+		rad = math.Pi - rad
 	}
-	if minY >= h {
+	sinA, cosA := math.Sin(rad), math.Cos(rad)
+	if sinA < 1e-6 {
 		return rotated
 	}
-	maxY := h - 1
-	for maxY > minY {
-		row := nrgba.Pix[maxY*nrgba.Stride:]
-		hit := false
-		for x := 3; x < w*4; x += 4 {
-			if row[x] != 0 {
-				hit = true
-				break
-			}
-		}
-		if hit {
-			break
-		}
-		maxY--
+	// Exact largest axis-aligned rectangle of same aspect/maximum area inside rotated (sw x sh).
+	longSide, shortSide := sw, sh
+	widthIsLonger := sw >= sh
+	if !widthIsLonger {
+		longSide, shortSide = sh, sw
 	}
-	minX := 0
-	for minX < w {
-		hit := false
-		off := minX*4 + 3
-		for y := minY; y <= maxY; y++ {
-			if nrgba.Pix[y*nrgba.Stride+off] != 0 {
-				hit = true
-				break
-			}
+	var cropW, cropH float64
+	if shortSide <= 2*sinA*cosA*longSide {
+		x := 0.5 * shortSide
+		if widthIsLonger {
+			cropW = x / sinA
+			cropH = x / cosA
+		} else {
+			cropW = x / cosA
+			cropH = x / sinA
 		}
-		if hit {
-			break
-		}
-		minX++
+	} else {
+		cos2A := cosA*cosA - sinA*sinA
+		cropW = (sw*cosA - sh*sinA) / cos2A
+		cropH = (sh*cosA - sw*sinA) / cos2A
 	}
-	maxX := w - 1
-	for maxX > minX {
-		hit := false
-		off := maxX*4 + 3
-		for y := minY; y <= maxY; y++ {
-			if nrgba.Pix[y*nrgba.Stride+off] != 0 {
-				hit = true
-				break
-			}
-		}
-		if hit {
-			break
-		}
-		maxX--
-	}
-	if minX >= maxX || minY >= maxY {
-		return rotated
-	}
-	return imaging.Crop(rotated, image.Rect(minX, minY, maxX+1, maxY+1))
+	cw := clamp(int(math.Floor(cropW)), 1, rw)
+	ch := clamp(int(math.Floor(cropH)), 1, rh)
+	ox := (rw - cw) / 2
+	oy := (rh - ch) / 2
+	return imaging.Crop(rotated, image.Rect(ox, oy, ox+cw, oy+ch))
 }
 
 func addBorder(src image.Image, width int, col color.NRGBA) image.Image {

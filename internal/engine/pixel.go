@@ -42,6 +42,26 @@ type PixelRequest struct {
 	Invert           bool    `json:"invert"`
 	Background       string  `json:"background"`
 	Quality          int     `json:"quality"`
+	// PalettePreset selects an optional hardware palette ("", "gameboy", "pico8", "eink3").
+	PalettePreset string `json:"palette_preset,omitempty"`
+	// ExportScale applies crisp nearest-neighbor integer upscaling (1, 2, 4, 8) after pixelation.
+	ExportScale int `json:"export_scale,omitempty"`
+}
+
+// PixelHardwarePalettes maps hardware preset keys to fixed retro/e-ink color palettes.
+var PixelHardwarePalettes = map[string][]color.NRGBA{
+	"gameboy": {
+		{15, 56, 15, 255}, {48, 98, 48, 255}, {139, 172, 15, 255}, {155, 188, 15, 255},
+	},
+	"pico8": {
+		{0, 0, 0, 255}, {29, 43, 83, 255}, {126, 37, 83, 255}, {0, 135, 81, 255},
+		{171, 82, 54, 255}, {95, 87, 79, 255}, {194, 195, 199, 255}, {255, 241, 232, 255},
+		{255, 0, 77, 255}, {255, 163, 0, 255}, {255, 236, 39, 255}, {0, 228, 54, 255},
+		{41, 173, 255, 255}, {131, 118, 156, 255}, {255, 119, 168, 255}, {255, 204, 170, 255},
+	},
+	"eink3": {
+		{0, 0, 0, 255}, {255, 255, 255, 255}, {204, 32, 32, 255},
+	},
 }
 
 type PixelResult struct {
@@ -112,9 +132,16 @@ func RenderPixelArt(src image.Image, req PixelRequest) (image.Image, int, int, e
 	var scaled *image.NRGBA
 	switch mode {
 	case "contain":
-		base := compositeOnto(src, bg)
+		var base image.Image = src
+		if !imageIsOpaque(src) {
+			base = compositeOnto(src, bg)
+		}
 		containBG := colorOrDefault(req.Background, color.NRGBA{A: 255})
-		scaled = fitImage(base, w, h, "contain", containBG, imaging.Lanczos)
+		filter := imaging.Lanczos
+		if b.Dx() >= w*2 || b.Dy() >= h*2 {
+			filter = imaging.Box
+		}
+		scaled = fitImage(base, w, h, "contain", containBG, filter)
 	case "stretch":
 		scaled = compositeOnto(imaging.Resize(src, w, h, imaging.NearestNeighbor), bg)
 	default:
@@ -129,14 +156,27 @@ func RenderPixelArt(src image.Image, req PixelRequest) (image.Image, int, int, e
 	var out *image.NRGBA
 	var colorsUsed int
 	if req.StrictBlackWhite {
-		out, colorsUsed = strictBW(scaled, ditherMode(req.Dither), clampF(req.Strength, 0, 100)/100, threshold, req.Invert)
-		if req.TrueBitDepth && strings.EqualFold(filepath.Ext(req.OutputPath), ".png") {
+		black := colorOrDefault(req.Black, color.NRGBA{A: 255})
+		white := colorOrDefault(req.White, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+		out, colorsUsed = strictBW(scaled, ditherMode(req.Dither), clampF(req.Strength, 0, 100)/100, threshold, req.Invert, black, white)
+		if req.TrueBitDepth && (req.OutputPath == "" || strings.EqualFold(filepath.Ext(req.OutputPath), ".png")) {
 			depth = 1
 		}
+	} else if fixed, ok := PixelHardwarePalettes[strings.ToLower(strings.TrimSpace(req.PalettePreset))]; ok && len(fixed) >= 2 {
+		out, colorsUsed = quantiseToPalette(scaled, fixed, ditherMode(req.Dither), clampF(req.Strength, 0, 100)/100, req.Invert)
 	} else {
-		levels := clamp(req.Colors, 2, 16)
+		levels := clamp(req.Colors, 2, 64)
 		out, colorsUsed = quantiseTo(scaled, levels, req.Gray, ditherMode(req.Dither),
 			clampF(req.Strength, 0, 100)/100, threshold, req.Invert)
+	}
+	if scale := req.ExportScale; scale > 1 && depth != 1 {
+		if scale > 8 {
+			scale = 8
+		}
+		nw, nh := out.Bounds().Dx()*scale, out.Bounds().Dy()*scale
+		if output.CheckSize(nw, nh) == nil {
+			out = imaging.Resize(out, nw, nh, imaging.NearestNeighbor)
+		}
 	}
 	return out, colorsUsed, depth, nil
 }
@@ -178,7 +218,7 @@ func compositeOnto(src image.Image, bg color.NRGBA) *image.NRGBA {
 	return out
 }
 
-func strictBW(src *image.NRGBA, mode string, strength float64, threshold int, invert bool) (*image.NRGBA, int) {
+func strictBW(src *image.NRGBA, mode string, strength float64, threshold int, invert bool, black, white color.NRGBA) (*image.NRGBA, int) {
 	out, _ := quantiseTo(src, 2, true, mode, strength, threshold, invert)
 	w, h := out.Bounds().Dx(), out.Bounds().Dy()
 	var seenBlack, seenWhite bool
@@ -187,10 +227,10 @@ func strictBW(src *image.NRGBA, mode string, strength float64, threshold int, in
 		for x := 0; x < w; x++ {
 			o := x * 4
 			if row[o] > 127 {
-				row[o+0], row[o+1], row[o+2], row[o+3] = 255, 255, 255, 255
+				row[o+0], row[o+1], row[o+2], row[o+3] = white.R, white.G, white.B, 255
 				seenWhite = true
 			} else {
-				row[o+0], row[o+1], row[o+2], row[o+3] = 0, 0, 0, 255
+				row[o+0], row[o+1], row[o+2], row[o+3] = black.R, black.G, black.B, 255
 				seenBlack = true
 			}
 		}
@@ -203,6 +243,96 @@ func strictBW(src *image.NRGBA, mode string, strength float64, threshold int, in
 		count++
 	}
 	return out, count
+}
+
+func quantiseToPalette(src *image.NRGBA, colors []color.NRGBA, mode string, strength float64, invert bool) (*image.NRGBA, int) {
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	out := image.NewNRGBA(image.Rect(0, 0, w, h))
+	useDiffusion := (mode == DitherFloyd || mode == DitherAtkinson) && strength > 0
+	var ring [3][3][]float64
+	if useDiffusion {
+		for ch := range 3 {
+			for r := range 3 {
+				ring[ch][r] = make([]float64, w+4)
+			}
+		}
+	}
+	hitColors := make([]bool, len(colors))
+	for y := 0; y < h; y++ {
+		sr := src.Pix[y*src.Stride:]
+		dr := out.Pix[y*out.Stride:]
+		r0, r1, r2 := y%3, (y+1)%3, (y+2)%3
+		for x := 0; x < w; x++ {
+			o := x * 4
+			var v [3]float64
+			v[0], v[1], v[2] = float64(sr[o+0]), float64(sr[o+1]), float64(sr[o+2])
+			if useDiffusion {
+				for ch := range 3 {
+					v[ch] = clampF(v[ch]+ring[ch][r0][x]*strength, 0, 255)
+				}
+			} else if mode == DitherBayer && strength > 0 {
+				bias := bayerMatrix[y&3][x&3] * 64 * strength
+				for ch := range 3 {
+					v[ch] = clampF(v[ch]+bias, 0, 255)
+				}
+			}
+			chosen, idx := nearestPixelColor(v, colors)
+			if idx < len(hitColors) {
+				hitColors[idx] = true
+			}
+			q := [3]uint8{chosen.R, chosen.G, chosen.B}
+			outQ := q
+			if invert {
+				outQ[0], outQ[1], outQ[2] = 255-q[0], 255-q[1], 255-q[2]
+			}
+			dr[o+0], dr[o+1], dr[o+2], dr[o+3] = outQ[0], outQ[1], outQ[2], 255
+			if useDiffusion {
+				for ch := range 3 {
+					err := v[ch] - float64(q[ch])
+					if mode == DitherFloyd {
+						if x+1 < w {
+							ring[ch][r0][x+1] += err * (7.0 / 16)
+						}
+						if x > 0 {
+							ring[ch][r1][x-1] += err * (3.0 / 16)
+						}
+						ring[ch][r1][x] += err * (5.0 / 16)
+						if x+1 < w {
+							ring[ch][r1][x+1] += err * (1.0 / 16)
+						}
+					} else {
+						e := err / 8
+						if x+1 < w {
+							ring[ch][r0][x+1] += e
+						}
+						if x+2 < w {
+							ring[ch][r0][x+2] += e
+						}
+						if x > 0 {
+							ring[ch][r1][x-1] += e
+						}
+						ring[ch][r1][x] += e
+						if x+1 < w {
+							ring[ch][r1][x+1] += e
+						}
+						ring[ch][r2][x] += e
+					}
+				}
+			}
+		}
+		if useDiffusion {
+			for ch := range 3 {
+				clear(ring[ch][r0])
+			}
+		}
+	}
+	used := 0
+	for _, h := range hitColors {
+		if h {
+			used++
+		}
+	}
+	return out, used
 }
 
 var bayerMatrix = [4][4]float64{
@@ -234,7 +364,7 @@ func quantiseTo(src *image.NRGBA, levels int, gray bool, mode string, strength f
 			}
 		}
 	}
-	var hitColors [16]bool
+	hitColors := make([]bool, len(colors))
 	var hitGray [256]bool
 	grayCount := 0
 	bayerStep := (255.0 / float64(max(1, levels-1))) * strength
@@ -272,31 +402,28 @@ func quantiseTo(src *image.NRGBA, levels int, gray bool, mode string, strength f
 			var q [3]uint8
 			if gray && levels == 2 {
 				lum := 0.299*v[0] + 0.587*v[1] + 0.114*v[2]
-				white := lum >= float64(threshold)
-				if invert {
-					white = !white
-				}
 				var lv uint8
-				if white {
+				if lum >= float64(threshold) {
 					lv = 255
 				}
 				q = [3]uint8{lv, lv, lv}
-				if !hitGray[lv] {
-					hitGray[lv] = true
+				outLV := lv
+				if invert {
+					outLV = 255 - lv
+				}
+				if !hitGray[outLV] {
+					hitGray[outLV] = true
 					grayCount++
 				}
 			} else if gray {
 				q0 := palette[nearestPaletteIndex(v[0], palette)]
-				q1 := palette[nearestPaletteIndex(v[1], palette)]
-				q2 := palette[nearestPaletteIndex(v[2], palette)]
-				if invert {
-					q0 = 255 - q0
-				}
 				q = [3]uint8{q0, q0, q0}
-				_ = q1
-				_ = q2
-				if !hitGray[q0] {
-					hitGray[q0] = true
+				outQ0 := q0
+				if invert {
+					outQ0 = 255 - q0
+				}
+				if !hitGray[outQ0] {
+					hitGray[outQ0] = true
 					grayCount++
 				}
 			} else {
@@ -305,12 +432,13 @@ func quantiseTo(src *image.NRGBA, levels int, gray bool, mode string, strength f
 					hitColors[idx] = true
 				}
 				q = [3]uint8{chosen.R, chosen.G, chosen.B}
-				if invert {
-					q[0], q[1], q[2] = 255-q[0], 255-q[1], 255-q[2]
-				}
 			}
 
-			dr[o+0], dr[o+1], dr[o+2], dr[o+3] = q[0], q[1], q[2], 255
+			outQ := q
+			if invert {
+				outQ[0], outQ[1], outQ[2] = 255-q[0], 255-q[1], 255-q[2]
+			}
+			dr[o+0], dr[o+1], dr[o+2], dr[o+3] = outQ[0], outQ[1], outQ[2], 255
 			if useDiffusion {
 				for ch := 0; ch < 3; ch++ {
 					err := v[ch] - float64(q[ch])
@@ -389,8 +517,39 @@ func nearestPaletteIndex(v float64, palette []uint8) int {
 func writeOneBitPNG(img image.Image, req PixelRequest, target string) error {
 	black := colorOrDefault(req.Black, color.NRGBA{A: 255})
 	white := colorOrDefault(req.White, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
-	mask := png1bit.FromImage(img, 128, req.Invert, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
-	raw, err := png1bit.Encode(mask, png1bit.Options{ColorType: png1bit.Gray, Black: black, White: white})
+	// strictBW already applied req.Invert; pass invert=false to avoid double inversion.
+	// When custom ink colors are chosen, encode as 1-bit Palette PNG so custom colors survive.
+	isDefaultBW := black.R == 0 && black.G == 0 && black.B == 0 &&
+		white.R == 255 && white.G == 255 && white.B == 255
+	colorType := png1bit.Gray
+	if !isDefaultBW {
+		colorType = png1bit.Palette
+	}
+	// Classify pixels by nearest distance to black vs white ink so arbitrary custom inks encode cleanly.
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	var mask *png1bit.Mask
+	if isDefaultBW {
+		mask = png1bit.FromImage(img, 128, false, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+	} else {
+		mask = png1bit.NewMask(w, h)
+		s := asNRGBA(img)
+		br, bg, bb := int(black.R), int(black.G), int(black.B)
+		wr, wg, wb := int(white.R), int(white.G), int(white.B)
+		for y := range h {
+			row := s.Pix[y*s.Stride:]
+			for x := range w {
+				o := x * 4
+				r, g, bl := int(row[o+0]), int(row[o+1]), int(row[o+2])
+				db := (r-br)*(r-br) + (g-bg)*(g-bg) + (bl-bb)*(bl-bb)
+				dw := (r-wr)*(r-wr) + (g-wg)*(g-wg) + (bl-wb)*(bl-wb)
+				if dw < db {
+					mask.Set(x, y, true)
+				}
+			}
+		}
+	}
+	raw, err := png1bit.Encode(mask, png1bit.Options{ColorType: colorType, Black: black, White: white})
 	if err != nil {
 		return err
 	}

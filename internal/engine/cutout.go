@@ -8,10 +8,111 @@ package engine
 import (
 	"context"
 	"image"
+	"image/color"
+	"image/draw"
 	"os"
+	"strings"
 
+	"github.com/disintegration/imaging"
+
+	"github.com/lllll081926i/imageflow-go/internal/codec"
 	"github.com/lllll081926i/imageflow-go/internal/cutout"
 )
+
+// CutoutStyleOptions configures pure-Go post-cutout styling (background, ID photo framing,
+// auto-trim, sticker outline, and drop shadow) without re-running ONNX inference.
+type CutoutStyleOptions struct {
+	BackgroundMode string // "transparent", "solid", "gradient"
+	BackgroundHex  string
+	BackgroundTo   string
+	IDPhotoPreset  string // "", "1inch" (295x413), "2inch" (413x579), "square" (800x800)
+	AutoTrim       bool
+	OutlineWidth   int
+	OutlineHex     string
+	Shadow         bool
+}
+
+// StyleCutoutImage applies background replacement, auto-trim, sticker outline, shadow, and ID framing.
+func StyleCutoutImage(src image.Image, opts CutoutStyleOptions) *image.NRGBA {
+	if src == nil {
+		return nil
+	}
+	cur := asNRGBA(src)
+	if opts.AutoTrim {
+		cur = asNRGBA(AutoTrimImage(cur, 4))
+	}
+	if opts.OutlineWidth > 0 {
+		outCol := colorOrDefault(opts.OutlineHex, color.NRGBA{255, 255, 255, 255})
+		cur = addStickerOutline(cur, clamp(opts.OutlineWidth, 1, 24), outCol)
+	}
+	if opts.Shadow {
+		b := cur.Bounds()
+		w, h := b.Dx(), b.Dy()
+		pad := clamp(max(w, h)/28, 12, 48)
+		canvas := image.NewNRGBA(image.Rect(0, 0, w+pad*2, h+pad*2))
+		mask := make([]uint8, w*h)
+		for y := range h {
+			row := cur.Pix[y*cur.Stride:]
+			mr := mask[y*w:]
+			for x := range w {
+				mr[x] = row[x*4+3]
+			}
+		}
+		drawAlphaShadow(canvas, mask, w, h, pad, pad+pad/4, max(4, pad/2), 0.30)
+		draw.Draw(canvas, image.Rect(pad, pad, pad+w, pad+h), cur, b.Min, draw.Over)
+		cur = canvas
+	}
+
+	// Optional ID-photo / e-commerce framing dimensions.
+	var targetW, targetH int
+	switch strings.ToLower(strings.TrimSpace(opts.IDPhotoPreset)) {
+	case "1inch":
+		targetW, targetH = 295, 413
+	case "2inch":
+		targetW, targetH = 413, 579
+	case "square":
+		targetW, targetH = 800, 800
+	}
+	if targetW > 0 && targetH > 0 {
+		fitted := imaging.Fit(cur, targetW*90/100, targetH*92/100, imaging.Lanczos)
+		fb := fitted.Bounds()
+		framed := image.NewNRGBA(image.Rect(0, 0, targetW, targetH))
+		ox := (targetW - fb.Dx()) / 2
+		oy := targetH - fb.Dy() // align portrait shoulders flush to bottom
+		if opts.IDPhotoPreset == "square" {
+			oy = (targetH - fb.Dy()) / 2
+		}
+		draw.Draw(framed, image.Rect(ox, oy, ox+fb.Dx(), oy+fb.Dy()), fitted, fb.Min, draw.Over)
+		cur = framed
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(opts.BackgroundMode))
+	if mode == "solid" || mode == "gradient" {
+		b := cur.Bounds()
+		bg := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+		c1 := colorOrDefault(opts.BackgroundHex, color.NRGBA{255, 255, 255, 255})
+		if mode == "gradient" {
+			c2 := colorOrDefault(opts.BackgroundTo, color.NRGBA{67, 142, 219, 255})
+			h := max(1, b.Dy()-1)
+			for y := range b.Dy() {
+				t := float64(y) / float64(h)
+				row := bg.Pix[y*bg.Stride:]
+				r := uint8(float64(c1.R)*(1-t) + float64(c2.R)*t + 0.5)
+				g := uint8(float64(c1.G)*(1-t) + float64(c2.G)*t + 0.5)
+				bl := uint8(float64(c1.B)*(1-t) + float64(c2.B)*t + 0.5)
+				for x := range b.Dx() {
+					o := x * 4
+					row[o+0], row[o+1], row[o+2], row[o+3] = r, g, bl, 255
+				}
+			}
+		} else {
+			fillRect(bg, 0, 0, float64(b.Dx()), float64(b.Dy()), c1)
+		}
+		draw.Draw(bg, bg.Bounds(), cur, b.Min, draw.Over)
+		return bg
+	}
+	return cur
+}
 
 // CutoutRequest 是一次抠图请求。
 type CutoutRequest struct {
@@ -29,8 +130,15 @@ type CutoutRequest struct {
 	Despill float64
 	// Threshold 是蒙版二值化分界，0 表示保留软边。
 	Threshold int
+	// Style 配置纯 Go 换底、证件照尺寸、自动裁边、贴纸白边与投影（可选）。
+	Style CutoutStyleOptions
 	// Preview 为真时不写盘。
 	Preview bool
+}
+
+func (s CutoutStyleOptions) active() bool {
+	return s.AutoTrim || s.OutlineWidth > 0 || s.Shadow || s.IDPhotoPreset != "" ||
+		s.BackgroundMode == "solid" || s.BackgroundMode == "gradient"
 }
 
 // Cutout 执行一次抠图，输出透明 PNG。
@@ -60,6 +168,32 @@ func CutoutContext(ctx context.Context, request CutoutRequest) Result {
 		}
 		return Result{Success: true, Width: result.Image.Bounds().Dx(), Height: result.Image.Bounds().Dy(),
 			Message: cutoutMessage(result.Coverage)}
+	}
+	if request.Style.active() {
+		opened, oerr := codec.OpenSRGB(request.InputPath)
+		if oerr != nil {
+			return Fail("READ_FAILED", oerr.Error())
+		}
+		result, err := cutout.ProcessShared(ctx, request.LibraryPath, request.ModelPath, spec, opened.Image, options)
+		if err != nil {
+			return cutoutFailure(err)
+		}
+		styled := StyleCutoutImage(result.Image, request.Style)
+		if err := codec.Save(styled, request.OutputPath, codec.SaveOptions{Quality: 95, SRGB: true}); err != nil {
+			return Fail("WRITE_FAILED", err.Error())
+		}
+		info, statErr := os.Stat(request.OutputPath)
+		if statErr != nil {
+			return Fail("OUTPUT_FAILED", "结果文件未生成："+statErr.Error())
+		}
+		return Result{
+			Success:    true,
+			OutputPath: request.OutputPath,
+			Width:      styled.Bounds().Dx(),
+			Height:     styled.Bounds().Dy(),
+			OutputSize: info.Size(),
+			Message:    cutoutMessage(result.Coverage),
+		}
 	}
 	result, err := cutout.ProcessFileShared(ctx, request.LibraryPath, request.ModelPath, spec, request.InputPath, request.OutputPath, options)
 	if err != nil {
@@ -92,7 +226,11 @@ func CutoutPreview(ctx context.Context, request CutoutRequest) (image.Image, flo
 	if err != nil {
 		return nil, 0, err
 	}
-	return result.Image, result.Coverage, nil
+	img := result.Image
+	if request.Style.active() {
+		img = StyleCutoutImage(img, request.Style)
+	}
+	return img, result.Coverage, nil
 }
 
 // cutoutFailure 把 cutout 包的分类错误翻译成引擎信封。

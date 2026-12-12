@@ -283,8 +283,15 @@ func renderShapeLayer(layer CanvasLayer, w, h int) image.Image {
 		drawThickLine(patch, 0, float64(h)/2, float64(w), float64(h)/2, strokeWidth, col)
 	default:
 		fillRect(patch, 0, 0, float64(w), float64(h), fill)
+		if layer.Radius > 0 {
+			maskRoundedCorners(patch, float64(layer.Radius), color.NRGBA{})
+		}
 		if strokeWidth > 0 {
-			drawRectOutline(patch, 0, 0, w, h, strokeWidth, stroke)
+			if layer.Radius > 0 {
+				drawRoundedRectOutline(patch, 0, 0, w, h, float64(layer.Radius), strokeWidth, stroke)
+			} else {
+				drawRectOutline(patch, 0, 0, w, h, strokeWidth, stroke)
+			}
 		}
 	}
 	return patch
@@ -293,16 +300,26 @@ func renderShapeLayer(layer CanvasLayer, w, h int) image.Image {
 // applyOpacity multiplies the alpha channel, leaving the straight colour values
 // alone so a translucent layer does not darken as it fades.
 func applyOpacity(src image.Image, k float64) *image.NRGBA {
-	b := src.Bounds()
-	dst := image.NewNRGBA(b)
-	k = clampF(k, 0, 1)
-	for y := b.Min.Y; y < b.Max.Y; y++ {
-		for x := b.Min.X; x < b.Max.X; x++ {
-			c := color.NRGBAModel.Convert(src.At(x, y)).(color.NRGBA)
-			c.A = uint8(float64(c.A)*k + 0.5)
-			dst.SetNRGBA(x, y, c)
-		}
+	s := asNRGBA(src)
+	w, h := s.Bounds().Dx(), s.Bounds().Dy()
+	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	if w <= 0 || h <= 0 {
+		return dst
 	}
+	ki := int(clampF(k, 0, 1)*256 + 0.5)
+	parallelRows(h, w*h, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			sr := s.Pix[y*s.Stride:]
+			dr := dst.Pix[y*dst.Stride:]
+			for x := range w {
+				o := x * 4
+				dr[o+0] = sr[o+0]
+				dr[o+1] = sr[o+1]
+				dr[o+2] = sr[o+2]
+				dr[o+3] = uint8((int(sr[o+3])*ki + 128) >> 8)
+			}
+		}
+	})
 	return dst
 }
 

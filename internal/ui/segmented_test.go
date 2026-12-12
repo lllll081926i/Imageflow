@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 )
 
@@ -16,19 +17,22 @@ import (
 // between.
 func TestSegmentedPillTravels(t *testing.T) {
 	selected := 0
-	view := func(c *myui.Context) {
-		myui.Column(c).Fill().Padding(40).Children(func() {
-			segmented(c, &selected, []string{"一", "二", "三", "四"})
+	scope := &controlScope{}
+	view := func() {
+		defer beginControlScope(scope)()
+		myui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(40)).Children(func() {
+			segmented(&selected, []string{"一", "二", "三", "四"})
 		})
 	}
 	tt := myui.NewTester(view, 600, 200)
 	tt.Frame()
 
 	selected = 3
+	scope.syncAll()
 	tt.Frame()
 	// The spring keeps asking for frames while the pill is on its way; a jump
 	// would leave nothing pending.
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("the selection changed but no frame was requested: the pill jumped")
 	}
 	for i := 0; i < 30; i++ {
@@ -54,16 +58,19 @@ func TestSegmentedReducedMotionLandsAtOnce(t *testing.T) {
 	t.Cleanup(func() { motionReduced = old })
 
 	selected := 0
-	view := func(c *myui.Context) {
-		myui.Column(c).Fill().Padding(40).Children(func() {
-			segmented(c, &selected, []string{"甲", "乙"})
+	scope := &controlScope{}
+	view := func() {
+		defer beginControlScope(scope)()
+		myui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(40)).Children(func() {
+			segmented(&selected, []string{"甲", "乙"})
 		})
 	}
 	tt := myui.NewTester(view, 400, 160)
 	tt.Frame()
 	selected = 1
+	scope.syncAll()
 	tt.Frame()
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Error("reduced motion must not keep animating the pill")
 	}
 	if !tt.HasText("甲") || !tt.HasText("乙") {

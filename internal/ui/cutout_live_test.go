@@ -10,8 +10,8 @@ import (
 
 	myui "github.com/egoist/mygo/ui"
 
-	"github.com/lllll081926i/imageflow-go/internal/cutout"
 	"github.com/lllll081926i/imageflow-go/internal/codec"
+	"github.com/lllll081926i/imageflow-go/internal/cutout"
 )
 
 // cutoutDir 准备一个装着真实组件的模型目录。
@@ -174,9 +174,3 @@ func TestCutoutRunWritesTransparentPNG(t *testing.T) {
 	}
 	_ = tester
 }
-
-
-
-
-
-

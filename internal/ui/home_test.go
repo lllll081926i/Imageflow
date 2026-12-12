@@ -122,7 +122,7 @@ func TestCollapsedRailHasNoSearchOrGroupGaps(t *testing.T) {
 	if !a.railCollapsedAuto() {
 		t.Fatalf("a 900 DIP window should render the collapsed rail")
 	}
-	if _, found := tt.Access("搜索工具"); found {
+	if _, found := tt.AccessNamed("搜索工具"); found {
 		t.Fatal("收起侧栏仍包含搜索按钮")
 	}
 	for index, row := range a.railRows() {

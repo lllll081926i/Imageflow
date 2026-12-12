@@ -8,6 +8,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/disintegration/imaging"
 
@@ -131,7 +132,112 @@ type sampleItem struct {
 	n       int
 }
 
-// medianCut quantizes img using a flat 5-5-5 histogram (zero map allocations).
+type mcBox struct {
+	items  []sampleItem
+	weight int
+	bestCh int
+	score  int
+}
+
+func evalMCBox(items []sampleItem, byWeight bool) mcBox {
+	bx := mcBox{items: items, score: -1}
+	if len(items) < 2 {
+		return bx
+	}
+	loR, loG, loB := uint8(255), uint8(255), uint8(255)
+	hiR, hiG, hiB := uint8(0), uint8(0), uint8(0)
+	weight := 0
+	for _, it := range items {
+		weight += it.n
+		if it.r < loR {
+			loR = it.r
+		}
+		if it.r > hiR {
+			hiR = it.r
+		}
+		if it.g < loG {
+			loG = it.g
+		}
+		if it.g > hiG {
+			hiG = it.g
+		}
+		if it.b < loB {
+			loB = it.b
+		}
+		if it.b > hiB {
+			hiB = it.b
+		}
+	}
+	bx.weight = weight
+	spans := [3]int{int(hiR) - int(loR), int(hiG) - int(loG), int(hiB) - int(loB)}
+	bestCh, bestScore := 0, -1
+	for k := 0; k < 3; k++ {
+		sc := spans[k]
+		if byWeight {
+			sc *= weight
+		}
+		if sc > bestScore {
+			bestScore, bestCh = sc, k
+		}
+	}
+	bx.bestCh = bestCh
+	bx.score = bestScore
+	return bx
+}
+
+// sortMCBoxBy5Bit uses a 32-bucket counting sort (O(N), zero reflection, zero alloc).
+func sortMCBoxBy5Bit(items []sampleItem, scratch []sampleItem, ch int) {
+	var counts [32]int
+	switch ch {
+	case 0:
+		for _, it := range items {
+			counts[it.r>>3]++
+		}
+	case 1:
+		for _, it := range items {
+			counts[it.g>>3]++
+		}
+	default:
+		for _, it := range items {
+			counts[it.b>>3]++
+		}
+	}
+	var offsets [32]int
+	acc := 0
+	for i := range 32 {
+		offsets[i] = acc
+		acc += counts[i]
+	}
+	switch ch {
+	case 0:
+		for _, it := range items {
+			b := it.r >> 3
+			scratch[offsets[b]] = it
+			offsets[b]++
+		}
+	case 1:
+		for _, it := range items {
+			b := it.g >> 3
+			scratch[offsets[b]] = it
+			offsets[b]++
+		}
+	default:
+		for _, it := range items {
+			b := it.b >> 3
+			scratch[offsets[b]] = it
+			offsets[b]++
+		}
+	}
+	copy(items, scratch[:len(items)])
+}
+
+var (
+	mcHistPool = sync.Pool{New: func() any { return new([32768]uint32) }}
+	mcBufPool  = sync.Pool{New: func() any { s := make([]sampleItem, 0, 1024); return &s }}
+)
+
+// medianCut quantizes img using a pooled 5-5-5 histogram, cached box bounds,
+// and O(N) 32-bucket counting sort (zero reflection, minimal allocations).
 func medianCut(img image.Image, maxColors, stride int, alphaCutoff uint8, byWeight bool) ([]color.NRGBA, []int) {
 	src := asNRGBA(img)
 	w, h := src.Bounds().Dx(), src.Bounds().Dy()
@@ -141,7 +247,8 @@ func medianCut(img image.Image, maxColors, stride int, alphaCutoff uint8, byWeig
 	if stride <= 0 {
 		stride = max(1, int(math.Ceil(math.Sqrt(float64(w*h)/65536))))
 	}
-	var counts [32768]uint32
+	counts := mcHistPool.Get().(*[32768]uint32)
+	clear(counts[:])
 	for y := 0; y < h; y += stride {
 		row := src.Pix[y*src.Stride:]
 		for x := 0; x < w; x += stride {
@@ -153,7 +260,8 @@ func medianCut(img image.Image, maxColors, stride int, alphaCutoff uint8, byWeig
 			counts[key]++
 		}
 	}
-	all := make([]sampleItem, 0, 512)
+	allPtr := mcBufPool.Get().(*[]sampleItem)
+	all := (*allPtr)[:0]
 	for key, n := range counts {
 		if n == 0 {
 			continue
@@ -165,90 +273,55 @@ func medianCut(img image.Image, maxColors, stride int, alphaCutoff uint8, byWeig
 			n: int(n),
 		})
 	}
+	mcHistPool.Put(counts)
 	if len(all) == 0 {
+		*allPtr = all[:0]
+		mcBufPool.Put(allPtr)
 		return nil, nil
 	}
-	boxes := [][]sampleItem{all}
+	scratchPtr := mcBufPool.Get().(*[]sampleItem)
+	scratch := *scratchPtr
+	if cap(scratch) < len(all) {
+		scratch = make([]sampleItem, len(all))
+	} else {
+		scratch = scratch[:len(all)]
+	}
+
+	boxes := make([]mcBox, 1, maxColors)
+	boxes[0] = evalMCBox(all, byWeight)
 	for len(boxes) < maxColors {
-		best, bestChannel, bestScore := -1, 0, -1
-		for i, bx := range boxes {
-			if len(bx) < 2 {
-				continue
-			}
-			var lo = [3]uint8{255, 255, 255}
-			var hi = [3]uint8{0, 0, 0}
-			weight := 0
-			for _, it := range bx {
-				weight += it.n
-				if it.r < lo[0] {
-					lo[0] = it.r
-				}
-				if it.r > hi[0] {
-					hi[0] = it.r
-				}
-				if it.g < lo[1] {
-					lo[1] = it.g
-				}
-				if it.g > hi[1] {
-					hi[1] = it.g
-				}
-				if it.b < lo[2] {
-					lo[2] = it.b
-				}
-				if it.b > hi[2] {
-					hi[2] = it.b
-				}
-			}
-			for k := 0; k < 3; k++ {
-				span := int(hi[k]) - int(lo[k])
-				score := span
-				if byWeight {
-					score = span * weight
-				}
-				if score > bestScore {
-					bestScore, best, bestChannel = score, i, k
-				}
+		best, bestScore := -1, -1
+		for i := range boxes {
+			if boxes[i].score > bestScore {
+				bestScore, best = boxes[i].score, i
 			}
 		}
 		if best < 0 {
 			break
 		}
 		bx := boxes[best]
-		ch := bestChannel
-		sort.SliceStable(bx, func(i, j int) bool {
-			switch ch {
-			case 0:
-				return bx[i].r < bx[j].r
-			case 1:
-				return bx[i].g < bx[j].g
-			default:
-				return bx[i].b < bx[j].b
-			}
-		})
-		total := 0
-		for _, it := range bx {
-			total += it.n
-		}
+		sortMCBoxBy5Bit(bx.items, scratch, bx.bestCh)
+		total := bx.weight
 		acc := 0
-		split := len(bx) / 2
-		for i, it := range bx {
+		split := len(bx.items) / 2
+		for i, it := range bx.items {
 			acc += it.n
 			if acc*2 >= total {
 				split = i + 1
 				break
 			}
 		}
-		if split <= 0 || split >= len(bx) {
-			split = len(bx) / 2
+		if split <= 0 || split >= len(bx.items) {
+			split = len(bx.items) / 2
 		}
-		boxes[best] = bx[:split]
-		boxes = append(boxes, bx[split:])
+		boxes[best] = evalMCBox(bx.items[:split], byWeight)
+		boxes = append(boxes, evalMCBox(bx.items[split:], byWeight))
 	}
 	pal := make([]color.NRGBA, 0, len(boxes))
 	weights := make([]int, 0, len(boxes))
 	for _, bx := range boxes {
 		var r, g, bl, n int
-		for _, it := range bx {
+		for _, it := range bx.items {
 			r += int(it.r) * it.n
 			g += int(it.g) * it.n
 			bl += int(it.b) * it.n
@@ -259,6 +332,10 @@ func medianCut(img image.Image, maxColors, stride int, alphaCutoff uint8, byWeig
 			weights = append(weights, n)
 		}
 	}
+	*allPtr = all[:0]
+	mcBufPool.Put(allPtr)
+	*scratchPtr = scratch[:0]
+	mcBufPool.Put(scratchPtr)
 	return pal, weights
 }
 

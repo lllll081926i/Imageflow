@@ -18,7 +18,7 @@ func TestCollagePageRendersEmpty(t *testing.T) {
 			t.Errorf("%q missing from the empty collage page: %v", want, tt.Texts())
 		}
 	}
-	if _, found := tt.Access("拖放区"); !found || !tt.HasText(workflowFor(a.ActiveTool()).input) {
+	if _, found := tt.AccessNamed("拖放区"); !found || !tt.HasText(workflowFor(a.ActiveTool()).input) {
 		t.Error("an empty list must still offer the drop target")
 	}
 	dumpImage(t, tt.Image(), "collage-empty")

@@ -18,7 +18,7 @@ if (Test-Path $registry) {
     throw '临时机器已有同名安装，拒绝覆盖。'
 }
 $install = Join-Path $root 'installed'
-$fixture = Join-Path (Get-Location) 'docs/Go_Image_Toolbox_Full_Delivery_v2.0/assets/fixtures/screenshot_text_1600x900.png'
+$fixture = Join-Path (Get-Location) 'resources/icon.png'
 
 function Invoke-Installer([string]$File, [string[]]$Arguments) {
     $process = Start-Process -FilePath $File -ArgumentList $Arguments -WindowStyle Hidden -PassThru

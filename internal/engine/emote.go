@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/disintegration/imaging"
+
 	"github.com/lllll081926i/imageflow-go/internal/codec"
 )
 
@@ -25,6 +27,7 @@ const (
 	EmoteTopBottom = "top_bottom"
 	EmoteCenter    = "center"
 	EmoteBubble    = "bubble"
+	EmoteTopBar    = "topbar"
 )
 
 // EmoteRequest is one sticker render.
@@ -43,8 +46,12 @@ type EmoteRequest struct {
 	Stroke      int    `json:"stroke"`
 	StrokeColor string `json:"stroke_color"`
 	Shadow      bool   `json:"shadow"`
-	// BubbleColor fills the dialogue bubble template.
+	// BubbleColor fills the dialogue bubble template or top caption bar.
 	BubbleColor string `json:"bubble_color"`
+	// StickerBorder adds a die-cut white outline around transparent subjects (0 = off).
+	StickerBorder int `json:"sticker_border,omitempty"`
+	// MaxSide resizes the emote to fit platform sticker budgets (e.g. WeChat 240, Telegram 512).
+	MaxSide int `json:"max_side,omitempty"`
 
 	// FrameStart and FrameEnd limit the caption to a frame range of an animation.
 	// A zero range means every frame.
@@ -61,9 +68,19 @@ func RenderEmote(img image.Image, req EmoteRequest) (image.Image, error) {
 	if img == nil {
 		return nil, fmt.Errorf("缺少输入图像")
 	}
-	b := img.Bounds()
+	working := img
+	if req.MaxSide > 0 {
+		wb := working.Bounds()
+		if wb.Dx() > req.MaxSide || wb.Dy() > req.MaxSide {
+			working = imaging.Fit(working, req.MaxSide, req.MaxSide, imaging.Lanczos)
+		}
+	}
+	b := working.Bounds()
 	canvas := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
-	draw.Draw(canvas, canvas.Bounds(), img, b.Min, draw.Src)
+	draw.Draw(canvas, canvas.Bounds(), working, b.Min, draw.Src)
+	if req.StickerBorder > 0 {
+		canvas = addStickerOutline(canvas, clampInt(req.StickerBorder, 1, 32), color.NRGBA{255, 255, 255, 255})
+	}
 	return renderEmoteInto(canvas, req)
 }
 
@@ -83,6 +100,8 @@ func renderEmoteInto(canvas *image.NRGBA, req EmoteRequest) (image.Image, error)
 	}
 
 	switch strings.ToLower(strings.TrimSpace(req.Template)) {
+	case EmoteTopBar:
+		return renderTopBarEmote(canvas, req, size)
 	case EmoteBubble:
 		if err := drawBubble(canvas, req); err != nil {
 			return nil, err
@@ -102,8 +121,119 @@ func renderEmoteInto(canvas *image.NRGBA, req EmoteRequest) (image.Image, error)
 	return canvas, nil
 }
 
-// drawCaption paints one line block at the top or the bottom edge, in caps, the
-// way a meme is usually captioned.
+// renderTopBarEmote adds a classic white (or custom) social caption header above the picture.
+func renderTopBarEmote(canvas *image.NRGBA, req EmoteRequest, size int) (*image.NRGBA, error) {
+	text := strings.TrimSpace(req.TopText)
+	if text == "" {
+		text = strings.TrimSpace(req.CenterText)
+	}
+	if text == "" {
+		return canvas, nil
+	}
+	b := canvas.Bounds()
+	face, err := FontFace(req.Font, size, 72, true)
+	if err != nil {
+		return nil, err
+	}
+	lines := WrapText(text, face, float32(b.Dx())*0.90)
+	lineH := float32(float64(size) * 1.32)
+	padY := max(14, size/2)
+	barH := int(float32(len(lines))*lineH) + padY*2
+	out := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()+barH))
+	barCol := colorOrDefault(req.BubbleColor, color.NRGBA{255, 255, 255, 255})
+	fillRect(out, 0, 0, float64(b.Dx()), float64(barH), barCol)
+	draw.Draw(out, image.Rect(0, barH, b.Dx(), b.Dy()+barH), canvas, b.Min, draw.Src)
+	txtCol := color.NRGBA{17, 24, 39, 255}
+	if luma8(barCol.R, barCol.G, barCol.B) < 128 {
+		txtCol = color.NRGBA{245, 245, 247, 255}
+	}
+	opts := TextOptions{Family: req.Font, Size: size, Color: txtCol, Bold: true}
+	for i, line := range lines {
+		w := MeasureText(line, face)
+		x := (float32(b.Dx()) - w) / 2
+		y := float32(padY) + float32(i)*lineH + float32(size)*0.9
+		if _, err := DrawText(out, line, x, y, opts); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// addStickerOutline dilates the alpha silhouette to draw a crisp die-cut sticker outline.
+func addStickerOutline(src *image.NRGBA, radius int, outline color.NRGBA) *image.NRGBA {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	pad := radius + 2
+	nw, nh := w+pad*2, h+pad*2
+	out := image.NewNRGBA(image.Rect(0, 0, nw, nh))
+	// Extract alpha mask padded into out coordinates.
+	alpha := make([]uint8, nw*nh)
+	for y := range h {
+		sr := src.Pix[y*src.Stride:]
+		ar := alpha[(y+pad)*nw+pad:]
+		for x := range w {
+			ar[x] = sr[x*4+3]
+		}
+	}
+	// Fast circular dilation via separable max-filter + smooth edge feather.
+	dilH := make([]uint8, nw*nh)
+	parallelRows(nh, nw*nh, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			sRow := alpha[y*nw:]
+			dRow := dilH[y*nw:]
+			for x := range nw {
+				mx := uint8(0)
+				x0, x1 := max(0, x-radius), min(nw-1, x+radius)
+				for xx := x0; xx <= x1; xx++ {
+					if sRow[xx] > mx {
+						mx = sRow[xx]
+						if mx == 255 {
+							break
+						}
+					}
+				}
+				dRow[x] = mx
+			}
+		}
+	})
+	dil := make([]uint8, nw*nh)
+	parallelRows(nh, nw*nh, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			dRow := dil[y*nw:]
+			yLo, yHi := max(0, y-radius), min(nh-1, y+radius)
+			for x := range nw {
+				mx := uint8(0)
+				for yy := yLo; yy <= yHi; yy++ {
+					if v := dilH[yy*nw+x]; v > mx {
+						mx = v
+						if mx == 255 {
+							break
+						}
+					}
+				}
+				dRow[x] = mx
+			}
+		}
+	})
+	// Soften outline edge slightly by 1px box blur for crisp anti-aliased silhouette.
+	dil = alphaBoxBlur(dil, nw, nh, 1)
+	parallelRows(nh, nw*nh, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			dr := out.Pix[y*out.Stride:]
+			ar := dil[y*nw:]
+			for x := range nw {
+				if a := ar[x]; a > 0 {
+					o := x * 4
+					dr[o+0], dr[o+1], dr[o+2], dr[o+3] = outline.R, outline.G, outline.B, a
+				}
+			}
+		}
+	})
+	draw.Draw(out, image.Rect(pad, pad, pad+w, pad+h), src, b.Min, draw.Over)
+	return out
+}
+
+// drawCaption paints one line block at the top or the bottom edge.
 func drawCaption(canvas *image.NRGBA, text string, opts TextOptions, size int, top bool) error {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -114,7 +244,7 @@ func drawCaption(canvas *image.NRGBA, text string, opts TextOptions, size int, t
 		return err
 	}
 	b := canvas.Bounds()
-	lines := WrapText(strings.ToUpper(text), face, float32(b.Dx())*0.92)
+	lines := WrapText(text, face, float32(b.Dx())*0.92)
 	lineHeight := float32(float64(size) * 1.25)
 	blockH := float32(len(lines)) * lineHeight
 	var y float32
@@ -292,20 +422,73 @@ func emoteAnimation(ctx context.Context, anim *Animation, req EmoteRequest) Resu
 	if start >= end {
 		return Fail("EMOTE_BAD_RANGE", fmt.Sprintf("帧范围无效：%d–%d（共 %d 帧）", start, end, len(anim.Frames)))
 	}
-	// Render the static caption overlay once and composite it across [start, end) in parallel.
-	overlay := image.NewNRGBA(image.Rect(0, 0, anim.Width, anim.Height))
-	if _, err := renderEmoteInto(overlay, req); err != nil {
-		return Fail("EMOTE_FAILED", err.Error())
-	}
-	parallelFrames(end-start, func(idx int) {
-		if ctx.Err() != nil {
-			return
+	// Apply optional sticker outline & platform max-side scaling to every frame first.
+	if req.StickerBorder > 0 || req.MaxSide > 0 {
+		outlineCol := colorOrDefault(req.StrokeColor, color.NRGBA{255, 255, 255, 255})
+		if strings.TrimSpace(req.StrokeColor) == "" {
+			outlineCol = color.NRGBA{255, 255, 255, 255}
 		}
-		i := start + idx
-		frameCanvas := cloneNRGBA(anim.Frames[i].Image)
-		draw.Draw(frameCanvas, frameCanvas.Bounds(), overlay, image.Point{}, draw.Over)
-		anim.Frames[i].Image = frameCanvas
-	})
+		parallelFrames(len(anim.Frames), func(i int) {
+			if ctx.Err() != nil {
+				return
+			}
+			f := cloneNRGBA(anim.Frames[i].Image)
+			if req.StickerBorder > 0 {
+				f = addStickerOutline(f, clamp(req.StickerBorder, 1, 24), outlineCol)
+			}
+			if req.MaxSide > 0 {
+				fb := f.Bounds()
+				if max(fb.Dx(), fb.Dy()) > req.MaxSide {
+					f = asNRGBA(imaging.Fit(f, req.MaxSide, req.MaxSide, imaging.Lanczos))
+				}
+			}
+			anim.Frames[i].Image = f
+		})
+		if len(anim.Frames) > 0 {
+			fb := anim.Frames[0].Image.Bounds()
+			anim.Width, anim.Height = fb.Dx(), fb.Dy()
+		}
+	}
+	// Render the static caption overlay once and composite it across [start, end) in parallel.
+	if req.Template == EmoteTopBar {
+		probe := image.NewNRGBA(image.Rect(0, 0, anim.Width, anim.Height))
+		withBar, err := renderEmoteInto(probe, req)
+		if err != nil {
+			return Fail("EMOTE_FAILED", err.Error())
+		}
+		barH := withBar.Bounds().Dy() - anim.Height
+		if barH > 0 {
+			barCol := colorOrDefault(req.BubbleColor, color.NRGBA{255, 255, 255, 255})
+			parallelFrames(len(anim.Frames), func(i int) {
+				if ctx.Err() != nil {
+					return
+				}
+				fc := image.NewNRGBA(image.Rect(0, 0, anim.Width, anim.Height+barH))
+				if i >= start && i < end {
+					draw.Draw(fc, image.Rect(0, 0, anim.Width, barH), withBar, image.Point{}, draw.Src)
+				} else {
+					fillRect(fc, 0, 0, float64(anim.Width), float64(barH), barCol)
+				}
+				draw.Draw(fc, image.Rect(0, barH, anim.Width, anim.Height+barH), anim.Frames[i].Image, anim.Frames[i].Image.Bounds().Min, draw.Src)
+				anim.Frames[i].Image = fc
+			})
+			anim.Height += barH
+		}
+	} else {
+		overlay := image.NewNRGBA(image.Rect(0, 0, anim.Width, anim.Height))
+		if _, err := renderEmoteInto(overlay, req); err != nil {
+			return Fail("EMOTE_FAILED", err.Error())
+		}
+		parallelFrames(end-start, func(idx int) {
+			if ctx.Err() != nil {
+				return
+			}
+			i := start + idx
+			frameCanvas := cloneNRGBA(anim.Frames[i].Image)
+			draw.Draw(frameCanvas, frameCanvas.Bounds(), overlay, image.Point{}, draw.Over)
+			anim.Frames[i].Image = frameCanvas
+		})
+	}
 	if ctx.Err() != nil {
 		return Fail("CANCELLED", "已取消")
 	}

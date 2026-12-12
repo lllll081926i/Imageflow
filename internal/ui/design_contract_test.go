@@ -10,11 +10,12 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lllll081926i/imageflow-go/internal/settings"
 )
 
-func srgbLuminance(c myui.Color) float64 {
+func srgbLuminance(c s.Color) float64 {
 	ch := func(v uint8) float64 {
 		x := float64(v) / 255.0
 		if x <= 0.04045 {
@@ -25,7 +26,7 @@ func srgbLuminance(c myui.Color) float64 {
 	return 0.2126*ch(c.R) + 0.7152*ch(c.G) + 0.0722*ch(c.B)
 }
 
-func contrastRatio(a, b myui.Color) float64 {
+func contrastRatio(a, b s.Color) float64 {
 	la, lb := srgbLuminance(a), srgbLuminance(b)
 	if la < lb {
 		la, lb = lb, la
@@ -34,7 +35,7 @@ func contrastRatio(a, b myui.Color) float64 {
 }
 
 func TestStyleTokenHierarchyAndContrast(t *testing.T) {
-	white := myui.RGB(255, 255, 255)
+	white := s.RGB(255, 255, 255)
 	for _, dark := range []bool{false, true} {
 		st := newStyle(dark)
 		if !(st.RadiusCard > st.RadiusPanel && st.RadiusPanel > st.RadiusControl && st.RadiusControl > st.RadiusPill) {
@@ -53,7 +54,7 @@ func TestStyleTokenHierarchyAndContrast(t *testing.T) {
 			if got := contrastRatio(st.BrandText, st.Card); got < 4.5 {
 				t.Fatalf("dark BrandText contrast %.2f < 4.5", got)
 			}
-			for name, col := range map[string]myui.Color{
+			for name, col := range map[string]s.Color{
 				"Shell": st.Shell, "Sidebar": st.Sidebar, "Card": st.Card, "Section": st.Section, "Recessed": st.Recessed,
 			} {
 				if col.R > 250 || col.G > 250 || col.B > 250 {
@@ -70,7 +71,7 @@ func TestFeatureTintsDistinctAndNonFallback(t *testing.T) {
 		st := newStyle(dark)
 		for i := range app.Tools {
 			tint := featureTint(i, st)
-			if tint == (myui.Color{}) || tint == st.Brand {
+			if tint == (s.Color{}) || tint == st.Brand {
 				t.Fatalf("dark=%v tool %d missing explicit featureTint", dark, i)
 			}
 		}
@@ -101,8 +102,21 @@ func TestUICopyConciseAndFormal(t *testing.T) {
 }
 
 func TestMyGoStructAndMotionContracts(t *testing.T) {
-	if instantTransition.Duration != -1 {
-		t.Fatalf("instantTransition.Duration = %v, want -1", instantTransition.Duration)
+	for _, entry := range []struct {
+		name string
+		anim myui.Animation
+	}{
+		{"pressPose", pressPose},
+		{"hoverPose", hoverPose},
+		{"snappySpring", snappySpring},
+		{"smoothCurve", smoothCurve},
+		{"controlCurve", controlCurve},
+		{"shellCurve", shellCurve},
+		{"pageSwapCurve", pageSwapCurve},
+	} {
+		if entry.anim.Duration < 0 || entry.anim.Spring.Duration < 0 {
+			t.Fatalf("%s has negative duration: %+v", entry.name, entry.anim)
+		}
 	}
 	entries, err := os.ReadDir(".")
 	if err != nil {
@@ -127,13 +141,8 @@ func TestMyGoStructAndMotionContracts(t *testing.T) {
 				return true
 			}
 			for _, field := range st.Fields.List {
-				switch expr := field.Type.(type) {
-				case *ast.SelectorExpr:
-					if id, ok := expr.X.(*ast.Ident); ok && id.Name == "myui" && expr.Sel.Name == "Element" {
-						t.Errorf("%s struct %s stores myui.Element", e.Name(), ts.Name.Name)
-					}
-				case *ast.StarExpr:
-					if sel, ok := expr.X.(*ast.SelectorExpr); ok {
+				if star, ok := field.Type.(*ast.StarExpr); ok {
+					if sel, ok := star.X.(*ast.SelectorExpr); ok {
 						if id, ok := sel.X.(*ast.Ident); ok && id.Name == "myui" && sel.Sel.Name == "Context" {
 							t.Errorf("%s struct %s stores *myui.Context", e.Name(), ts.Name.Name)
 						}
@@ -142,6 +151,32 @@ func TestMyGoStructAndMotionContracts(t *testing.T) {
 			}
 			return true
 		})
+	}
+}
+
+func TestReactivityLeaksEmpty(t *testing.T) {
+	a := newTestApp(t)
+	defer a.CancelStudioWork()
+	seedInputs(t, a, 2)
+	tt := myui.NewTester(a.View, 1440, 900)
+	tt.Frame()
+	a.openTool(a.toolIndex(ToolResize))
+	a.Sync()
+	tt.Frame()
+	a.ShowSettings = true
+	a.Sync()
+	tt.Frame()
+	a.ShowSettings = false
+	a.Sync()
+	tt.Frame()
+	if got := tt.Untracked(); len(got) > 0 {
+		t.Fatalf("untracked signal reads: %v", got)
+	}
+	if got := tt.StaticEffects(); len(got) > 0 {
+		t.Fatalf("static effects: %v", got)
+	}
+	if got := tt.OwnedWrites(); len(got) > 0 {
+		t.Fatalf("owned writes: %v", got)
 	}
 }
 

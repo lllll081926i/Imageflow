@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo"
+	mygostyle "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 
@@ -21,18 +22,35 @@ import (
 
 // settingsSection is one grouped block. The icon plate and title stay on their
 // own row, so controls scan as a form rather than as an undifferentiated list.
-func settingsSection(c *myui.Context, st style, icon *myui.SVG, title string, body func()) myui.Element {
-	card := myui.Column(c).FillWidth().Gap(9).Padding(12, 14, 12, 14).
-		Radius(st.RadiusPanel).Border(1, st.Divider).Background(st.Card).
-		Label(title + "分组")
+func settingsSection(st style, icon *myui.SVG, title string, body func()) myui.Element {
+	card := myui.Column().Style(
+		mygostyle.Width(mygostyle.Fill),
+		mygostyle.Gap(9),
+		mygostyle.Padding(12, 14, 12, 14),
+		mygostyle.Radius(st.RadiusPanel),
+		mygostyle.BorderWidth(1),
+		mygostyle.BorderColor(st.Divider),
+		mygostyle.Background(st.Card),
+		motionAttr(springCardMotionAttr),
+		mygostyle.Hover(
+			mygostyle.BorderColor(st.BrandSoft),
+			mygostyle.Shadow(mygostyle.BoxShadow{X: 0, Y: 4, Blur: 12, Spread: 0, Color: st.CardShadow}),
+		),
+	).Group().Label(title + "分组")
 	card.Children(func() {
-		myui.Row(c).FillWidth().AlignItems(myui.Center).Gap(9).Children(func() {
-			myui.Row(c).Size(28, 28).Radius(st.RadiusPill).
-				Justify(myui.Center).AlignItems(myui.Center).
-				Background(st.BrandSoft).Children(func() {
-				myui.Icon(c, icon).Width(14).Height(14).TextColor(st.Brand)
+		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Align(mygostyle.Center), mygostyle.Gap(9)).Children(func() {
+			myui.Row().Style(
+				mygostyle.Width(28), mygostyle.Height(28),
+				mygostyle.Radius(st.RadiusPill), mygostyle.Justify(mygostyle.Center), mygostyle.Align(mygostyle.Center),
+				mygostyle.Background(st.BrandSoft),
+				motionAttr(mygostyle.Of(
+					myui.Animate(&myui.Transition{Animation: elasticSpring, Pose: true, Colors: true}),
+					mygostyle.GroupHover(mygostyle.Scale(1.08)),
+				)),
+			).Children(func() {
+				myui.Icon(icon).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(st.Brand))
 			})
-			myui.Text(c, title).FontSize(13.5).FontWeight(600).TextColor(st.Text)
+			myui.Text(title).Style(mygostyle.FontSize(13.5), mygostyle.FontWeight(600), mygostyle.TextColor(st.Text))
 		})
 		body()
 	})
@@ -41,230 +59,294 @@ func settingsSection(c *myui.Context, st style, icon *myui.SVG, title string, bo
 
 // settingsPage is the whole settings view: a header, the sections, and the
 // action bar. It fills the same region the tool pages do.
-func (a *App) settingsPage(c *myui.Context, st style) {
+func (a *App) settingsPage(st style) {
+	a.ensureSignals()
+	c := myui.Current()
 	s := &a.Settings
-	width, _ := c.Size()
-	wide := width >= 1200
-	compact := width > 0 && width < 1080
-	pagePadding := float32(14)
-	if compact {
-		pagePadding = 12
+	sizeReader := c.Size()
+	wideMemo := myui.NewMemo(func() bool { return sizeReader.Get().Width >= 1200 })
+	compactMemo := myui.NewMemo(func() bool {
+		w := sizeReader.Get().Width
+		return w > 0 && w < 1080
+	})
+	pagePadFn := func() float32 {
+		if compactMemo.Get() {
+			return 12
+		}
+		return 14
 	}
+	restoreRev := myui.NewSignal(0)
 
-	card := myui.Column(c).Grow(1).FillHeight().Radius(st.RadiusCard).
-		Background(st.Card).Border(1, st.Divider).
-		Shadow(0, 2, 12, 0, myui.RGBA(0, 0, 0, 0.04)).Clip().Label("设置卡")
+	card := myui.Column().Style(
+		mygostyle.Grow(1),
+		mygostyle.Height(mygostyle.Fill),
+		mygostyle.Radius(st.RadiusCard),
+		mygostyle.Background(st.Card),
+		mygostyle.BorderWidth(1),
+		mygostyle.BorderColor(st.Divider),
+		mygostyle.Shadow(mygostyle.BoxShadow{X: 0, Y: 2, Blur: 12, Spread: 0, Color: mygostyle.RGBA(0, 0, 0, 0.04)}),
+		mygostyle.Overflow(mygostyle.Clip),
+	).Label("设置卡")
 	card.Children(func() {
-		myui.Row(c).FillWidth().Height(54).PaddingX(pagePadding).Gap(10).
-			AlignItems(myui.Center).Children(func() {
-			myui.Row(c).Size(32, 32).Radius(st.RadiusControl).
-				Justify(myui.Center).AlignItems(myui.Center).
-				Background(st.BrandSoft).Children(func() {
-				myui.Icon(c, lucide.Settings()).Width(16).Height(16).
-					TextColor(st.Brand)
-			})
-			myui.Column(c).Gap(1).Children(func() {
-				myui.Text(c, "全局设置").FontSize(15.5).FontWeight(600).TextColor(st.Text)
-			})
-			myui.Spacer(c).Grow(1)
-		})
-		myui.Row(c).FillWidth().Height(1).Background(st.DividerTop)
-
-		myui.Scroll(c).FillWidth().Grow(1).Children(func() {
-			content := myui.Column(c).FillWidth().Padding(pagePadding).Gap(10)
-			content.Children(func() {
-				if wide {
-					// Independent columns keep unrelated groups from forcing one another
-					// downwards, while stretching their bottom cards so both columns align.
-					myui.Grid(c).FillWidth().Columns(2).Gap(12).AlignItems(myui.Stretch).Children(func() {
-						myui.Column(c).FillWidth().FillHeight().Gap(10).Label("输出设置").Children(func() {
-							a.settingsNaming(c, st, s)
-							a.settingsOutput(c, st, s)
-							a.cacheSection(c, st)
-							a.aboutSection(c, st).Grow(1)
-						})
-						myui.Column(c).FillWidth().FillHeight().Gap(10).Label("应用设置").Children(func() {
-							a.settingsBehaviour(c, st, s)
-							a.modelDownloadSettings(c, st, s)
-							a.updatesSection(c, st).Grow(1)
-						})
-					})
-					return
+		myui.Row().Style(
+			mygostyle.Width(mygostyle.Fill),
+			mygostyle.Height(54),
+			mygostyle.Dynamic(func() mygostyle.Attr {
+				p := float32(14)
+				if compactMemo.Get() {
+					p = 12
 				}
-				myui.Column(c).FillWidth().Gap(10).Label("设置单列").Children(func() {
-					a.settingsNaming(c, st, s)
-					a.settingsOutput(c, st, s)
-					a.cacheSection(c, st)
-					a.aboutSection(c, st)
-					a.settingsBehaviour(c, st, s)
-					a.modelDownloadSettings(c, st, s)
-					a.updatesSection(c, st)
+				return mygostyle.Padding(0, p, 0, p)
+			}),
+			mygostyle.Gap(10),
+			mygostyle.Align(mygostyle.Center),
+		).Children(func() {
+			myui.Row().Style(mygostyle.Width(32), mygostyle.Height(32), mygostyle.Radius(st.RadiusControl), mygostyle.Justify(mygostyle.Center), mygostyle.Align(mygostyle.Center), mygostyle.Background(st.BrandSoft)).Children(func() {
+				myui.Icon(lucide.Settings()).Style(mygostyle.Width(16), mygostyle.Height(16), mygostyle.TextColor(st.Brand))
+			})
+			myui.Column().Style(mygostyle.Gap(1)).Children(func() {
+				myui.Text("全局设置").Style(mygostyle.FontSize(15.5), mygostyle.FontWeight(600), mygostyle.TextColor(st.Text))
+			})
+			myui.Spacer().Style(mygostyle.Grow(1))
+		})
+		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(1), mygostyle.Background(st.DividerTop))
+
+		myui.ScrollView().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1)).Children(func() {
+			content := myui.Column().Style(
+				mygostyle.Width(mygostyle.Fill),
+				mygostyle.Dynamic(func() mygostyle.Attr {
+					return mygostyle.Padding(pagePadFn())
+				}),
+				mygostyle.Gap(10),
+			)
+			content.Children(func() {
+				myui.Dynamic(func() {
+					_ = restoreRev.Get()
+					wide := wideMemo.Get()
+					scope := &controlScope{onChange: func() { a.bumpPanel() }}
+					a.activePanelScope = scope
+					myui.OnCleanup(func() {
+						if a.activePanelScope == scope {
+							a.activePanelScope = nil
+						}
+					})
+					defer beginControlScope(scope)()
+
+					if wide {
+						// Independent columns keep unrelated groups from forcing one another
+						// downwards, while stretching their bottom cards so both columns align.
+						myui.Box().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Columns(mygostyle.Repeat(2, mygostyle.Fr(1))), mygostyle.Gap(12), mygostyle.Align(mygostyle.Stretch)).Children(func() {
+							myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.Gap(10)).Label("输出设置").Children(func() {
+								a.settingsNaming(st, s)
+								a.settingsOutput(st, s)
+								a.cacheSection(st)
+								a.aboutSection(st).Style(mygostyle.Grow(1))
+							})
+							myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.Gap(10)).Label("应用设置").Children(func() {
+								a.settingsBehaviour(st, s)
+								a.modelDownloadSettings(st, s)
+								a.updatesSection(st).Style(mygostyle.Grow(1))
+							})
+						})
+						return
+					}
+					myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(10)).Label("设置单列").Children(func() {
+						a.settingsNaming(st, s)
+						a.settingsOutput(st, s)
+						a.cacheSection(st)
+						a.aboutSection(st)
+						a.settingsBehaviour(st, s)
+						a.modelDownloadSettings(st, s)
+						a.updatesSection(st)
+					})
 				})
 			})
 		})
-		a.settingsSaveBar(c, st, compact)
+		a.settingsSaveBar(st, compactMemo, func() {
+			restoreRev.Set(restoreRev.Peek() + 1)
+		})
 	})
 }
 
-func (a *App) settingsNaming(c *myui.Context, st style, s *settings.Settings) {
-	settingsSection(c, st, lucide.FileText(), "输出命名", func() {
-		grid2(c, func() {
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "文件名前缀")
-				textField(c, &s.OutputPrefix, "IF")
+func (a *App) settingsNaming(st style, s *settings.Settings) {
+	settingsSection(st, lucide.FileText(), "输出命名", func() {
+		grid2(func() {
+			myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+				label("文件名前缀")
+				textField(&s.OutputPrefix, "IF")
 			})
-			myui.Column(c).Gap(5).Children(func() {
-				label(c, "命名模板")
-				textField(c, &s.OutputTemplate, "{prefix}{basename}")
+			myui.Column().Style(mygostyle.Gap(5)).Children(func() {
+				label("命名模板")
+				textField(&s.OutputTemplate, "{prefix}{basename}")
 			})
 		})
 	})
 }
-func (a *App) settingsOutput(c *myui.Context, st style, s *settings.Settings) {
-	settingsSection(c, st, lucide.FolderOpen(), "输出位置", func() {
-		myui.Row(c).FillWidth().Gap(8).AlignItems(myui.Center).Children(func() {
-			value := s.DefaultOutputDir
-			if value == "" {
-				value = "与源文件同目录"
-			}
-			myui.Row(c).Grow(1).Height(38).PaddingX(12).Radius(st.RadiusControl).
-				AlignItems(myui.Center).Border(1, st.Divider).Background(st.Recessed).
-				Children(func() {
-					myui.Text(c, value).FontSize(12.5).TextColor(st.TextSub).SingleLine()
-				})
-			a.ghostButton(c, st, "浏览", lucide.FolderOpen(), a.pickOutputDirectory)
-			if s.DefaultOutputDir != "" {
-				a.ghostButton(c, st, "还原", lucide.RotateCcw(), func() {
+func (a *App) settingsOutput(st style, s *settings.Settings) {
+	settingsSection(st, lucide.FolderOpen(), "输出位置", func() {
+		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
+			myui.Row().Style(
+				mygostyle.Grow(1),
+				mygostyle.Height(38),
+				mygostyle.Padding(0, 12, 0, 12),
+				mygostyle.Radius(st.RadiusControl),
+				mygostyle.Align(mygostyle.Center),
+				mygostyle.BorderWidth(1),
+				mygostyle.BorderColor(st.Divider),
+				mygostyle.Background(st.Recessed),
+			).Children(func() {
+				myui.Text(func() string {
+					_ = a.panelRev()
+					_ = a.settingsRevSig.Get()
+					if s.DefaultOutputDir != "" {
+						return s.DefaultOutputDir
+					}
+					return "与源文件同目录"
+				}).Style(mygostyle.FontSize(12.5), mygostyle.TextColor(st.TextSub), mygostyle.SingleLine(true))
+			})
+			a.ghostButton(st, "浏览", lucide.FolderOpen(), a.pickOutputDirectory)
+			myui.Show(func() bool {
+				_ = a.panelRev()
+				_ = a.settingsRevSig.Get()
+				return s.DefaultOutputDir != ""
+			}, func() {
+				a.ghostButton(st, "还原", lucide.RotateCcw(), func() {
 					s.DefaultOutputDir = ""
 					a.persistSettings()
 				})
-			}
+			})
 		})
 
-		switchRow(c, st, "保留源文件夹结构", &s.PreserveFolderStructure)
+		switchRow(st, "保留源文件夹结构", &s.PreserveFolderStructure)
 
-		myui.Column(c).Gap(6).Children(func() {
-			label(c, "同名文件")
+		myui.Column().Style(mygostyle.Gap(6)).Children(func() {
+			label("同名文件")
 			strategies := []string{"rename", "overwrite", "skip"}
-			selected := indexOf(strategies, string(s.ConflictStrategy))
-			segmented(c, &selected, []string{"自动重命名", "直接覆盖", "跳过"})
-			if selected >= 0 && selected < len(strategies) {
-				s.ConflictStrategy = settings.ConflictStrategy(strategies[selected])
+			selected := max(0, indexOf(strategies, string(s.ConflictStrategy)))
+			segmented(&selected, []string{"自动重命名", "直接覆盖", "跳过"})
+			myui.Watch(func() int { return a.panelRev() }, func(_, _ int) {
+				if selected >= 0 && selected < len(strategies) {
+					s.ConflictStrategy = settings.ConflictStrategy(strategies[selected])
+				}
+			})
+		})
+	})
+}
+
+func (a *App) settingsBehaviour(st style, s *settings.Settings) {
+	settingsSection(st, lucide.SlidersHorizontal(), "并发与行为", func() {
+		concurrency := float64(s.MaxConcurrency)
+		sliderRow("并发任务数", &concurrency, 1, 32, 1, "%.0f 个")
+		myui.Watch(func() int { return a.panelRev() }, func(_, _ int) {
+			s.MaxConcurrency = int(concurrency)
+		})
+
+		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(1), mygostyle.Background(st.Divider), mygostyle.Margin(2, 0, 2, 0))
+		switchRow(st, "完成后打开输出目录", &s.OpenOutputOnComplete)
+		switchRow(st, "启动时检查更新", &s.AutoCheckUpdates)
+		switchRow(st, "记住窗口位置与大小", &s.RememberWindowState)
+		switchRow(st, "后台运行", &s.BackgroundRunning)
+	})
+}
+
+func (a *App) updatesSection(st style) myui.Element {
+	return settingsSection(st, lucide.Download(), "更新", func() {
+		myui.Dynamic(func() {
+			_ = a.updateSig.Get()
+			state := a.UpdateState()
+			switch {
+			case state.Busy || state.Installing:
+				text := "正在检查更新…"
+				if state.Installing || state.Version != "" {
+					text = "正在下载并安装更新…"
+				}
+				myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.MinHeight(34), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).
+					Role(myui.RoleStatus).Children(func() {
+					loadingIcon(14, st.Brand)
+					myui.Text(text).Style(mygostyle.FontSize(12), mygostyle.TextColor(st.TextSub))
+				})
+			case state.Err != "":
+				tint := st.TextSub
+				icon := lucide.Info()
+				if state.Failed {
+					tint = st.Danger
+					icon = lucide.CircleX()
+				}
+				myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(10)).Children(func() {
+					stateAlert(state.Err, tint, icon)
+					a.ghostButton(st, "重新检查", lucide.RefreshCw(), func() {
+						go a.CheckUpdates(true)
+					}).Style(mygostyle.AlignSelf(mygostyle.End))
+				})
+			case state.Version != "":
+				myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(10), mygostyle.Align(mygostyle.Center)).Children(func() {
+					myui.Column().Style(mygostyle.Grow(1), mygostyle.Gap(5)).Children(func() {
+						myui.Row().Style(mygostyle.Gap(6), mygostyle.Align(mygostyle.Center)).Children(func() {
+							statusPill("可更新", st.Brand)
+							myui.Text("v"+state.Version).Style(mygostyle.FontSize(12), mygostyle.FontWeight(600), mygostyle.TextColor(st.Text))
+						})
+						if state.Notes != "" {
+							myui.Text(truncate(strings.SplitN(state.Notes, "\n", 2)[0], 40)).
+								Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim), mygostyle.SingleLine(true))
+						}
+					})
+					a.ghostButton(st, "立即更新", lucide.Download(), a.InstallUpdate)
+				})
+			default:
+				text := "尚未检查更新"
+				tint := st.TextDim
+				icon := lucide.Info()
+				if state.Checked {
+					text = "已是最新版本"
+					tint = st.Success
+					icon = lucide.CircleCheck()
+				}
+				myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(10), mygostyle.Align(mygostyle.Center)).Children(func() {
+					myui.Row().Style(mygostyle.Grow(1), mygostyle.Gap(7), mygostyle.Align(mygostyle.Center)).Children(func() {
+						myui.Icon(icon).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(tint))
+						myui.Text(text).Style(mygostyle.FontSize(12), mygostyle.TextColor(st.TextSub))
+					})
+					a.ghostButton(st, "检查更新", lucide.RefreshCw(), func() {
+						go a.CheckUpdates(true)
+					})
+				})
 			}
 		})
 	})
 }
 
-func (a *App) settingsBehaviour(c *myui.Context, st style, s *settings.Settings) {
-	settingsSection(c, st, lucide.SlidersHorizontal(), "并发与行为", func() {
-		concurrency := float64(s.MaxConcurrency)
-		sliderRow(c, "并发任务数", &concurrency, 1, 32, 1, "%.0f 个")
-		s.MaxConcurrency = int(concurrency)
-
-		myui.Row(c).FillWidth().Height(1).Background(st.Divider).MarginY(2)
-		switchRow(c, st, "完成后打开输出目录", &s.OpenOutputOnComplete)
-		switchRow(c, st, "启动时检查更新", &s.AutoCheckUpdates)
-		switchRow(c, st, "记住窗口位置与大小", &s.RememberWindowState)
-		switchRow(c, st, "后台运行", &s.BackgroundRunning)
-	})
-}
-
-func (a *App) updatesSection(c *myui.Context, st style) myui.Element {
-	state := a.UpdateState()
-	return settingsSection(c, st, lucide.Download(), "更新", func() {
-		switch {
-		case state.Busy || state.Installing:
-			text := "正在检查更新…"
-			if state.Installing || state.Version != "" {
-				text = "正在下载并安装更新…"
-			}
-			myui.Row(c).FillWidth().MinHeight(34).Gap(8).AlignItems(myui.Center).
-				Role(myui.RoleStatus).Children(func() {
-				loadingIcon(c, 14, st.Brand)
-				myui.Text(c, text).FontSize(12).TextColor(st.TextSub)
-			})
-		case state.Err != "":
-			tint := st.TextSub
-			icon := lucide.Info()
-			if state.Failed {
-				tint = st.Danger
-				icon = lucide.CircleX()
-			}
-			myui.Column(c).FillWidth().Gap(10).Children(func() {
-				stateAlert(c, state.Err, tint, icon)
-				a.ghostButton(c, st, "重新检查", lucide.RefreshCw(), func() {
-					go a.CheckUpdates(true)
-				}).AlignSelf(myui.End)
-			})
-		case state.Version != "":
-			myui.Row(c).FillWidth().Gap(10).AlignItems(myui.Center).Children(func() {
-				myui.Column(c).Grow(1).Gap(5).Children(func() {
-					myui.Row(c).Gap(6).AlignItems(myui.Center).Children(func() {
-						statusPill(c, "可更新", st.Brand)
-						myui.Text(c, "v"+state.Version).FontSize(12).
-							FontWeight(600).TextColor(st.Text)
-					})
-					if state.Notes != "" {
-						myui.Text(c, truncate(strings.SplitN(state.Notes, "\n", 2)[0], 40)).
-							FontSize(11).TextColor(st.TextDim).SingleLine()
-					}
-				})
-				a.ghostButton(c, st, "立即更新", lucide.Download(), a.InstallUpdate)
-			})
-		default:
-			text := "尚未检查更新"
-			tint := st.TextDim
-			icon := lucide.Info()
-			if state.Checked {
-				text = "已是最新版本"
-				tint = st.Success
-				icon = lucide.CircleCheck()
-			}
-			myui.Row(c).FillWidth().Gap(10).AlignItems(myui.Center).Children(func() {
-				myui.Row(c).Grow(1).Gap(7).AlignItems(myui.Center).Children(func() {
-					myui.Icon(c, icon).Width(14).Height(14).TextColor(tint)
-					myui.Text(c, text).FontSize(12).TextColor(st.TextSub)
-				})
-				a.ghostButton(c, st, "检查更新", lucide.RefreshCw(), func() {
-					go a.CheckUpdates(true)
-				})
-			})
-		}
-	})
-}
-
-func (a *App) aboutSection(c *myui.Context, st style) myui.Element {
-	return settingsSection(c, st, lucide.CircleHelp(), "关于", func() {
+func (a *App) aboutSection(st style) myui.Element {
+	return settingsSection(st, lucide.CircleHelp(), "关于", func() {
 		// The whole block is the action: a version line that happens to be
 		// clickable is not discoverable, so the row shows the repo in words and
 		// carries the pointer cursor and focus ring of a button.
-		row := myui.ButtonBase(c).FillWidth().Padding(10).Radius(st.RadiusControl).
-			Gap(12).AlignItems(myui.Center).Label("打开项目主页").
-			FocusRingColor(st.Brand).FocusRingOffset(2).
-			Transition(motion(springTap))
-		if row.Hovered() {
-			row.Background(st.Recessed)
-		}
+		row := myui.ButtonBase().Style(
+			mygostyle.Width(mygostyle.Fill),
+			mygostyle.Padding(10),
+			mygostyle.Radius(st.RadiusControl),
+			mygostyle.Gap(12),
+			mygostyle.Align(mygostyle.Center),
+			mygostyle.Cursor(mygostyle.CursorPointer),
+			mygostyle.Hover(mygostyle.Background(st.Recessed)),
+			springTapAttr,
+		).Label("打开项目主页").
+			FocusRingColor(st.Brand).FocusRingOffset(2)
 		row.Children(func() {
 			if mark := logoBitmap(logoAboutSize); mark != nil {
-				myui.Image(c, mark).Size(logoAboutSize, logoAboutSize).Fit(myui.Contain)
+				myui.Image(mark).Fit(myui.Contain).Style(mygostyle.Width(logoAboutSize), mygostyle.Height(logoAboutSize))
 			}
-			myui.Column(c).Grow(1).Gap(3).Children(func() {
-				myui.Text(c, appVersionLabel()).FontSize(13).
-					FontWeight(600).TextColor(st.Text)
-				myui.Row(c).Gap(5).AlignItems(myui.Center).Children(func() {
-					myui.Icon(c, lucide.GitFork()).Width(13).Height(13).
-						TextColor(st.TextDim)
-					myui.Text(c, projectRepoLabel).FontSize(11.5).
-						TextColor(st.TextDim).SingleLine()
+			myui.Column().Style(mygostyle.Grow(1), mygostyle.Gap(3)).Children(func() {
+				myui.Text(appVersionLabel()).Style(mygostyle.FontSize(13), mygostyle.FontWeight(600), mygostyle.TextColor(st.Text))
+				myui.Row().Style(mygostyle.Gap(5), mygostyle.Align(mygostyle.Center)).Children(func() {
+					myui.Icon(lucide.GitFork()).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(st.TextDim))
+					myui.Text(projectRepoLabel).Style(mygostyle.FontSize(11.5), mygostyle.TextColor(st.TextDim), mygostyle.SingleLine(true))
 				})
 			})
-			myui.Icon(c, lucide.ExternalLink()).Width(14).Height(14).
-				TextColor(st.TextDim)
+			myui.Icon(lucide.ExternalLink()).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(st.TextDim))
 		})
-		if row.Clicked() {
+		row.OnClick(func() {
 			a.openProjectHome()
-		}
+		})
 	})
 }
 
@@ -278,69 +360,94 @@ func (a *App) openProjectHome() {
 
 // switchRow is a labelled switch. The label says what the toggle does; a second
 // line explaining it again was noise on a page that already has section headings.
-func switchRow(c *myui.Context, st style, title string, on *bool) {
-	row := myui.Row(c).FillWidth().MinHeight(36).PaddingX(6).Radius(st.RadiusPill).
-		AlignItems(myui.Center).Gap(12).Cursor(myui.CursorPointer).
-		Transition(motion(springTap))
-	if row.Hovered() {
-		row.Background(st.Recessed)
-	}
+func switchRow(st style, title string, on *bool) {
+	sig := bindControlSignal(on)
+	onChange := onScopeChanged()
+	myui.Watch(sig.Get, func(v, _ bool) {
+		if *on != v {
+			*on = v
+			onChange()
+		}
+	})
+	row := myui.Row().Style(
+		mygostyle.Width(mygostyle.Fill),
+		mygostyle.MinHeight(36),
+		mygostyle.Padding(0, 6, 0, 6),
+		mygostyle.Radius(st.RadiusPill),
+		mygostyle.Align(mygostyle.Center),
+		mygostyle.Gap(12),
+		mygostyle.Cursor(mygostyle.CursorPointer),
+		mygostyle.Hover(mygostyle.Background(st.Recessed)),
+		springTapAttr,
+	)
 	row.Children(func() {
-		myui.Text(c, title).FontSize(12.5).TextColor(st.Text)
-		myui.Spacer(c).Grow(1)
-		myui.Switch(c, on).Label(title).FocusRingColor(st.Brand).FocusRingOffset(2)
+		myui.Text(title).Style(mygostyle.FontSize(12.5), mygostyle.TextColor(st.Text))
+		myui.Spacer().Style(mygostyle.Grow(1))
+		myui.Switch(sig, title).Label(title).FocusRingColor(st.Brand).FocusRingOffset(2)
 	})
 }
 
 // settingsSaveBar keeps feedback and actions in a stable pinned area. Narrow
 // windows use two rows instead of squeezing the message between two buttons.
-func (a *App) settingsSaveBar(c *myui.Context, st style, compact bool) {
-	saved := a.SettingsSavedFlash()
-	myui.Row(c).FillWidth().Height(1).Background(st.DividerTop)
-	bar := myui.Column(c).FillWidth().Gap(10).Padding(12, 16, 14, 16).Background(st.Card)
+func (a *App) settingsSaveBar(st style, compactMemo *myui.Memo[bool], onRestore func()) {
+	myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(1), mygostyle.Background(st.DividerTop))
+	bar := myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(10), mygostyle.Padding(12, 16, 14, 16), mygostyle.Background(st.Card))
 	bar.Children(func() {
 		feedback := func() {
-			if saved == "" {
-				return
-			}
-			tint := st.Success
-			icon := lucide.CircleCheck()
-			if strings.Contains(saved, "失败") {
-				tint = st.Danger
-				icon = lucide.CircleX()
-			}
-			myui.Row(c).FillWidth().MinHeight(24).Gap(7).AlignItems(myui.Center).
-				Key("settings-saved-flash").Transition(motion(springSoft)).
-				Role(myui.RoleStatus).Label(saved).Children(func() {
-				myui.Icon(c, icon).Width(14).Height(14).TextColor(tint)
-				myui.Text(c, saved).FontSize(11.5).TextColor(tint).SingleLine()
+			myui.Dynamic(func() {
+				saved := a.savedFlashSig.Get()
+				if saved == "" {
+					return
+				}
+				tint := st.Success
+				icon := lucide.CircleCheck()
+				if strings.Contains(saved, "失败") {
+					tint = st.Danger
+					icon = lucide.CircleX()
+				}
+				myui.Row().Style(
+					mygostyle.Width(mygostyle.Fill),
+					mygostyle.MinHeight(24),
+					mygostyle.Gap(7),
+					mygostyle.Align(mygostyle.Center),
+					springSoftAttr,
+				).Key("settings-saved-flash").
+					Role(myui.RoleStatus).Label(saved).Children(func() {
+					myui.Icon(icon).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(tint))
+					myui.Text(saved).Style(mygostyle.FontSize(11.5), mygostyle.TextColor(tint), mygostyle.SingleLine(true))
+				})
 			})
 		}
-		actions := func() {
-			row := myui.Row(c).Gap(10).AlignItems(myui.Center)
+		actions := func(compact bool) {
+			attrs := []mygostyle.Attr{mygostyle.Gap(10), mygostyle.Align(mygostyle.Center)}
 			if compact {
-				row.FillWidth()
+				attrs = append(attrs, mygostyle.Width(mygostyle.Fill))
 			}
-			row.Children(func() {
-				restore := a.ghostButton(c, st, "还原默认值", lucide.RotateCcw(), func() {
+			myui.Row().Style(attrs...).Children(func() {
+				restore := a.ghostButton(st, "还原默认值", lucide.RotateCcw(), func() {
 					a.Settings = settings.Default()
 					a.persistSettings()
+					if onRestore != nil {
+						onRestore()
+					}
 				})
-				save := primaryButton(c, st, "保存设置", lucide.Check(), false, false, a.persistSettings)
+				save := primaryButton(st, "保存设置", lucide.Check(), false, false, a.persistSettings)
 				if compact {
-					restore.Grow(1)
-					save.Grow(1)
+					restore.Style(mygostyle.Grow(1))
+					save.Style(mygostyle.Grow(1))
 				}
 			})
 		}
-		if compact {
-			feedback()
-			actions()
-			return
-		}
-		myui.Row(c).FillWidth().Gap(14).AlignItems(myui.Center).Children(func() {
-			myui.Column(c).Grow(1).Children(feedback)
-			actions()
+		myui.DynamicOn(compactMemo.Get, func(compact bool) {
+			if compact {
+				feedback()
+				actions(true)
+				return
+			}
+			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(14), mygostyle.Align(mygostyle.Center)).Children(func() {
+				myui.Column().Style(mygostyle.Grow(1)).Children(feedback)
+				actions(false)
+			})
 		})
 	})
 }
@@ -367,6 +474,7 @@ func (a *App) persistSettings() {
 		a.SetStatus("设置已保存")
 		a.flashSettingsSaved("设置已保存")
 	}
+	a.Sync()
 	a.Invalidate()
 }
 
