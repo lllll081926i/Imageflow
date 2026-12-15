@@ -299,6 +299,39 @@ func ContrastRatio(a, b color.NRGBA) float64 {
 	return (la + 0.05) / (lb + 0.05)
 }
 
+// RenderClippingMask returns a copy of src highlighting clipped pure-white highlights in red
+// and pure-black shadows in cyan for quick exposure inspection.
+func RenderClippingMask(src image.Image, showOver, showUnder bool) *image.NRGBA {
+	if src == nil {
+		return nil
+	}
+	base := asNRGBA(src)
+	w, h := base.Bounds().Dx(), base.Bounds().Dy()
+	out := image.NewNRGBA(image.Rect(0, 0, w, h))
+	if !showOver && !showUnder {
+		copy(out.Pix, base.Pix)
+		return out
+	}
+	parallelRows(h, w*h, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			sr := base.Pix[y*base.Stride:]
+			dr := out.Pix[y*out.Stride:]
+			for x := range w {
+				o := x * 4
+				r, g, b, a := sr[o+0], sr[o+1], sr[o+2], sr[o+3]
+				if a > 0 && showOver && r == 255 && g == 255 && b == 255 {
+					dr[o+0], dr[o+1], dr[o+2], dr[o+3] = 255, 45, 85, 255
+				} else if a > 0 && showUnder && r == 0 && g == 0 && b == 0 {
+					dr[o+0], dr[o+1], dr[o+2], dr[o+3] = 0, 210, 255, 255
+				} else {
+					dr[o+0], dr[o+1], dr[o+2], dr[o+3] = r, g, b, a
+				}
+			}
+		}
+	})
+	return out
+}
+
 func relativeLuminance(c color.NRGBA) float64 {
 	channel := func(v uint8) float64 {
 		s := float64(v) / 255

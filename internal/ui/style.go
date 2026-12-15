@@ -150,6 +150,7 @@ func featureTint(index int, st style) s.Color {
 			s.RGB(250, 204, 21),  // yellow-400
 			s.RGB(94, 234, 212),  // teal-300     EXIF / 隐私脱敏
 			s.RGB(252, 165, 165), // red-300      重复图查重
+			s.RGB(196, 181, 253), // violet-300   批量工作流
 		}
 		if index >= 0 && index < len(palette) {
 			return palette[index]
@@ -185,6 +186,7 @@ func featureTint(index int, st style) s.Color {
 		s.RGB(202, 138, 4),   // yellow-600   智能抠图
 		s.RGB(15, 118, 110),  // teal-700     EXIF / 隐私脱敏
 		s.RGB(185, 28, 28),   // red-700      重复图查重
+		s.RGB(109, 40, 217),  // violet-700   批量工作流
 	}
 	if index < 0 || index >= len(palette) {
 		return st.Brand

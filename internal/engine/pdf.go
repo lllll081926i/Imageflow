@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"image"
@@ -44,34 +45,60 @@ type PDFRequest struct {
 
 // ExtractPDFImages losslessly extracts all embedded images from a PDF file using pure-Go pdfcpu.
 func ExtractPDFImages(pdfPath, outputDir string) Result {
+	return ExtractPDFImagesContext(context.Background(), pdfPath, outputDir)
+}
+
+// ExtractPDFImagesContext extracts embedded images with cancellation support and isolated staging
+// so re-extracting into an existing folder always reports every extracted image accurately.
+func ExtractPDFImagesContext(ctx context.Context, pdfPath, outputDir string) Result {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return Fail("CANCELLED", "已取消")
+	}
 	if strings.TrimSpace(pdfPath) == "" || strings.TrimSpace(outputDir) == "" {
 		return Fail("PDF_BAD_REQUEST", "缺少 PDF 路径或输出目录")
 	}
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return Fail("WRITE_FAILED", err.Error())
 	}
-	before := map[string]bool{}
-	if existing, rerr := os.ReadDir(outputDir); rerr == nil {
-		for _, e := range existing {
-			if !e.IsDir() {
-				before[e.Name()] = true
-			}
-		}
+	stageDir, err := os.MkdirTemp(outputDir, ".pdf-extract-*")
+	if err != nil {
+		return Fail("WRITE_FAILED", err.Error())
 	}
+	defer os.RemoveAll(stageDir)
+
 	conf := pdfmodel.NewDefaultConfiguration()
 	conf.ValidationMode = pdfmodel.ValidationRelaxed
-	if err := api.ExtractImagesFile(context.Background(), pdfPath, outputDir, nil, conf); err != nil {
+	if err := api.ExtractImagesFile(ctx, pdfPath, stageDir, nil, conf); err != nil {
+		if ctx.Err() != nil {
+			return Fail("CANCELLED", "已取消")
+		}
 		return Fail("PDF_EXTRACT_FAILED", err.Error())
 	}
-	entries, err := os.ReadDir(outputDir)
+	entries, err := os.ReadDir(stageDir)
 	if err != nil {
 		return Fail("READ_FAILED", err.Error())
 	}
 	var outputs []string
 	for _, e := range entries {
-		if !e.IsDir() && !before[e.Name()] {
-			outputs = append(outputs, filepath.Join(outputDir, e.Name()))
+		if ctx.Err() != nil {
+			return Fail("CANCELLED", "已取消")
 		}
+		if e.IsDir() {
+			continue
+		}
+		src := filepath.Join(stageDir, e.Name())
+		dst := filepath.Join(outputDir, e.Name())
+		if rerr := os.Rename(src, dst); rerr != nil {
+			// Fallback copy when replacing an existing file on Windows.
+			_ = os.Remove(dst)
+			if rerr2 := os.Rename(src, dst); rerr2 != nil {
+				return Fail("WRITE_FAILED", rerr2.Error())
+			}
+		}
+		outputs = append(outputs, dst)
 	}
 	res := OK()
 	res.OutputDir = outputDir
@@ -191,6 +218,13 @@ func GeneratePDFContext(ctx context.Context, req PDFRequest) Result {
 				nextIdx++
 				mu.Unlock()
 				p := paths[i]
+				// Lossless passthrough for upright standard sRGB JPEGs when quality >= 90.
+				if quality >= 90 && isPassthroughJPEG(p) {
+					if pw, ph, _, perr := codec.Probe(p); perr == nil && pw > 0 && ph > 0 {
+						encoded[i] = encodedPage{tmp: p, w: pw, h: ph}
+						continue
+					}
+				}
 				opened, oerr := codec.OpenSRGB(p)
 				if oerr != nil {
 					encoded[i].res = Fail("READ_FAILED", fmt.Sprintf("%s: %v", filepath.Base(p), oerr))
@@ -419,6 +453,73 @@ func tagPDFSRGB(source, target string) error {
 		return fmt.Errorf("PDF 未找到可设置色彩配置的图像")
 	}
 	return api.WriteContextFile(c, ctx, target)
+}
+
+// isPassthroughJPEG reports whether path is an upright, 3-channel RGB JPEG without embedded ICC
+// profile or non-1 EXIF orientation so gopdf can embed its raw bytes losslessly without re-encoding.
+func isPassthroughJPEG(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext != ".jpg" && ext != ".jpeg" {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 64*1024)
+	n, _ := f.Read(buf)
+	buf = buf[:n]
+	if len(buf) < 4 || buf[0] != 0xFF || buf[1] != 0xD8 {
+		return false
+	}
+	i := 2
+	hasSOF := false
+	for i+2 <= len(buf) {
+		if buf[i] != 0xFF {
+			return false
+		}
+		for i < len(buf) && buf[i] == 0xFF {
+			i++
+		}
+		if i >= len(buf) {
+			break
+		}
+		marker := buf[i]
+		i++
+		if marker == 0xDA || marker == 0xD9 {
+			break
+		}
+		if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+			continue
+		}
+		if i+2 > len(buf) {
+			return false
+		}
+		segLen := int(buf[i])<<8 | int(buf[i+1])
+		if segLen < 2 || i+segLen > len(buf) {
+			return false
+		}
+		payload := buf[i+2 : i+segLen]
+		switch {
+		case marker == 0xE2 && bytes.HasPrefix(payload, []byte("ICC_PROFILE\x00")):
+			// Wide-gamut / non-sRGB ICC must go through OpenSRGB conversion.
+			return false
+		case marker == 0xE1 && bytes.HasPrefix(payload, []byte("Exif\x00\x00")):
+			// Reject if EXIF orientation might rotate the image (check via InspectMetadata orientation).
+			if rep, err := InspectMetadata(path); err == nil && rep.Orientation > 1 {
+				return false
+			}
+		case marker == 0xC0 || marker == 0xC2: // SOF0 / SOF2
+			if len(payload) >= 6 && payload[5] == 3 {
+				hasSOF = true
+			} else {
+				return false // Grayscale (1) or CMYK (4) must normalize to DeviceRGB.
+			}
+		}
+		i += segLen
+	}
+	return hasSOF
 }
 
 // RenderRichText draws structured blocks onto a canvas.

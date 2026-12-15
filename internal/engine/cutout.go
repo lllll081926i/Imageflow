@@ -30,6 +30,7 @@ type CutoutStyleOptions struct {
 	OutlineWidth   int
 	OutlineHex     string
 	Shadow         bool
+	PrintSheet     bool // 排版为 6 寸冲印相纸（1800×1200 @ 300DPI，1寸 8张 / 2寸 4张）
 }
 
 // StyleCutoutImage applies background replacement, auto-trim, sticker outline, shadow, and ID framing.
@@ -109,9 +110,47 @@ func StyleCutoutImage(src image.Image, opts CutoutStyleOptions) *image.NRGBA {
 			fillRect(bg, 0, 0, float64(b.Dx()), float64(b.Dy()), c1)
 		}
 		draw.Draw(bg, bg.Bounds(), cur, b.Min, draw.Over)
-		return bg
+		cur = bg
+	}
+	if opts.PrintSheet {
+		preset := strings.ToLower(strings.TrimSpace(opts.IDPhotoPreset))
+		if preset == "1inch" || preset == "2inch" {
+			return layoutIDPhotoSheet(cur, preset)
+		}
 	}
 	return cur
+}
+
+// layoutIDPhotoSheet tiles 1-inch (2x4=8) or 2-inch (2x2=4) ID photos onto a standard 6-inch
+// 300-DPI photo print canvas (1800x1200) with subtle light-gray cut guides.
+func layoutIDPhotoSheet(photo *image.NRGBA, preset string) *image.NRGBA {
+	const sheetW, sheetH = 1800, 1200
+	sheet := image.NewNRGBA(image.Rect(0, 0, sheetW, sheetH))
+	fillRect(sheet, 0, 0, sheetW, sheetH, color.NRGBA{255, 255, 255, 255})
+	cols, rows := 4, 2
+	if preset == "2inch" {
+		cols, rows = 2, 2
+	}
+	pw, ph := photo.Bounds().Dx(), photo.Bounds().Dy()
+	gap := 36
+	totalW := cols*pw + (cols-1)*gap
+	totalH := rows*ph + (rows-1)*gap
+	startX := (sheetW - totalW) / 2
+	startY := (sheetH - totalH) / 2
+	guide := color.NRGBA{210, 214, 220, 255}
+	for r := range rows {
+		for c := range cols {
+			x := startX + c*(pw+gap)
+			y := startY + r*(ph+gap)
+			draw.Draw(sheet, image.Rect(x, y, x+pw, y+ph), photo, photo.Bounds().Min, draw.Src)
+			// Subtle 1px crop outline around each photo.
+			fillRect(sheet, float64(x-1), float64(y-1), float64(x+pw+1), float64(y), guide)
+			fillRect(sheet, float64(x-1), float64(y+ph), float64(x+pw+1), float64(y+ph+1), guide)
+			fillRect(sheet, float64(x-1), float64(y), float64(x), float64(y+ph), guide)
+			fillRect(sheet, float64(x+pw), float64(y), float64(x+pw+1), float64(y+ph), guide)
+		}
+	}
+	return sheet
 }
 
 // CutoutRequest 是一次抠图请求。
@@ -138,7 +177,7 @@ type CutoutRequest struct {
 
 func (s CutoutStyleOptions) active() bool {
 	return s.AutoTrim || s.OutlineWidth > 0 || s.Shadow || s.IDPhotoPreset != "" ||
-		s.BackgroundMode == "solid" || s.BackgroundMode == "gradient"
+		s.BackgroundMode == "solid" || s.BackgroundMode == "gradient" || s.PrintSheet
 }
 
 // Cutout 执行一次抠图，输出透明 PNG。

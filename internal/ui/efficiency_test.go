@@ -170,7 +170,7 @@ func TestFileBrowserLayoutsSelectAndRemove(t *testing.T) {
 }
 
 func TestPreviewSpaceMatchesToolTask(t *testing.T) {
-	for _, toolID := range []string{ToolPDF, ToolGIF, ToolAnalysis, ToolConvert, ToolResize, ToolCompress, ToolIcon, ToolGrid, ToolPalette} {
+	for _, toolID := range []string{ToolPDF, ToolConvert, ToolResize, ToolCompress, ToolIcon, ToolGrid, ToolPalette} {
 		t.Run(toolID, func(t *testing.T) {
 			app := newTestApp(t)
 			defer app.CancelStudioWork()

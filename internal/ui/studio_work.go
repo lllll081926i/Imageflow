@@ -143,11 +143,14 @@ func (job *studioJob[Value]) requestWithApply(a *App, key string, run func(conte
 
 func (job *studioJob[Value]) stop() {
 	job.mu.Lock()
-	defer job.mu.Unlock()
 	if job.cancel != nil {
 		job.cancel()
 	}
 	job.closed, job.busy = true, false
+	job.mu.Unlock()
+	// Drain any active worker so open file handles are closed before callers clean up temp dirs.
+	job.work.Lock()
+	job.work.Unlock()
 }
 
 func (job *studioJob[Value]) cancelRequest() {
@@ -212,6 +215,70 @@ func (a *App) requestStudioPreview(tool Tool) {
 				preview = imaging.Fit(preview, 2048, 2048, imaging.Lanczos)
 			}
 			return engine.RenderCropImage(preview, req)
+		}
+	case *IconTool:
+		req := current.previewRequest()
+		params = req
+		render = func(context.Context) (image.Image, error) { return engine.RenderIconPreview(source, req) }
+	case *MetadataTool:
+		if current.mode == 1 {
+			path := a.selectedPreviewPath()
+			if path == "" {
+				if rows := a.Session.Snapshot(); len(rows) > 0 {
+					path = rows[0].Path
+				}
+			}
+			dark := current.frameDark
+			params = struct {
+				Path string
+				Dark bool
+			}{path, dark}
+			render = func(context.Context) (image.Image, error) {
+				rep, _ := engine.InspectMetadata(path)
+				return engine.RenderExifFrame(source, rep, dark)
+			}
+		} else {
+			a.previewMu.Lock()
+			if a.studioToolID == ToolMetadata {
+				a.studioOutput = nil
+				a.studioToolID = ""
+				a.studioPreviewError = ""
+				a.studioPreviewBusy = false
+			}
+			a.previewMu.Unlock()
+		}
+	case *StitchTool:
+		rows := a.Session.Snapshot()
+		if len(rows) >= 2 && !current.borderMode {
+			paths := make([]string, len(rows))
+			for i, r := range rows {
+				paths[i] = r.Path
+			}
+			dir := "vertical"
+			if current.vertical == 1 {
+				dir = "horizontal"
+			}
+			req := engine.StitchRequest{
+				InputPaths:   paths,
+				Direction:    dir,
+				Gap:          int(current.gap),
+				Background:   current.background,
+				SmartOverlap: current.smartOverlap,
+				TrimHeaderPx: int(current.trimHeader),
+				TrimFooterPx: int(current.trimFooter),
+			}
+			params = req
+			render = func(ctx context.Context) (image.Image, error) {
+				img, _, err := engine.RenderStitchPreview(ctx, req, 640)
+				return img, err
+			}
+		}
+	case *PipelineTool:
+		cfg := current.config()
+		path := a.selectedPreviewPath()
+		params = cfg
+		render = func(ctx context.Context) (image.Image, error) {
+			return engine.RenderPipeline(ctx, source, cfg, path, 1)
 		}
 	case *WatermarkTool:
 		current.ensure()
@@ -295,6 +362,7 @@ func (a *App) requestStudioPreview(tool Tool) {
 }
 
 func (a *App) CancelStudioWork() {
+	a.toolState.flush(a)
 	a.cacheJob.stop()
 	a.studioPreview.stop()
 	for _, tool := range a.Tools {
@@ -320,6 +388,14 @@ func (a *App) CancelStudioWork() {
 			current.inspectJob.stop()
 		case *DedupeTool:
 			current.scanJob.stop()
+		case *PaletteTool:
+			current.liveJob.stop()
+		case *CompressTool:
+			current.estJob.stop()
+		case *GIFTool:
+			current.timeline.stopAll()
+		case *AnalysisTool:
+			current.stopWork()
 		}
 	}
 	if err := a.clipboardCache.Close(); err != nil {

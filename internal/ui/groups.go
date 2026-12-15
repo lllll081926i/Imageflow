@@ -52,17 +52,17 @@ const (
 // the tools an ordinary user opens most; optional and frozen features come last so
 // they never push a daily tool below the fold.
 var toolGroups = []toolGroup{
-	{Key: GroupCore, Label: "基础处理", Hint: "转换、缩放、裁剪、压缩与基础编辑",
+	{Key: GroupCore, Label: "基础处理", Hint: "日常格式与尺寸处理",
 		Icon: lucide.Scaling},
-	{Key: GroupCreator, Label: "创作与排版", Hint: "宫格、拼图、长图、水印、图文、标注与截图美化",
+	{Key: GroupCreator, Label: "创作与排版", Hint: "排版、拼图与视觉标注",
 		Icon: lucide.LayoutTemplate},
-	{Key: GroupStudio, Label: "专业图像", Hint: "调色、滤镜、画质对比与直方图分析",
+	{Key: GroupStudio, Label: "专业图像", Hint: "调色、滤镜与画质分析",
 		Icon: lucide.SlidersHorizontal},
-	{Key: GroupMedia, Label: "动态与素材", Hint: "动图处理、应用图标、取色、点阵与表情包",
+	{Key: GroupMedia, Label: "动态与素材", Hint: "动图、图标与素材生成",
 		Icon: lucide.Film},
-	{Key: GroupAI, Label: "智能增强", Hint: "本地 AI 超分放大与智能抠图（按需安装）",
+	{Key: GroupAI, Label: "智能增强", Hint: "本地 AI 图像处理",
 		Icon: lucide.Sparkles},
-	{Key: GroupLegacy, Label: "历史功能", Hint: "归档功能，保持兼容维护",
+	{Key: GroupLegacy, Label: "历史功能", Hint: "文档与兼容工具",
 		Icon: lucide.FileText},
 }
 
@@ -116,6 +116,7 @@ var toolGroupOf = map[string]string{
 	ToolCompare:  GroupStudio,
 	ToolAnalysis: GroupStudio,
 	ToolDedupe:   GroupStudio,
+	ToolPipeline: GroupStudio,
 
 	ToolGIF:     GroupMedia,
 	ToolIcon:    GroupMedia,
@@ -132,39 +133,40 @@ var toolGroupOf = map[string]string{
 // toolSummary is the one-line description a landing-page card shows. It says what
 // the page does in the user's words, not the engine's.
 var toolSummary = map[string]string{
-	ToolConvert:  "多格式批量互转，可选保留元数据",
-	ToolResize:   "按比例、长边、短边或预设多尺寸缩放",
-	ToolCrop:     "按比例与九宫锚点裁剪，支持圆角与填充",
-	ToolCompress: "调整编码质量或无损压缩，保持原像素尺寸",
-	ToolEdit:     "旋转、镜像、画布边距、边框圆角与基础调色",
-	ToolMetadata: "检视 EXIF、相机参数与 GPS 定位，一键无损清除隐私元数据",
+	ToolConvert:  "批量转换图片格式",
+	ToolResize:   "按比例或目标尺寸缩放",
+	ToolCrop:     "按比例裁剪与圆角处理",
+	ToolCompress: "减小图片体积，支持目标上限",
+	ToolEdit:     "旋转、翻转、边框与基础调整",
+	ToolMetadata: "查看并无损清除 EXIF 与定位",
+	ToolPipeline: "串联多步处理并一键批量导出",
 
 	ToolGrid:       "按 2×2 至 5×5 等分切图",
-	ToolLayoutPage: "按指定行列切分，支持先裁方后切图",
-	ToolCollage:    "1–16 图模板拼图，支持局部调整与标注水印",
-	ToolStitch:     "横向或纵向无缝/带框拼成长图",
-	ToolWatermark:  "批量文字水印，支持九宫定位、平铺与描边阴影",
-	ToolRichText:   "将标题、段落、列表与配图排版生成图片",
-	ToolAnnotate:   "矢量标注、文字批注与不可逆区域遮盖",
-	ToolScreenshot: "自定义留白、圆角、投影与渐变背板美化",
-	ToolStudio:     "多图层自由排版画布，支持位置尺寸与层级调整",
+	ToolLayoutPage: "按自定义行列切分图片",
+	ToolCollage:    "多图模板拼贴与自由排版",
+	ToolStitch:     "横向或纵向拼接长图",
+	ToolWatermark:  "批量添加文字或 Logo 水印",
+	ToolRichText:   "文字与 Markdown 排版成图",
+	ToolAnnotate:   "箭头、文字标注与隐私遮盖",
+	ToolScreenshot: "为截图添加窗口、背景与阴影",
+	ToolStudio:     "多图层自由画布排版",
 
-	ToolGrade:    "曝光、色调、色阶、曲线与 3D LUT 调色",
-	ToolFilter:   "黑白、复古、模糊、锐化、浮雕与像素化",
-	ToolCompare:  "像素对齐对比与 PSNR / SSIM / 差异图分析",
-	ToolAnalysis: "RGB、亮度及透明通道直方图与像素取样",
-	ToolDedupe:   "SHA-256 精确查重与 dHash 视觉相似图聚类去重",
+	ToolGrade:    "曝光、色阶、曲线与 LUT 调色",
+	ToolFilter:   "胶片、风格化与模糊锐化滤镜",
+	ToolCompare:  "双图画质对比与差异分析",
+	ToolAnalysis: "直方图统计与像素取色",
+	ToolDedupe:   "快速查找重复与相似图片",
 
-	ToolGIF:     "动图帧提取、倒放变速、体积压缩与跨格式互转",
-	ToolIcon:    "生成多尺寸 PNG、ICO、Favicon 与 SVG 图标",
-	ToolPalette: "提取图片主色与 2–16 色配色彩虹卡",
-	ToolPixel:   "风格化像素点阵与真 1-bit 黑白 PNG 转换",
-	ToolEmote:   "静态图与动图逐帧添加字幕、大字或气泡",
+	ToolGIF:     "视频转 GIF 与动图编辑",
+	ToolIcon:    "生成多尺寸应用与网页图标",
+	ToolPalette: "提取图片主色与配色板",
+	ToolPixel:   "转换为像素画与黑白点阵图",
+	ToolEmote:   "为图片或动图添加表情文字",
 
-	ToolUpscale: "基于本地模型的 AI 超分辨率放大与滑动对比",
-	ToolCutout:  "本地 AI 主体抠图，输出透明背景 PNG",
+	ToolUpscale: "本地 AI 高清放大与对比",
+	ToolCutout:  "本地 AI 抠图与证件照换底",
 
-	ToolPDF: "将多张图片按版式合并为 PDF 文档",
+	ToolPDF: "图片转 PDF 与无损提取图片",
 }
 
 // toolKeywords are the extra search terms a page answers to. They are what a user
@@ -203,7 +205,8 @@ var toolKeywords = map[string][]string{
 	ToolUpscale: {"ai", "放大", "超分", "高清", "upscale", "增强"},
 	ToolCutout:  {"抠图", "去背景", "透明", "背景移除", "png", "ai", "cutout"},
 
-	ToolPDF: {"pdf", "文档", "导出pdf"},
+	ToolPDF:      {"pdf", "文档", "导出pdf", "提取pdf"},
+	ToolPipeline: {"工作流", "配方", "流水线", "批量", "串联", "电商", "博客", "pipeline"},
 }
 
 // expandedGroups is the sidebar's open/closed state, keyed by group. A missing key

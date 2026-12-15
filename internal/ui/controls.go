@@ -274,10 +274,6 @@ func labeledColorFieldOn(title string, value *s.Color, onChange func(s.Color, st
 	labeledField(title, func() { colorFieldOn(value, onChange) })
 }
 
-func emptyRowHint(text string) {
-	myui.Text(text).Style(s.FontSize(11.5), s.TextColor(styles().TextDim))
-}
-
 func pathPickerField(st style, title string, value *string, placeholder string, btnText string, onPick func()) {
 	labeledField(title, func() {
 		myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
@@ -690,13 +686,22 @@ func switchField(on *bool, text string) {
 }
 
 func ghostButtonOfState(st style, text string, icon *myui.SVG, disabled, loading bool, onClick func()) myui.Element {
+	return ghostButtonSized(st, text, icon, disabled, loading, 32, 11, 13, 12, onClick)
+}
+
+func compactGhostButton(st style, text string, icon *myui.SVG, onClick func()) myui.Element {
+	return ghostButtonSized(st, text, icon, false, false, 26, 8, 12, 11.5, onClick)
+}
+
+func ghostButtonSized(st style, text string, icon *myui.SVG, disabled, loading bool, height, padX, iconSize, fontSize float32, onClick func()) myui.Element {
 	unavailable := disabled || loading
 	btn := myui.ButtonBase().Style(
-		s.Height(32),
-		s.Padding(0, 11, 0, 11),
+		s.Height(height),
+		s.Padding(0, padX, 0, padX),
 		s.Radius(st.RadiusPill),
-		s.Gap(5),
+		s.Gap(4),
 		s.Align(s.Center),
+		s.NoShrink(true),
 		s.Cursor(s.CursorPointer),
 		s.BorderWidth(1),
 		s.BorderColor(st.Divider),
@@ -714,11 +719,11 @@ func ghostButtonOfState(st style, text string, icon *myui.SVG, disabled, loading
 	}
 	btn.Children(func() {
 		if loading {
-			loadingIcon(13, secondary)
+			loadingIcon(iconSize, secondary)
 		} else if icon != nil {
-			myui.Icon(icon).Style(s.Width(13), s.Height(13), s.TextColor(secondary))
+			myui.Icon(icon).Style(s.Width(iconSize), s.Height(iconSize), s.NoShrink(true), s.TextColor(secondary))
 		}
-		myui.Text(text).Style(s.FontSize(12), s.TextColor(foreground), s.NoWrap(true))
+		myui.Text(text).Style(s.FontSize(fontSize), s.TextColor(foreground), s.NoWrap(true))
 	})
 	if !unavailable && onClick != nil {
 		btn.OnClick(onClick)
@@ -736,7 +741,7 @@ func colorFieldOn(value *s.Color, onChange func(s.Color, string)) {
 	hexSig := myui.NewSignal(hexOf(*value))
 	invalidSig := myui.NewSignal(false)
 	notify := onScopeChanged()
-	if scope := activeControlScope; scope != nil {
+	if scope := currentControlScope(); scope != nil {
 		scope.addSyncer(func() {
 			if *value != colSig.Peek() {
 				colSig.Set(*value)
@@ -786,8 +791,7 @@ func colorFieldOn(value *s.Color, onChange func(s.Color, string)) {
 				}),
 			).
 			FocusRing(false).
-			Invalid(invalidSig).
-			Tooltip("支持 #RGB 或 #RRGGBB")
+			Invalid(invalidSig)
 		input.OnChange(func() {
 			txt := hexSig.Peek()
 			parsed, ok := parseHex(txt)
@@ -809,7 +813,7 @@ func hexColorFieldOn(hexPtr *string, fallback s.Color, onChange func(string)) {
 	if strings.TrimSpace(*hexPtr) == "" {
 		col = fallback
 	}
-	if scope := activeControlScope; scope != nil {
+	if scope := currentControlScope(); scope != nil {
 		scope.addSyncer(func() {
 			if c, ok := parseHex(*hexPtr); ok {
 				col = c
@@ -915,13 +919,22 @@ func drawCheckerboard(p *myui.Painter, r myui.Rect, dark bool) {
 }
 
 func statusPill(text string, tint s.Color) {
+	statusPillSized(text, tint, 3, 8, 11)
+}
+
+func statusPillCompact(text string, tint s.Color) {
+	statusPillSized(text, tint, 1.5, 6, 10)
+}
+
+func statusPillSized(text string, tint s.Color, padY, padX, fontSize float32) {
 	myui.Row().Style(
-		s.Padding(3, 8, 3, 8),
+		s.NoShrink(true),
+		s.Padding(padY, padX, padY, padX),
 		s.Radius(999),
 		s.Background(s.RGBA(tint.R, tint.G, tint.B, float32(26)/255)),
 		motionAttr(springSoftAttr),
 	).Children(func() {
-		myui.Text(text).Style(s.FontSize(11), s.FontWeight(600), s.TextColor(tint))
+		myui.Text(text).Style(s.FontSize(fontSize), s.FontWeight(600), s.TextColor(tint), s.NoWrap(true))
 	})
 }
 
@@ -938,8 +951,8 @@ func stateAlert(text string, tint s.Color, icon *myui.SVG) {
 		s.BorderColor(s.RGBA(tint.R, tint.G, tint.B, float32(42)/255)),
 		motionAttr(springSoftAttr),
 	).Role(myui.RoleStatus).Label(text).Children(func() {
-		myui.Icon(icon).Style(s.Width(14), s.Height(14), s.TextColor(tint))
-		myui.Text(text).Style(s.FontSize(11.5), s.TextColor(tint))
+		myui.Icon(icon).Style(s.Width(14), s.Height(14), s.NoShrink(true), s.TextColor(tint))
+		myui.Text(text).Style(s.Grow(1), s.MinWidth(0), s.FontSize(11.5), s.TextColor(tint))
 	})
 }
 

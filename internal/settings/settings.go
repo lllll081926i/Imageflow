@@ -56,9 +56,25 @@ type Settings struct {
 	// Collage keeps the collage page's parameters across sessions: a template, a
 	// canvas ratio and a set of annotations take minutes to put together, and
 	// losing them on every launch made the page expensive to use.
-	Collage      Collage      `json:"collage"`
-	Upscale      Upscale      `json:"upscale"`
-	UpscaleStats UpscaleStats `json:"upscale_stats"`
+	Collage      Collage                    `json:"collage"`
+	Upscale      Upscale                    `json:"upscale"`
+	UpscaleStats UpscaleStats               `json:"upscale_stats"`
+	ToolParams   map[string]json.RawMessage `json:"tool_params,omitempty"`
+	ToolPresets  map[string][]ToolPreset    `json:"tool_presets,omitempty"`
+	Recipes      []Recipe                   `json:"recipes,omitempty"`
+}
+
+// ToolPreset stores a user-named parameter snapshot for one tool.
+type ToolPreset struct {
+	Name   string          `json:"name"`
+	Params json.RawMessage `json:"params"`
+}
+
+// Recipe stores a user-saved multi-step pipeline configuration.
+type Recipe struct {
+	ID     string          `json:"id"`
+	Name   string          `json:"name"`
+	Config json.RawMessage `json:"config"`
 }
 
 type Upscale struct {
@@ -312,6 +328,52 @@ func (s *Settings) normalizeWith(executable, configurationPath string) {
 	}
 	s.Collage.normalize()
 	s.Upscale.Normalize()
+	if len(s.ToolParams) > 0 {
+		clean := make(map[string]json.RawMessage, len(s.ToolParams))
+		for k, raw := range s.ToolParams {
+			k = strings.TrimSpace(k)
+			if k != "" && len(raw) > 0 && json.Valid(raw) {
+				clean[k] = raw
+			}
+		}
+		s.ToolParams = clean
+	}
+	if len(s.ToolPresets) > 0 {
+		clean := make(map[string][]ToolPreset, len(s.ToolPresets))
+		for k, list := range s.ToolPresets {
+			k = strings.TrimSpace(k)
+			if k == "" {
+				continue
+			}
+			var out []ToolPreset
+			for _, p := range list {
+				name := strings.TrimSpace(p.Name)
+				if name != "" && len(p.Params) > 0 && json.Valid(p.Params) {
+					out = append(out, ToolPreset{Name: name, Params: p.Params})
+				}
+				if len(out) >= 24 {
+					break
+				}
+			}
+			if len(out) > 0 {
+				clean[k] = out
+			}
+		}
+		s.ToolPresets = clean
+	}
+	if len(s.Recipes) > 0 {
+		var clean []Recipe
+		for _, r := range s.Recipes {
+			name := strings.TrimSpace(r.Name)
+			if name != "" && len(r.Config) > 0 && json.Valid(r.Config) {
+				clean = append(clean, Recipe{ID: strings.TrimSpace(r.ID), Name: name, Config: r.Config})
+			}
+			if len(clean) >= 32 {
+				break
+			}
+		}
+		s.Recipes = clean
+	}
 }
 
 // normalize repairs a collage block read from an older or hand-edited file, so a

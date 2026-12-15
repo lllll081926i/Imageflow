@@ -62,9 +62,14 @@ type CropRequest struct {
 	Radius        int    `json:"radius"`
 	Background    string `json:"background"`
 	OutputFormat  string `json:"output_format"`
-	Quality       int    `json:"quality"`
-	AutoTrim      bool   `json:"auto_trim,omitempty"`
-	TrimTolerance int    `json:"trim_tolerance,omitempty"`
+	Quality       int     `json:"quality"`
+	AutoTrim      bool    `json:"auto_trim,omitempty"`
+	TrimTolerance int     `json:"trim_tolerance,omitempty"`
+	UseRect       bool    `json:"use_rect,omitempty"`
+	RectX         float64 `json:"rect_x,omitempty"`
+	RectY         float64 `json:"rect_y,omitempty"`
+	RectW         float64 `json:"rect_w,omitempty"`
+	RectH         float64 `json:"rect_h,omitempty"`
 }
 
 // CropBox cuts one image to a ratio and optionally scales it.
@@ -72,7 +77,7 @@ func CropBox(req CropRequest) Result {
 	if strings.TrimSpace(req.InputPath) == "" || strings.TrimSpace(req.OutputPath) == "" {
 		return Fail("BAD_INPUT", "缺少输入或输出路径")
 	}
-	if !req.AutoTrim && (req.RatioW <= 0 || req.RatioH <= 0) {
+	if !req.AutoTrim && !req.UseRect && (req.RatioW <= 0 || req.RatioH <= 0) {
 		return Fail("CROP_BAD_RATIO", "裁剪比例无效")
 	}
 	opened, err := codec.Open(req.InputPath)
@@ -114,7 +119,15 @@ func RenderCropImage(source image.Image, req CropRequest) (image.Image, error) {
 	if req.AutoTrim {
 		working = AutoTrimImage(working, req.TrimTolerance)
 	}
-	if req.RatioW > 0 && req.RatioH > 0 {
+	if req.UseRect {
+		b := working.Bounds()
+		sw, sh := b.Dx(), b.Dy()
+		x0 := clampInt(int(clampF(req.RectX, 0, 1)*float64(sw)+0.5), 0, max(0, sw-1))
+		y0 := clampInt(int(clampF(req.RectY, 0, 1)*float64(sh)+0.5), 0, max(0, sh-1))
+		rw := clampInt(int(clampF(req.RectW, 0, 1)*float64(sw)+0.5), 1, sw-x0)
+		rh := clampInt(int(clampF(req.RectH, 0, 1)*float64(sh)+0.5), 1, sh-y0)
+		working = imaging.Crop(working, image.Rect(b.Min.X+x0, b.Min.Y+y0, b.Min.X+x0+rw, b.Min.Y+y0+rh))
+	} else if req.RatioW > 0 && req.RatioH > 0 {
 		working = cropToRatio(working, req.RatioW, req.RatioH, req.Anchor)
 	} else if !req.AutoTrim {
 		return nil, errors.New("裁剪比例无效")

@@ -185,3 +185,27 @@ func TestCompressRejectsUnsafeRequests(t *testing.T) {
 		t.Fatalf("尺寸预算未生效：%+v", r)
 	}
 }
+
+func TestFormatBytesAndSizeChange(t *testing.T) {
+	if got := FormatBytes(512); got != "512 B" {
+		t.Fatalf("FormatBytes(512) = %q", got)
+	}
+	if got := FormatBytes(45 * 1024); got != "45.0 KB" {
+		t.Fatalf("FormatBytes(45KB) = %q", got)
+	}
+	if got := FormatBytes(842 * 1024); got != "842 KB" {
+		t.Fatalf("FormatBytes(842KB) = %q", got)
+	}
+	if got := FormatBytes(3269123); got != "3.1 MB" {
+		t.Fatalf("FormatBytes(3.1MB) = %q", got)
+	}
+	if got := FormatSizeChange(3269123, 842500); got != "3.1 MB → 823 KB (-74%)" {
+		t.Fatalf("FormatSizeChange(3.1MB->823KB) = %q", got)
+	}
+	if got := FormatSizeChange(3292528, 3240099); got != "3.14 MB → 3.09 MB (-2%)" {
+		t.Fatalf("FormatSizeChange close MB = %q", got)
+	}
+	if strings.Contains(FormatSizeChange(3269123, 842500), "字节") {
+		t.Fatal("FormatSizeChange must not use raw bytes wording")
+	}
+}

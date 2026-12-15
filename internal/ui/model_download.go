@@ -136,7 +136,7 @@ func (t *UpscaleTool) downloadPanel(a *App, st style) {
 			canDownload := t.canDownloadModel()
 			status := t.selectedModelStatus()
 			disabled := downloading || importing || a.IsRunning() || !canDownload || status.Installed && status.HashOK && t.env.Available
-			myui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(8)).Children(func() {
+			myui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
 				a.ghostButtonState(st, "一键下载", lucide.Download(), disabled, false, func() { t.startModelDownload(a, a.Settings.AIModelSource) })
 				myui.Text(state).Style(s.FontSize(11), s.TextColor(st.TextSub))
 				if downloading {
@@ -150,22 +150,21 @@ func (t *UpscaleTool) downloadPanel(a *App, st style) {
 				warnAlert(t.env.Reason)
 			}
 			if !upscale.ComponentDownloadSupported() {
-				warnAlert("当前平台暂无可用的 Upscayl 组件")
+				warnAlert("当前平台暂不支持本地 AI 放大")
 			}
 			if downloading {
 				received, total := t.downloadProgress.received.Load(), t.downloadProgress.total.Load()
-				message := fmt.Sprintf("正在下载 / 校验：%.1f MiB", float64(received)/(1<<20))
+				message := "下载中 " + humanSize(received)
 				if total > 0 {
-					message += fmt.Sprintf(" / %.1f MiB", float64(total)/(1<<20))
+					message += " / " + humanSize(total)
 				}
 				myui.Text(message).Style(s.FontSize(11), s.TextColor(st.TextSub))
 			} else if errors.Is(downloadErr, context.Canceled) {
 				myui.Text("下载已取消").Style(s.FontSize(11), s.TextColor(st.TextDim))
 			} else if downloadErr != nil {
 				warnAlert("模型下载失败：" + downloadErr.Error())
-			} else if model.Name != "" {
-				myui.Text("已下载并校验："+model.Name).Style(s.FontSize(11), s.TextColor(st.Success))
 			}
+			_ = model
 		})
 	})
 }

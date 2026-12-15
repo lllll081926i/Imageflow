@@ -26,10 +26,13 @@ type StitchRequest struct {
 	TargetHeight int      `json:"target_height"`
 	Gap          int      `json:"gap"`
 	Background   string   `json:"background"`
-	BorderMode   bool     `json:"border_mode"`
-	Border       int      `json:"border"`
-	OutputFormat string   `json:"output_format"`
-	Quality      int      `json:"quality"`
+	BorderMode   bool   `json:"border_mode"`
+	Border       int    `json:"border"`
+	OutputFormat string `json:"output_format"`
+	Quality      int    `json:"quality"`
+	SmartOverlap bool   `json:"smart_overlap,omitempty"`
+	TrimHeaderPx int    `json:"trim_header_px,omitempty"`
+	TrimFooterPx int    `json:"trim_footer_px,omitempty"`
 }
 
 // Stitch puts the inputs side by side or one under the other.
@@ -108,6 +111,11 @@ func StitchContext(ctx context.Context, req StitchRequest) Result {
 		out.Count = 1
 		out.Message = "frame"
 		return out
+	}
+
+	if req.SmartOverlap && direction == "vertical" && len(paths) >= 2 {
+		res, _, _ := stitchSmartVertical(ctx, paths, req, bg, target, quality)
+		return res
 	}
 
 	type itemMeta struct {

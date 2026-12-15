@@ -703,7 +703,7 @@ func (t *CollageTool) PreviewPanel(a *App) {
 				_ = a.panelRev()
 				rows := a.Session.Snapshot()
 				if dropped := droppedRows(len(rows), t.slotCount()); dropped > 0 && t.mode == collageAllInOne {
-					warnAlert(fmt.Sprintf("当前版式容纳 %d 张，超出 %d 张未排入；切换「每 N 张一张」可全部导出",
+					warnAlert(fmt.Sprintf("当前布局容纳 %d 张，超出 %d 张未排入",
 						t.slotCount(), dropped))
 				}
 			})
@@ -1835,11 +1835,9 @@ func (t *CollageTool) markSection(a *App) {
 			myui.Dynamic(func() {
 				_ = a.panelRev()
 				_ = t.previewRev.Get()
-				status := "未选中标注"
 				if t.selectedMark >= 0 && t.selectedMark < len(t.marks) {
-					status = fmt.Sprintf("已选 %s", annotateKindLabel(t.marks[t.selectedMark].Kind))
+					statusPill(fmt.Sprintf("已选 %s", annotateKindLabel(t.marks[t.selectedMark].Kind)), st.Brand)
 				}
-				statusPill(status, st.TextDim)
 			})
 		})
 		myui.Dynamic(func() {
@@ -2026,12 +2024,8 @@ func (t *CollageTool) exportSection(a *App) {
 	st := styles()
 	sectionCard("导出", func() {
 		segmentedOn(&t.mode, []string{"全部合成一张", "每 N 张一张"}, nil)
-		myui.Text(func() string {
-			_ = a.panelRev()
-			return fmt.Sprintf("当前布局每张画布放 %d 张", t.slotCount())
-		}).Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim))
 		myui.Show(func() bool { _ = a.panelRev(); return t.mode == collagePerSlot }, func() {
-			sliderRow("最多输出组数", &t.maxBatch, 1, 64, 1, "%.0f")
+			sliderRow("组数上限", &t.maxBatch, 1, 64, 1, "%.0f")
 		})
 		segmentedOn(&t.format, []string{"PNG", "JPG", "WebP"}, nil)
 		myui.Show(func() bool { _ = a.panelRev(); return t.format != 0 }, func() {

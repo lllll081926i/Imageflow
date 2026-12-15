@@ -135,13 +135,12 @@ func (t *UpscaleTool) PreviewPanel(a *App) {
 				t.resetComparison()
 			}
 			zoomSig := myui.NewSignal(t.zoom)
-			heading := "原图 · 放大后可滑动对比"
+			heading := "原图"
 			if pair.after != nil {
-				heading = fmt.Sprintf("左：原图 %d × %d  ·  右：结果 %d × %d", pair.width, pair.height, result.report.Width, result.report.Height)
+				heading = fmt.Sprintf("%d × %d → %d × %d", pair.width, pair.height, result.report.Width, result.report.Height)
 			}
 			myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-				myui.Text(heading).Style(s.FontSize(11), s.TextColor(st.TextSub), s.SingleLine(true)).Tooltip(heading)
-				myui.Spacer().Style(s.Grow(1))
+				myui.Text(heading).Style(s.Grow(1), s.MinWidth(0), s.FontSize(11), s.TextColor(st.TextSub), s.SingleLine(true)).Tooltip(heading)
 				if pair.after != nil {
 					myui.Dynamic(func() {
 						statusPill(fmt.Sprintf("%.0f%%", zoomSig.Get()), st.Brand)
@@ -166,7 +165,7 @@ func (t *UpscaleTool) PreviewPanel(a *App) {
 				OnShortcut(0, myui.KeyLeft, func() { a.movePreview(-1) }).
 				OnShortcut(0, myui.KeyRight, func() { a.movePreview(1) })
 			if pair.after != nil {
-				canvas = canvas.Tooltip("拖动对比分隔线；滚轮缩放；右键拖动平移；双击复位")
+				canvas = canvas.Tooltip("拖动对比 · 滚轮缩放 · 右键平移 · 双击复位")
 			}
 			canvas.OnScroll(func(ev myui.ScrollEvent) bool {
 				bounds := t.comparisonHandle.Bounds()
@@ -553,9 +552,9 @@ func (t *UpscaleTool) advancedPanel(a *App, st style) {
 	myui.Show(func() bool { _ = a.panelRev(); return t.advanced }, func() {
 		revealBlock("upscale-advanced-panel", func() {
 			sectionCard("推理设置", func() {
-				sliderRow("Tile（0 = 自动）", &t.tile, 0, 512, 32, "%.0f")
-				switchField(&t.tta, "启用 TTA（提升画质，耗时增加）")
-				labeledText("GPU ID", &t.gpuIDs, "自动，或 0,1")
+				sliderRow("分块大小", &t.tile, 0, 512, 32, "%.0f")
+				switchField(&t.tta, "画质增强 (TTA)")
+				labeledText("指定显卡", &t.gpuIDs, "自动")
 			})
 			sectionCard("自定义模型", func() {
 				index := t.importScale - 2

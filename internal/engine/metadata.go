@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
 	"io"
 	"os"
 	"path/filepath"
@@ -168,7 +171,11 @@ func StripMetadataLossless(inputPath, outputPath string) Result {
 	res.InputSize = inSize
 	res.OutputPath, res.Width, res.Height = outputPath, w, h
 	saved := max(int64(0), res.InputSize-res.OutputSize)
-	res.Message = fmt.Sprintf("无损脱敏完成（清除 %d 字节隐私元数据）", saved)
+	if saved > 0 {
+		res.Message = fmt.Sprintf("已清除 %s 隐私元数据", FormatBytes(saved))
+	} else {
+		res.Message = "无隐私元数据，已原样导出"
+	}
 	return res
 }
 
@@ -327,4 +334,131 @@ func stripWebPMetadata(src []byte) ([]byte, error) {
 	out.Write(sz[:])
 	_, _ = io.Copy(&out, &body)
 	return out.Bytes(), nil
+}
+
+// RenderExifFrame adds a classic minimalist photography border beneath src displaying camera,
+// lens, exposure specs (focal length / aperture / shutter / ISO), and capture date.
+func RenderExifFrame(src image.Image, rep MetadataReport, dark bool) (*image.NRGBA, error) {
+	if src == nil {
+		return nil, fmt.Errorf("缺少源图像")
+	}
+	photo := asNRGBA(src)
+	pw, ph := photo.Bounds().Dx(), photo.Bounds().Dy()
+	pad := clamp(min(pw, ph)/36, 16, 72)
+	footerH := clamp(max(pw, ph)/9, 76, 220)
+	outW := pw + pad*2
+	outH := ph + pad + footerH
+	if err := output.CheckSize(outW, outH); err != nil {
+		return nil, err
+	}
+
+	bg := color.NRGBA{255, 255, 255, 255}
+	primary := color.NRGBA{20, 22, 26, 255}
+	secondary := color.NRGBA{116, 122, 134, 255}
+	divider := color.NRGBA{226, 228, 234, 255}
+	if dark {
+		bg = color.NRGBA{18, 20, 24, 255}
+		primary = color.NRGBA{242, 244, 248, 255}
+		secondary = color.NRGBA{150, 156, 168, 255}
+		divider = color.NRGBA{52, 56, 66, 255}
+	}
+
+	canvas := image.NewNRGBA(image.Rect(0, 0, outW, outH))
+	fillRect(canvas, 0, 0, float64(outW), float64(outH), bg)
+	draw.Draw(canvas, image.Rect(pad, pad, pad+pw, pad+ph), photo, photo.Bounds().Min, draw.Src)
+
+	leftTitle := strings.TrimSpace(strings.Join(nonEmptyStrings(rep.Make, rep.Model), " "))
+	if leftTitle == "" {
+		leftTitle = strings.TrimSuffix(filepath.Base(rep.Path), filepath.Ext(rep.Path))
+	}
+	if leftTitle == "" {
+		leftTitle = "SHOT ON CAMERA"
+	}
+	specW, specH := rep.Width, rep.Height
+	if specW <= 0 || specH <= 0 {
+		specW, specH = pw, ph
+	}
+	leftSub := strings.TrimSpace(rep.Lens)
+	rightTitle := strings.Join(nonEmptyStrings(rep.FocalLength, rep.FNumber, rep.Exposure, rep.ISO), "  ")
+	if rightTitle == "" {
+		rightTitle = fmt.Sprintf("%d × %d", specW, specH)
+	} else if leftSub == "" && specW > 0 && specH > 0 {
+		leftSub = fmt.Sprintf("%d × %d", specW, specH)
+	}
+	rightSub := strings.TrimSpace(rep.DateTime)
+
+	titleSize := clamp(footerH*26/100, 14, 48)
+	subSize := clamp(footerH*17/100, 11, 30)
+	barTop := float32(pad + ph)
+	centerY := barTop + float32(footerH)*0.50
+	titleY := centerY - float32(subSize)*0.22
+	subY := centerY + float32(subSize)*1.05
+	if leftSub == "" {
+		titleY = centerY + float32(titleSize)*0.34
+	}
+	_, _ = DrawText(canvas, leftTitle, float32(pad), titleY, TextOptions{Size: titleSize, Color: primary, Bold: true})
+	if leftSub != "" {
+		_, _ = DrawText(canvas, leftSub, float32(pad), subY, TextOptions{Size: subSize, Color: secondary})
+	}
+
+	fontMu.Lock()
+	titleFace, tErr := FontFace("", titleSize, 72, true)
+	subFace, sErr := FontFace("", subSize, 72, false)
+	var rTitleW, rSubW float32
+	if tErr == nil {
+		rTitleW = measureLocked(rightTitle, titleFace)
+	}
+	if sErr == nil && rightSub != "" {
+		rSubW = measureLocked(rightSub, subFace)
+	}
+	fontMu.Unlock()
+
+	rTitleY := centerY - float32(subSize)*0.22
+	if rightSub == "" {
+		rTitleY = centerY + float32(titleSize)*0.34
+	}
+	rightEdge := float32(outW - pad)
+	_, _ = DrawText(canvas, rightTitle, max(float32(pad), rightEdge-rTitleW), rTitleY, TextOptions{Size: titleSize, Color: primary, Bold: true})
+	if rightSub != "" {
+		_, _ = DrawText(canvas, rightSub, max(float32(pad), rightEdge-rSubW), subY, TextOptions{Size: subSize, Color: secondary})
+	}
+	divX := rightEdge - max(rTitleW, rSubW) - float32(pad)*0.55
+	if divX > float32(pad)+float32(pw)*0.45 {
+		fillRect(canvas, float64(divX), float64(barTop)+float64(footerH)*0.26, float64(divX+1.5), float64(barTop)+float64(footerH)*0.74, divider)
+	}
+	return canvas, nil
+}
+
+// ExportExifFrame renders an EXIF camera spec frame around inputPath and writes outputPath.
+func ExportExifFrame(inputPath, outputPath string, dark bool) Result {
+	if strings.TrimSpace(inputPath) == "" || strings.TrimSpace(outputPath) == "" {
+		return Fail("BAD_INPUT", "缺少输入或输出路径")
+	}
+	rep, _ := InspectMetadata(inputPath)
+	opened, err := codec.OpenSRGB(inputPath)
+	if err != nil {
+		return Fail("READ_FAILED", err.Error())
+	}
+	framed, err := RenderExifFrame(opened.Image, rep, dark)
+	if err != nil {
+		return Fail("OUTPUT_TOO_LARGE", err.Error())
+	}
+	if err := codec.Save(framed, outputPath, codec.SaveOptions{Quality: 95, SRGB: true}); err != nil {
+		return Fail("WRITE_FAILED", err.Error())
+	}
+	res := withSizes(OK(), inputPath, outputPath)
+	res.OutputPath = outputPath
+	res.Width, res.Height = framed.Bounds().Dx(), framed.Bounds().Dy()
+	res.Message = "已生成 EXIF 摄影边框"
+	return res
+}
+
+func nonEmptyStrings(vals ...string) []string {
+	out := make([]string, 0, len(vals))
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }

@@ -30,6 +30,7 @@ type CropTool struct {
 	bgHex         string
 	format        string
 	quality       float64
+	canvas        cropCanvasState
 }
 
 func (t *CropTool) ID() string      { return ToolCrop }
@@ -83,7 +84,7 @@ func (t *CropTool) Panel(a *App) {
 		choiceGrid(&t.ratio, labels, 3)
 		myui.Show(func() bool { _ = a.panelRev(); return t.ratio == len(engine.CropRatios) }, func() {
 			myui.Column().Style(s.Gap(5)).Children(func() {
-				label("自定义比例（宽:高）")
+				label("自定义比例")
 				_, valid := engine.ParseCropRatio(t.customText)
 				textFieldState(&t.customText, "5:4", !valid)
 			})
@@ -101,7 +102,7 @@ func (t *CropTool) Panel(a *App) {
 		anchorSectionRow(styles(), anchorPosition(t.anchor), func(position string) {
 			t.anchor = indexOf(engine.CropAnchors, position)
 		})
-		switchField(&t.autoTrim, "先自动裁去四周留白 / 透明边")
+		switchField(&t.autoTrim, "自动裁去留白")
 		myui.Show(func() bool { _ = a.panelRev(); return t.autoTrim }, func() {
 			revealBlock("crop-autotrim-tol", func() {
 				sliderRow("去边容差", &t.trimTolerance, 0, 60, 2, "%.0f")
@@ -110,16 +111,16 @@ func (t *CropTool) Panel(a *App) {
 	})
 
 	sectionCard("输出尺寸", func() {
-		segmentedOn(&t.scale, []string{"保持裁剪像素", "缩放到固定尺寸"}, nil)
+		segmentedOn(&t.scale, []string{"原尺寸", "固定尺寸"}, nil)
 		myui.Show(func() bool { _ = a.panelRev(); return t.scale == 1 }, func() {
 			revealBlock("crop-fixed-size", func() {
 				numberPair("宽", &t.outWidth, 8, 16000, 8, "高", &t.outHeight, 8, 16000, 8)
 			})
 		})
-		sliderRow("圆角（占短边 %）", &t.radius, 0, 50, 1, "%.0f%%")
+		sliderRow("圆角", &t.radius, 0, 50, 1, "%.0f%%")
 		myui.Show(func() bool { _ = a.panelRev(); return t.radius > 0 }, func() {
 			revealBlock("crop-radius-bg", func() {
-				switchField(&t.transparentBG, "圆角外保持透明（PNG / WebP）")
+				switchField(&t.transparentBG, "透明背景")
 				myui.Show(func() bool { _ = a.panelRev(); return !t.transparentBG }, func() {
 					labeledColorFieldOn("圆角外颜色", &t.background, func(_ s.Color, h string) { t.bgHex = h })
 				})
@@ -169,6 +170,10 @@ func (t *CropTool) request() engine.CropRequest {
 		Radius: int(t.radius), Background: bg, OutputFormat: t.format, Quality: int(t.quality),
 		AutoTrim: t.autoTrim, TrimTolerance: int(t.trimTolerance),
 	}
+	if t.canvas.useRect {
+		req.UseRect = true
+		req.RectX, req.RectY, req.RectW, req.RectH = t.canvas.rectX, t.canvas.rectY, t.canvas.rectW, t.canvas.rectH
+	}
 	if t.scale == 1 {
 		req.ScaledWidth, req.ScaledHeight = int(t.outWidth), int(t.outHeight)
 	}
@@ -177,15 +182,17 @@ func (t *CropTool) request() engine.CropRequest {
 
 // IconTool generates an application icon bundle.
 type IconTool struct {
-	padding     float64
-	radius      float64
-	background  s.Color
-	bgHex       string
+	padding      float64
+	radius       float64
+	fitMode      int // 0=cover, 1=contain
+	background   s.Color
+	bgHex        string
 	withICO      bool
 	withFav      bool
 	withSVG      bool
 	withICNS     bool
 	withManifest bool
+	appName      string
 	initialised  bool
 }
 
@@ -210,40 +217,29 @@ func (t *IconTool) Panel(a *App) {
 	t.ensure()
 	st := styles()
 	sectionCard("画布", func() {
+		segmented(&t.fitMode, []string{"裁切填满", "等比留白"})
 		sliderRow("内边距", &t.padding, 0, 30, 1, "%.0f%%")
 		sliderRow("圆角", &t.radius, 0, 50, 1, "%.0f%%")
 		myui.Dynamic(func() {
 			_ = a.panelRev()
-			if t.padding > 0 || t.radius > 0 {
+			if t.padding > 0 || t.radius > 0 || t.fitMode == 1 {
 				if t.bgHex == "" {
-					// A blank background has no colour to show. Rendering the field anyway
-					// painted #000000, which read as black rather than as transparent.
 					myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-						myui.Text("边距填充色").Style(s.FontSize(12), s.TextColor(st.TextSub))
+						myui.Text("背景色").Style(s.FontSize(12), s.TextColor(st.TextSub))
 						myui.Spacer().Style(s.Grow(1))
 						statusPill("透明", st.TextDim)
 					})
 					myui.Row().Style(s.Width(s.Fill)).Children(func() {
-						a.ghostButton(st, "指定填充色", lucide.Palette(), func() {
+						a.ghostButton(st, "选择颜色", lucide.Palette(), func() {
 							t.bgHex = "#FFFFFF"
 							t.background = colorOf(t.bgHex)
 							a.bumpPanel()
 						})
 					})
 				} else {
-					myui.Column().Style(s.Gap(5)).Children(func() {
-						label("边距填充色")
-						before := t.background
-						colorField(&t.background)
-						myui.Watch(func() int { return a.panelRev() }, func(_, _ int) {
-							if t.background != before {
-								before = t.background
-								t.bgHex = hexOf(t.background)
-							}
-						})
-					})
+					labeledColorFieldOn("背景色", &t.background, func(_ s.Color, h string) { t.bgHex = h })
 					myui.Row().Style(s.Width(s.Fill)).Children(func() {
-						a.ghostButton(st, "用透明背景", lucide.Eraser(), func() {
+						a.ghostButton(st, "设为透明", lucide.Eraser(), func() {
 							t.bgHex = ""
 							t.background = s.Color{}
 							a.bumpPanel()
@@ -270,18 +266,41 @@ func (t *IconTool) Panel(a *App) {
 		switchRow(styles(), "icon.ico", &t.withICO)
 		switchRow(styles(), "favicon.ico", &t.withFav)
 		switchRow(styles(), "icon.svg", &t.withSVG)
-		switchRow(styles(), "icon.icns（macOS 应用图标）", &t.withICNS)
-		switchRow(styles(), "site.webmanifest（PWA 清单）", &t.withManifest)
+		switchRow(styles(), "icon.icns (macOS)", &t.withICNS)
+		switchRow(styles(), "site.webmanifest (PWA)", &t.withManifest)
+		myui.Show(func() bool { _ = a.panelRev(); return t.withManifest }, func() {
+			revealBlock("icon-manifest-name", func() {
+				labeledText("应用名称", &t.appName, "App")
+			})
+		})
 	})
 }
 
-func (t *IconTool) PreviewCaption(a *App) string { return "图标源图" }
+func (t *IconTool) PreviewCaption(a *App) string { return "图标预览" }
+
+func (t *IconTool) previewRequest() engine.IconRequest {
+	t.ensure()
+	fit := "cover"
+	if t.fitMode == 1 {
+		fit = "contain"
+	}
+	return engine.IconRequest{
+		Padding:    int(t.padding),
+		Radius:     int(t.radius),
+		Background: t.bgHex,
+		FitMode:    fit,
+	}
+}
 
 func (t *IconTool) Run(a *App) {
 	t.ensure()
 	padding, radius, bg := int(t.padding), int(t.radius), t.bgHex
 	withICO, withFav, withSVG := t.withICO, t.withFav, t.withSVG
-	withICNS, withManifest := t.withICNS, t.withManifest
+	withICNS, withManifest, appName := t.withICNS, t.withManifest, t.appName
+	fit := "cover"
+	if t.fitMode == 1 {
+		fit = "contain"
+	}
 	a.runDirBatch("图标", "_icons", func(_ context.Context, _ int, item batch.Item, dir string) engine.Result {
 		return engine.BuildIconSet(engine.IconRequest{
 			InputPath:    item.Path,
@@ -289,6 +308,8 @@ func (t *IconTool) Run(a *App) {
 			Padding:      padding,
 			Radius:       radius,
 			Background:   bg,
+			FitMode:      fit,
+			AppName:      appName,
 			Sizes:        engine.IconLadder,
 			WithICO:      withICO,
 			WithFavicon:  withFav,

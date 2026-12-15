@@ -25,6 +25,36 @@ func swatchCount(requested int) int {
 	return requested
 }
 
+// ExtractColorsFromImage extracts the dominant theme color and count palette colors in memory.
+func ExtractColorsFromImage(src image.Image, count int) PaletteResult {
+	if src == nil {
+		return PaletteResult{}
+	}
+	size := swatchCount(count)
+	probe := imaging.Fit(src, 256, 256, imaging.Linear)
+	pal, counts := medianCut(probe, size+1, 1, 16, false)
+	type entry struct {
+		c color.NRGBA
+		n int
+	}
+	entries := make([]entry, len(pal))
+	for i, c := range pal {
+		entries[i] = entry{c: c, n: counts[i]}
+	}
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].n > entries[j].n })
+	if len(entries) == 0 {
+		return PaletteResult{}
+	}
+	pr := PaletteResult{ThemeColor: hex(entries[0].c)}
+	for i := 1; i < len(entries) && len(pr.Colors) < size; i++ {
+		pr.Colors = append(pr.Colors, hex(entries[i].c))
+	}
+	for len(pr.Colors) < size {
+		pr.Colors = append(pr.Colors, pr.ThemeColor)
+	}
+	return pr
+}
+
 func ExtractPalette(req PaletteRequest) (Result, PaletteResult) {
 	size := swatchCount(req.Colors)
 	res := OK()
@@ -37,27 +67,10 @@ func ExtractPalette(req PaletteRequest) (Result, PaletteResult) {
 		res = Fail("READ_FAILED", err.Error())
 		return res, PaletteResult{}
 	}
-	probe := imaging.Fit(opened.Image, 256, 256, imaging.Linear)
-	pal, counts := medianCut(probe, size+1, 1, 16, false)
-	type entry struct {
-		c color.NRGBA
-		n int
-	}
-	entries := make([]entry, len(pal))
-	for i, c := range pal {
-		entries[i] = entry{c: c, n: counts[i]}
-	}
-	sort.SliceStable(entries, func(i, j int) bool { return entries[i].n > entries[j].n })
-	if len(entries) == 0 {
+	pr := ExtractColorsFromImage(opened.Image, size)
+	if pr.ThemeColor == "" {
 		res = Fail("PALETTE_EMPTY", "无法提取颜色")
 		return res, PaletteResult{}
-	}
-	pr := PaletteResult{ThemeColor: hex(entries[0].c)}
-	for i := 1; i < len(entries) && len(pr.Colors) < size; i++ {
-		pr.Colors = append(pr.Colors, hex(entries[i].c))
-	}
-	for len(pr.Colors) < size {
-		pr.Colors = append(pr.Colors, pr.ThemeColor)
 	}
 	res.Count = len(pr.Colors) + 1
 

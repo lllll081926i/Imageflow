@@ -85,7 +85,11 @@ func (a *App) importPaths(raw []string, publish func(func())) {
 				a.syncImporting()
 				a.syncItems()
 				if ctx.Err() == nil && pending == 0 {
-					a.SetStatus(fmt.Sprintf("导入完成：%d 张，跳过 %d 项", a.Session.Len(), failed.Load()))
+					if n := failed.Load(); n > 0 {
+						a.SetStatus(fmt.Sprintf("导入完成：%d 张，跳过 %d 项", a.Session.Len(), n))
+					} else {
+						a.SetStatus(fmt.Sprintf("导入完成：%d 张", a.Session.Len()))
+					}
 				}
 			})
 		}()

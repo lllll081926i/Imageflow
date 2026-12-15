@@ -40,6 +40,18 @@ func (a *App) runOutputBatchWithConcurrency(verb string, concurrency int, plan f
 	a.resetPlan()
 	cancel := &batch.Cancel{}
 	rows := a.Session.Snapshot()
+	a.mu.Lock()
+	singlePath := a.singleItemPath
+	a.singleItemPath = ""
+	a.mu.Unlock()
+	if singlePath != "" {
+		for _, r := range rows {
+			if r.Path == singlePath {
+				rows = []batch.Item{r}
+				break
+			}
+		}
+	}
 	a.Session.Mu.Lock()
 	a.Session.Cancel = cancel
 	a.Session.Mu.Unlock()

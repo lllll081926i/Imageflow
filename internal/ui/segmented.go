@@ -18,10 +18,18 @@ var segmentSlide = myui.Animation{
 
 // segmentedSwitch draws the switch and reports the chosen index.
 func segmentedSwitch(selected *int, options []string) {
-	segmentedSwitchOn(selected, options, nil)
+	segmentedSwitchSized(selected, options, nil, 30, 3, 12)
+}
+
+func segmentedSwitchCompact(selected *int, options []string) {
+	segmentedSwitchSized(selected, options, nil, 22, 2, 11)
 }
 
 func segmentedSwitchOn(selected *int, options []string, onSelect func(int)) {
+	segmentedSwitchSized(selected, options, onSelect, 30, 3, 12)
+}
+
+func segmentedSwitchSized(selected *int, options []string, onSelect func(int), cellHeight, pad, fontSize float32) {
 	st := styles()
 	if len(options) == 0 {
 		return
@@ -56,7 +64,7 @@ func segmentedSwitchOn(selected *int, options []string, onSelect func(int)) {
 
 	track := myui.Row().Ref(&trackEl).Style(
 		s.Width(s.Fill),
-		s.Padding(3),
+		s.Padding(pad),
 		s.Radius(st.RadiusControl),
 		s.Background(st.Recessed),
 	).Label(func() string {
@@ -72,7 +80,7 @@ func segmentedSwitchOn(selected *int, options []string, onSelect func(int)) {
 			return
 		}
 		n := float32(len(options))
-		pill := (r.W - 6) / n
+		pill := (r.W - pad*2) / n
 		if pill <= 0 {
 			return
 		}
@@ -80,8 +88,8 @@ func segmentedSwitchOn(selected *int, options []string, onSelect func(int)) {
 		if !motionReduced {
 			cur = posAnim.Peek()
 		}
-		x := r.X + 3 + cur*pill
-		pillRect := myui.Rect{X: x, Y: r.Y + 3, W: pill, H: r.H - 6}
+		x := r.X + pad + cur*pill
+		pillRect := myui.Rect{X: x, Y: r.Y + pad, W: pill, H: r.H - pad*2}
 		p.Shadow(pillRect, st.RadiusPill, 0, 1, 3, 0, s.RGBA(0, 0, 0, 0.08))
 		p.Fill(pillRect, st.Card, st.RadiusPill)
 		p.Border(pillRect, st.Divider, 1, st.RadiusPill)
@@ -92,7 +100,7 @@ func segmentedSwitchOn(selected *int, options []string, onSelect func(int)) {
 			index := i
 			cell := myui.ButtonBase().Style(
 				s.Grow(1),
-				s.Height(30),
+				s.Height(cellHeight),
 				s.Radius(st.RadiusPill),
 				s.Align(s.Center),
 				s.Justify(s.Center),
@@ -110,7 +118,8 @@ func segmentedSwitchOn(selected *int, options []string, onSelect func(int)) {
 
 			cell.Children(func() {
 				myui.Text(option).Style(
-					s.FontSize(12),
+					s.FontSize(fontSize),
+					s.NoWrap(true),
 					s.Dynamic(func() s.Attr {
 						if selSig.Get() == index {
 							return s.Of(s.FontWeight(600), s.TextColor(st.Text))

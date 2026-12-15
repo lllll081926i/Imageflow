@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -186,4 +187,54 @@ func saveResult(ctx context.Context, img image.Image, target string, opts codec.
 		return withSizes(out, inPath, target)
 	}
 	return out
+}
+
+// FormatBytes formats a byte count in human-readable units (B / KB / MB / GB).
+func FormatBytes(bytes int64) string {
+	return formatBytesPrecision(bytes, 1)
+}
+
+func formatBytesPrecision(bytes int64, decimals int) string {
+	if bytes < 0 {
+		bytes = 0
+	}
+	const unit = 1024
+	if bytes < unit {
+		return fmt.Sprintf("%d B", bytes)
+	}
+	div, exp := int64(unit), 0
+	for n := bytes / unit; n >= unit && exp < 3; n /= unit {
+		div *= unit
+		exp++
+	}
+	val := float64(bytes) / float64(div)
+	if exp == 0 && decimals == 1 && val >= 100 {
+		return fmt.Sprintf("%.0f KB", val)
+	}
+	return fmt.Sprintf("%.*f %cB", decimals, val, "KMGT"[exp])
+}
+
+// FormatSizeChange formats an input-to-output size transition in KB/MB along with percentage delta.
+func FormatSizeChange(inSize, outSize int64) string {
+	from := FormatBytes(inSize)
+	to := FormatBytes(outSize)
+	if inSize != outSize && from == to && inSize >= 1024 && outSize >= 1024 {
+		from = formatBytesPrecision(inSize, 2)
+		to = formatBytesPrecision(outSize, 2)
+	}
+	if inSize <= 0 {
+		return fmt.Sprintf("%s → %s", from, to)
+	}
+	if outSize < inSize {
+		saved := math.Round(float64(inSize-outSize) / float64(inSize) * 100)
+		if saved >= 1 {
+			return fmt.Sprintf("%s → %s (-%.0f%%)", from, to, saved)
+		}
+	} else if outSize > inSize {
+		grew := math.Round(float64(outSize-inSize) / float64(inSize) * 100)
+		if grew >= 1 {
+			return fmt.Sprintf("%s → %s (+%.0f%%)", from, to, grew)
+		}
+	}
+	return fmt.Sprintf("%s → %s", from, to)
 }

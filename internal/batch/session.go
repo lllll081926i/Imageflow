@@ -1,6 +1,7 @@
 package batch
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -333,6 +334,31 @@ func cloneSettings(s settings.Settings) settings.Settings {
 	// append into the UI thread's backing array.
 	s.Collage.Marks = append([]settings.CollageMark(nil), s.Collage.Marks...)
 	s.Collage.GridParents = append([]int(nil), s.Collage.GridParents...)
+	if len(s.ToolParams) > 0 {
+		cp := make(map[string]json.RawMessage, len(s.ToolParams))
+		for k, v := range s.ToolParams {
+			cp[k] = append(json.RawMessage(nil), v...)
+		}
+		s.ToolParams = cp
+	}
+	if len(s.ToolPresets) > 0 {
+		cp := make(map[string][]settings.ToolPreset, len(s.ToolPresets))
+		for k, list := range s.ToolPresets {
+			out := make([]settings.ToolPreset, len(list))
+			for i, p := range list {
+				out[i] = settings.ToolPreset{Name: p.Name, Params: append(json.RawMessage(nil), p.Params...)}
+			}
+			cp[k] = out
+		}
+		s.ToolPresets = cp
+	}
+	if len(s.Recipes) > 0 {
+		cp := make([]settings.Recipe, len(s.Recipes))
+		for i, r := range s.Recipes {
+			cp[i] = settings.Recipe{ID: r.ID, Name: r.Name, Config: append(json.RawMessage(nil), r.Config...)}
+		}
+		s.Recipes = cp
+	}
 	return s
 }
 

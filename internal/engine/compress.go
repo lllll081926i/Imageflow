@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"image"
@@ -105,152 +106,23 @@ func Compress(req CompressRequest) Result {
 	if err = output.CheckSize(cfg.Width, cfg.Height); err != nil {
 		return Fail("OUTPUT_TOO_LARGE", err.Error())
 	}
-	quality := req.Quality
-	if quality == 0 {
-		quality = 80
-	}
 	var data []byte
 	width, height := cfg.Width, cfg.Height
 	actualFormat := format
 
-	encodeOnce := func(img image.Image, fmtName string, q int) ([]byte, error) {
-		if fmtName == "png" && req.LossyPNG && !req.Lossless {
-			colors := req.PNGColors
-			if colors < 16 || colors > 256 {
-				colors = clamp(q*2+32, 32, 255)
-			}
-			pal := toPaletted(img, colors)
-			var buf bytes.Buffer
-			enc := png.Encoder{CompressionLevel: png.BestCompression}
-			if err := enc.Encode(&buf, pal); err != nil {
-				return nil, err
-			}
-			return buf.Bytes(), nil
-		}
-		d, err := codec.CompressBytes(img, fmtName, q, req.Lossless)
-		if err == nil {
-			d, err = codec.PreserveMetadata(d, fmtName, req.InputPath, false)
-		}
-		return d, err
-	}
-
-	encodeToTargetKB := func(srcImg image.Image, fmtName string, limitBytes int) ([]byte, int, int, error) {
-		sb := srcImg.Bounds()
-		w, h := sb.Dx(), sb.Dy()
-		if fmtName == "png" {
-			lo, hi := 8, 255
-			var best []byte
-			for lo <= hi {
-				mid := (lo + hi) / 2
-				pal := toPaletted(srcImg, mid)
-				var buf bytes.Buffer
-				enc := png.Encoder{CompressionLevel: png.BestCompression}
-				if eerr := enc.Encode(&buf, pal); eerr != nil {
-					return nil, w, h, eerr
-				}
-				d := buf.Bytes()
-				if len(d) <= limitBytes {
-					best = d
-					lo = mid + 1
-				} else {
-					hi = mid - 1
-				}
-			}
-			if best != nil {
-				return best, w, h, nil
-			}
-			// Fallback: 8-color palette, then gentle scale down if still above target.
-			curImg := srcImg
-			var last []byte
-			for step := range 4 {
-				if step > 0 {
-					cb := curImg.Bounds()
-					w, h = max(1, cb.Dx()*3/4), max(1, cb.Dy()*3/4)
-					curImg = imaging.Resize(curImg, w, h, imaging.Lanczos)
-				}
-				pal := toPaletted(curImg, 8)
-				var buf bytes.Buffer
-				enc := png.Encoder{CompressionLevel: png.BestCompression}
-				if eerr := enc.Encode(&buf, pal); eerr != nil {
-					return nil, w, h, eerr
-				}
-				last = buf.Bytes()
-				if len(last) <= limitBytes {
-					break
-				}
-			}
-			return last, w, h, nil
-		}
-		lo, hi := 15, 95
-		var best []byte
-		for lo <= hi {
-			mid := (lo + hi) / 2
-			d, cerr := encodeOnce(srcImg, fmtName, mid)
-			if cerr != nil {
-				return nil, w, h, cerr
-			}
-			if len(d) <= limitBytes {
-				best = d
-				lo = mid + 1
-			} else {
-				hi = mid - 1
-			}
-		}
-		if best != nil {
-			return best, w, h, nil
-		}
-		curImg := srcImg
-		var last []byte
-		for range 3 {
-			cb := curImg.Bounds()
-			w, h = max(1, cb.Dx()*3/4), max(1, cb.Dy()*3/4)
-			curImg = imaging.Resize(curImg, w, h, imaging.Lanczos)
-			d, cerr := encodeOnce(curImg, fmtName, 30)
-			if cerr != nil {
-				return nil, w, h, cerr
-			}
-			last = d
-			if len(d) <= limitBytes {
-				break
-			}
-		}
-		return last, w, h, nil
-	}
-
-	if format == "smallest" {
+	if source == "png" && format == "png" && !req.LossyPNG && req.TargetKB == 0 {
+		data, err = pngopt.OptimizeFile(inAbs)
+	} else {
 		opened, openErr := codec.Open(req.InputPath)
 		if openErr != nil {
 			return Fail("READ_FAILED", openErr.Error())
 		}
-		width, height = opened.Width, opened.Height
-		candidates := []string{"webp", "avif", "jpg"}
-		if !imageIsOpaque(opened.Image) {
-			candidates = []string{"webp", "avif", "png"}
-		}
-		var bestBytes []byte
-		var bestFmt string
-		bestW, bestH := width, height
-		for _, cand := range candidates {
-			var d []byte
-			var cw, ch int
-			var cerr error
-			if req.TargetKB > 0 && !req.Lossless {
-				d, cw, ch, cerr = encodeToTargetKB(opened.Image, cand, req.TargetKB*1024)
-			} else {
-				d, cerr = encodeOnce(opened.Image, cand, quality)
-				cw, ch = width, height
-			}
-			if cerr != nil || len(d) == 0 {
-				continue
-			}
-			if bestBytes == nil || len(d) < len(bestBytes) {
-				bestBytes, bestFmt, bestW, bestH = d, cand, cw, ch
-			}
-		}
-		if bestBytes == nil {
-			return Fail("ENCODE_FAILED", "自动选最小格式编码失败")
-		}
-		data, actualFormat, width, height = bestBytes, bestFmt, bestW, bestH
+		data, actualFormat, width, height, err = EncodeImage(context.Background(), opened.Image, format, req)
+	}
+	if err != nil {
+		return Fail("ENCODE_FAILED", err.Error())
+	}
+	if format == "smallest" {
 		target = ensureExtension(req.OutputPath, actualFormat)
 		if req.ConflictStrategy != "" {
 			resolved, skipped, rerr := paths.ResolveOutput(target, nil, req.ConflictStrategy)
@@ -268,24 +140,6 @@ func Compress(req CompressRequest) Result {
 				return Fail("BAD_INPUT", "压缩输出不能覆盖输入原图，请选择其他文件名或输出目录")
 			}
 		}
-	} else if req.TargetKB > 0 && !req.Lossless {
-		opened, openErr := codec.Open(req.InputPath)
-		if openErr != nil {
-			return Fail("READ_FAILED", openErr.Error())
-		}
-		data, width, height, err = encodeToTargetKB(opened.Image, format, req.TargetKB*1024)
-	} else if source == "png" && format == "png" && !req.LossyPNG {
-		data, err = pngopt.OptimizeFile(inAbs)
-	} else {
-		opened, openErr := codec.Open(req.InputPath)
-		if openErr != nil {
-			return Fail("READ_FAILED", openErr.Error())
-		}
-		width, height = opened.Width, opened.Height
-		data, err = encodeOnce(opened.Image, format, quality)
-	}
-	if err != nil {
-		return Fail("ENCODE_FAILED", err.Error())
 	}
 	retained := source == actualFormat && req.TargetKB == 0 && !req.LossyPNG && int64(len(data)) >= inStat.Size()
 	err = output.Atomic(target, func(dst *os.File) error {
@@ -309,9 +163,221 @@ func Compress(req CompressRequest) Result {
 	if retained {
 		r.Message = "未获得更小文件，已保留原始数据"
 	} else {
-		r.Message = fmt.Sprintf("压缩完成：%d → %d 字节", r.InputSize, r.OutputSize)
+		r.Message = FormatSizeChange(r.InputSize, r.OutputSize)
 	}
 	return r
+}
+
+// EncodeImage encodes img into target format in memory, supporting LossyPNG, TargetKB bisection,
+// and "smallest" auto-format selection with cancellation checks.
+func EncodeImage(ctx context.Context, img image.Image, format string, req CompressRequest) ([]byte, string, int, int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", 0, 0, err
+	}
+	quality := req.Quality
+	if quality == 0 {
+		quality = 80
+	}
+	sb := img.Bounds()
+	width, height := sb.Dx(), sb.Dy()
+
+	encodeOnce := func(src image.Image, fmtName string, q int) ([]byte, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if fmtName == "png" && req.LossyPNG && !req.Lossless {
+			colors := req.PNGColors
+			if colors < 16 || colors > 256 {
+				colors = clamp(q*2+32, 32, 255)
+			}
+			pal := toPaletted(src, colors)
+			var buf bytes.Buffer
+			enc := png.Encoder{CompressionLevel: png.BestCompression}
+			if err := enc.Encode(&buf, pal); err != nil {
+				return nil, err
+			}
+			return buf.Bytes(), nil
+		}
+		d, err := codec.CompressBytes(src, fmtName, q, req.Lossless)
+		if err == nil && req.InputPath != "" {
+			d, err = codec.PreserveMetadata(d, fmtName, req.InputPath, false)
+		}
+		return d, err
+	}
+
+	encodeToTargetKB := func(srcImg image.Image, fmtName string, limitBytes int) ([]byte, int, int, error) {
+		b := srcImg.Bounds()
+		w, h := b.Dx(), b.Dy()
+		if fmtName == "png" {
+			lo, hi := 8, 255
+			var best []byte
+			for lo <= hi {
+				if err := ctx.Err(); err != nil {
+					return nil, w, h, err
+				}
+				mid := (lo + hi) / 2
+				pal := toPaletted(srcImg, mid)
+				var buf bytes.Buffer
+				enc := png.Encoder{CompressionLevel: png.BestCompression}
+				if eerr := enc.Encode(&buf, pal); eerr != nil {
+					return nil, w, h, eerr
+				}
+				d := buf.Bytes()
+				if len(d) <= limitBytes {
+					best = d
+					lo = mid + 1
+				} else {
+					hi = mid - 1
+				}
+			}
+			if best != nil {
+				return best, w, h, nil
+			}
+			curImg := srcImg
+			var last []byte
+			for step := range 4 {
+				if err := ctx.Err(); err != nil {
+					return nil, w, h, err
+				}
+				if step > 0 {
+					cb := curImg.Bounds()
+					w, h = max(1, cb.Dx()*3/4), max(1, cb.Dy()*3/4)
+					curImg = imaging.Resize(curImg, w, h, imaging.Lanczos)
+				}
+				pal := toPaletted(curImg, 8)
+				var buf bytes.Buffer
+				enc := png.Encoder{CompressionLevel: png.BestCompression}
+				if eerr := enc.Encode(&buf, pal); eerr != nil {
+					return nil, w, h, eerr
+				}
+				last = buf.Bytes()
+				if len(last) <= limitBytes {
+					break
+				}
+			}
+			return last, w, h, nil
+		}
+		lo, hi := 15, 95
+		var best []byte
+		for lo <= hi {
+			if err := ctx.Err(); err != nil {
+				return nil, w, h, err
+			}
+			mid := (lo + hi) / 2
+			d, cerr := encodeOnce(srcImg, fmtName, mid)
+			if cerr != nil {
+				return nil, w, h, cerr
+			}
+			if len(d) <= limitBytes {
+				best = d
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		if best != nil {
+			return best, w, h, nil
+		}
+		curImg := srcImg
+		var last []byte
+		for range 3 {
+			if err := ctx.Err(); err != nil {
+				return nil, w, h, err
+			}
+			cb := curImg.Bounds()
+			w, h = max(1, cb.Dx()*3/4), max(1, cb.Dy()*3/4)
+			curImg = imaging.Resize(curImg, w, h, imaging.Lanczos)
+			d, cerr := encodeOnce(curImg, fmtName, 30)
+			if cerr != nil {
+				return nil, w, h, cerr
+			}
+			last = d
+			if len(d) <= limitBytes {
+				break
+			}
+		}
+		return last, w, h, nil
+	}
+
+	if format == "smallest" {
+		candidates := []string{"webp", "avif", "jpg"}
+		if !imageIsOpaque(img) {
+			candidates = []string{"webp", "avif", "png"}
+		}
+		var bestBytes []byte
+		var bestFmt string
+		bestW, bestH := width, height
+		for _, cand := range candidates {
+			if err := ctx.Err(); err != nil {
+				return nil, "", 0, 0, err
+			}
+			var d []byte
+			var cw, ch int
+			var cerr error
+			if req.TargetKB > 0 && !req.Lossless {
+				d, cw, ch, cerr = encodeToTargetKB(img, cand, req.TargetKB*1024)
+			} else {
+				d, cerr = encodeOnce(img, cand, quality)
+				cw, ch = width, height
+			}
+			if cerr != nil || len(d) == 0 {
+				continue
+			}
+			if bestBytes == nil || len(d) < len(bestBytes) {
+				bestBytes, bestFmt, bestW, bestH = d, cand, cw, ch
+			}
+		}
+		if bestBytes == nil {
+			return nil, "", 0, 0, fmt.Errorf("自动选最小格式编码失败")
+		}
+		return bestBytes, bestFmt, bestW, bestH, nil
+	}
+	if req.TargetKB > 0 && !req.Lossless {
+		d, w, h, err := encodeToTargetKB(img, format, req.TargetKB*1024)
+		return d, format, w, h, err
+	}
+	d, err := encodeOnce(img, format, quality)
+	return d, format, width, height, err
+}
+
+// EstimateCompressedFile estimates compressed byte size purely in memory without writing temp files
+// or invoking slow external optimizers.
+func EstimateCompressedFile(ctx context.Context, req CompressRequest) (inSize, outSize int64, actualFormat string, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err = ctx.Err(); err != nil {
+		return 0, 0, "", err
+	}
+	source := CompressionFormat(req.InputPath, "auto")
+	format := CompressionFormat(req.InputPath, req.Format)
+	if source == "" || format == "" {
+		return 0, 0, "", fmt.Errorf("不支持的格式")
+	}
+	st, err := os.Stat(req.InputPath)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	inSize = st.Size()
+	if source == "png" && format == "png" && !req.LossyPNG && req.TargetKB == 0 {
+		return inSize, inSize, "png", nil
+	}
+	opened, err := codec.Open(req.InputPath)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	data, actualFmt, _, _, err := EncodeImage(ctx, opened.Image, format, req)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	outSize = int64(len(data))
+	if source == actualFmt && req.TargetKB == 0 && !req.LossyPNG && outSize > inSize {
+		outSize = inSize
+	}
+	return inSize, outSize, actualFmt, nil
 }
 
 // checkStill 只扫描容器块头，避免为了识别动图解码全部帧。

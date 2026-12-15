@@ -66,7 +66,32 @@ type GIFRequest struct {
 	// 单独一个字段而不是复用 SpeedFactor：那个是「把时间轴拉快/拉慢」，会在后续
 	// 动作里再乘一次；而抽样是「从连续视频里选哪些帧」。两者混用会让变速对 MP4
 	// 计算两次。
-	SourceFPS int `json:"source_fps"`
+	SourceFPS int     `json:"source_fps"`
+	StartSec  float64 `json:"start_sec,omitempty"`
+	EndSec    float64 `json:"end_sec,omitempty"`
+}
+
+// LoadAnimationPreview loads an animated GIF/APNG/WebP downscaled to maxEdge for low-RAM UI scrubbing.
+func LoadAnimationPreview(ctx context.Context, path string, maxEdge int) (*Animation, error) {
+	anim, err := LoadAnimationContext(ctx, path, 0)
+	if err != nil || anim == nil {
+		return anim, err
+	}
+	if maxEdge > 0 && max(anim.Width, anim.Height) > maxEdge {
+		tw, th := anim.Width, anim.Height
+		if tw >= th {
+			th = max(1, th*maxEdge/tw)
+			tw = maxEdge
+		} else {
+			tw = max(1, tw*maxEdge/th)
+			th = maxEdge
+		}
+		parallelFrames(len(anim.Frames), func(i int) {
+			anim.Frames[i].Image = resizeImage(anim.Frames[i].Image, tw, th)
+		})
+		anim.Width, anim.Height = tw, th
+	}
+	return anim, nil
 }
 
 // isMP4Path 判断一个路径是否应按 MP4 处理。
@@ -512,7 +537,7 @@ func loadAnimationFor(req GIFRequest) (*Animation, error) {
 				}
 			}
 		}
-		return loadMP4(context.Background(), req.InputPath, req.SourceFPS, outW, outH)
+		return loadMP4Range(context.Background(), req.InputPath, req.SourceFPS, outW, outH, req.StartSec, req.EndSec)
 	}
 	return LoadAnimationContext(context.Background(), req.InputPath, req.SourceFPS)
 }
@@ -607,6 +632,16 @@ func transformAnimation(req GIFRequest, mutation func(*Animation) error) Result 
 	}
 	if len(animation.Frames) == 0 {
 		return Fail("GIF_NO_FRAMES", "没有可用的帧")
+	}
+	if req.FrameStart > 0 || (req.FrameEnd > 0 && req.FrameEnd < len(animation.Frames)) {
+		start := clamp(req.FrameStart, 0, len(animation.Frames)-1)
+		end := req.FrameEnd
+		if end <= 0 || end > len(animation.Frames) {
+			end = len(animation.Frames)
+		}
+		if end > start {
+			animation.Frames = animation.Frames[start:end]
+		}
 	}
 	if err := mutation(animation); err != nil {
 		return Fail("OUTPUT_TOO_LARGE", err.Error())

@@ -40,6 +40,18 @@ func (a *App) pickImageInto(dst *string, done func()) {
 	})
 }
 
+func (a *App) pickPDFInto(dst *string, done func()) {
+	a.pickInto(dst, done, mygo.OpenDialogOptions{
+		Parent: a.Window,
+		Title:  "选择 PDF 文档",
+		Filters: []mygo.FileFilter{{
+			Name:       "PDF 文档",
+			Extensions: []string{"pdf"},
+			MIMETypes:  []string{"application/pdf"},
+		}},
+	})
+}
+
 func (a *App) pickLUT(dst *string, done func()) {
 	a.pickInto(dst, done, mygo.OpenDialogOptions{
 		Parent: a.Window,

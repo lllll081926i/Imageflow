@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
@@ -59,6 +60,15 @@ type IconRequest struct {
 	WithICNS     bool   `json:"with_icns,omitempty"`
 	WithManifest bool   `json:"with_manifest,omitempty"`
 	FitMode      string `json:"fit_mode,omitempty"` // "cover" (default) or "contain"
+	AppName      string `json:"app_name,omitempty"`
+}
+
+// RenderIconPreview renders the prepared square icon for live UI preview.
+func RenderIconPreview(src image.Image, req IconRequest) (image.Image, error) {
+	if src == nil {
+		return nil, fmt.Errorf("缺少源图片")
+	}
+	return iconSquare(src, req)
 }
 
 // BuildIconSet writes every requested file into OutputDir.
@@ -218,12 +228,39 @@ func BuildIconSet(req IconRequest) Result {
 	}
 	if req.WithManifest {
 		target := filepath.Join(req.OutputDir, "site.webmanifest")
-		var entries []string
-		for _, sz := range sizes {
-			entries = append(entries, fmt.Sprintf(`{"src":"icon-%dx%d.png","sizes":"%dx%d","type":"image/png"}`, sz, sz, sz, sz))
+		appName := strings.TrimSpace(req.AppName)
+		if appName == "" {
+			appName = "App"
 		}
-		manifest := `{"name":"App","short_name":"App","icons":[` + strings.Join(entries, ",") + `],"display":"standalone"}`
-		if err := writeBytes(target, []byte(manifest)); err != nil {
+		type manifestIcon struct {
+			Src   string `json:"src"`
+			Sizes string `json:"sizes"`
+			Type  string `json:"type"`
+		}
+		icons := make([]manifestIcon, 0, len(sizes))
+		for _, sz := range sizes {
+			icons = append(icons, manifestIcon{
+				Src:   fmt.Sprintf("icon-%dx%d.png", sz, sz),
+				Sizes: fmt.Sprintf("%dx%d", sz, sz),
+				Type:  "image/png",
+			})
+		}
+		doc := struct {
+			Name      string         `json:"name"`
+			ShortName string         `json:"short_name"`
+			Icons     []manifestIcon `json:"icons"`
+			Display   string         `json:"display"`
+		}{
+			Name:      appName,
+			ShortName: appName,
+			Icons:     icons,
+			Display:   "standalone",
+		}
+		payload, merr := json.MarshalIndent(doc, "", "  ")
+		if merr != nil {
+			return Fail("WRITE_FAILED", merr.Error())
+		}
+		if err := writeBytes(target, payload); err != nil {
 			return Fail("WRITE_FAILED", err.Error())
 		}
 		written = append(written, target)

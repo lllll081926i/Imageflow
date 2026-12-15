@@ -246,7 +246,7 @@ func (t *EditTool) Panel(a *App) {
 				labeledColorFieldOn("边框颜色", &t.borderCol, func(_ mygostyle.Color, h string) { t.borderHex = h })
 			})
 		})
-		sliderRow("圆角（占短边 %）", &t.radius, 0, 50, 1, "%.0f%%")
+		sliderRow("圆角", &t.radius, 0, 50, 1, "%.0f%%")
 		switchField(&t.shadow, "投影")
 		sliderRow("不透明度", &t.opacity, 0, 100, 1, "%.0f%%")
 	})
@@ -261,8 +261,8 @@ func (t *EditTool) Panel(a *App) {
 	sectionCard("输出", func() {
 		opts := []string{"png", "jpg", "webp"}
 		segmented(&t.format, opts)
-		myui.Show(func() bool { _ = a.panelRev(); return t.format != 0 }, func() {
-			warnAlert("非 PNG 输出将填充透明区域")
+		myui.Show(func() bool { _ = a.panelRev(); return t.format == 1 }, func() {
+			warnAlert("JPG 不支持透明，将填充背景色")
 		})
 	})
 }
@@ -338,6 +338,7 @@ type CollageStudioTool struct {
 	preview    image.Image
 	previewErr string
 	busy       bool
+	canvas     studioCanvasState
 }
 
 func (t *CollageStudioTool) ID() string      { return ToolStudio }
@@ -460,14 +461,14 @@ func (t *CollageStudioTool) Panel(a *App) {
 				row.Children(func() {
 					myui.Dynamic(func() {
 						_ = a.panelRev()
-						myui.Icon(layerIcon(*layer)).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(featureTint(a.Active, st)))
-						myui.Text(truncate(layerLabel(*layer), 14)).Style(mygostyle.FontSize(12), mygostyle.TextColor(st.Text), mygostyle.SingleLine(true))
-						myui.Spacer().Style(mygostyle.Grow(1))
+						fullName := layerLabel(*layer)
+						myui.Icon(layerIcon(*layer)).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.NoShrink(true), mygostyle.TextColor(featureTint(a.Active, st)))
+						myui.Text(fullName).Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.FontSize(12), mygostyle.TextColor(st.Text), mygostyle.SingleLine(true)).Tooltip(fullName)
 						if layer.Locked {
-							myui.Icon(lucide.Lock()).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.TextColor(st.TextDim))
+							myui.Icon(lucide.Lock()).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.NoShrink(true), mygostyle.TextColor(st.TextDim))
 						}
 						if !layer.Visible {
-							myui.Icon(lucide.EyeOff()).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.TextColor(st.TextDim))
+							myui.Icon(lucide.EyeOff()).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.NoShrink(true), mygostyle.TextColor(st.TextDim))
 						}
 					})
 				})
@@ -657,6 +658,7 @@ func (t *CollageStudioTool) applyPreset(key string) {
 		if p.Key == key {
 			t.layers = p.Build(int(t.width), int(t.height))
 			t.selected = -1
+			t.recordHistory()
 			return
 		}
 	}
@@ -682,6 +684,7 @@ func (t *CollageStudioTool) addLayer(kind string) {
 	}
 	t.layers = append(t.layers, layer)
 	t.selected = len(t.layers) - 1
+	t.recordHistory()
 }
 
 // moveLayer changes one layer's position in the stack, towards the front when
@@ -693,6 +696,7 @@ func (t *CollageStudioTool) moveLayer(index, direction int) {
 	}
 	t.layers[index], t.layers[to] = t.layers[to], t.layers[index]
 	t.selected = to
+	t.recordHistory()
 }
 
 func (t *CollageStudioTool) removeLayer(index int) {
@@ -701,6 +705,7 @@ func (t *CollageStudioTool) removeLayer(index int) {
 	}
 	t.layers = append(t.layers[:index], t.layers[index+1:]...)
 	t.selected = len(t.layers) - 1
+	t.recordHistory()
 }
 
 // layerRadius is unused while the slider binds to a local copy; keep the helper out
@@ -1009,8 +1014,12 @@ func (t *AnnotateTool) Panel(a *App) {
 				})
 			}
 		})
-		// The two distinct kinds of hiding must never read as the same control.
-		warnAlert("隐私遮挡请使用「安全遮盖」")
+		myui.Show(func() bool {
+			kind := annotateTools[toolSig.Get()%len(annotateTools)].Key
+			return kind == engine.AnnotateMosaic || kind == engine.AnnotateBlur
+		}, func() {
+			warnAlert("隐私遮挡请使用「安全遮盖」")
+		})
 	})
 
 	sectionCard("样式", func() {
@@ -1464,7 +1473,7 @@ func (t *ScreenshotTool) Panel(a *App) {
 			restore := beginControlScope(scope)
 			defer restore()
 			revealBlock("screenshot-win-title", func() {
-				labeledText("窗口标题（可选）", &t.windowTitle, "ImageFlow Studio")
+				labeledText("窗口标题", &t.windowTitle, "可选")
 			})
 		})
 	})
@@ -1684,7 +1693,7 @@ func (t *GradeTool) Panel(a *App) {
 	})
 
 	sectionCard("曝光与对比", func() {
-		sliderRow("曝光 EV", &t.exposure, -3, 3, 0.05, "%.2f")
+		sliderRow("曝光", &t.exposure, -3, 3, 0.05, "%.2f")
 		sliderRow("亮度", &t.brightness, -100, 100, 1, "%.0f")
 		sliderRow("对比度", &t.contrast, -100, 100, 1, "%.0f")
 	})
@@ -1692,8 +1701,8 @@ func (t *GradeTool) Panel(a *App) {
 	sectionCard("明暗区域", func() {
 		sliderRow("高光", &t.highlights, -100, 100, 1, "%.0f")
 		sliderRow("阴影", &t.shadows, -100, 100, 1, "%.0f")
-		sliderRow("白色色阶", &t.whites, -100, 100, 1, "%.0f")
-		sliderRow("黑色色阶", &t.blacks, -100, 100, 1, "%.0f")
+		sliderRow("白色", &t.whites, -100, 100, 1, "%.0f")
+		sliderRow("黑色", &t.blacks, -100, 100, 1, "%.0f")
 	})
 
 	sectionCard("颜色", func() {
@@ -1723,8 +1732,7 @@ func (t *GradeTool) Panel(a *App) {
 				lutTint = st.TextSub
 			}
 			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
-				myui.Text(lutLabel).Style(mygostyle.FontSize(11.5), mygostyle.TextColor(lutTint), mygostyle.SingleLine(true))
-				myui.Spacer().Style(mygostyle.Grow(1))
+				myui.Text(lutLabel).Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.FontSize(11.5), mygostyle.TextColor(lutTint), mygostyle.SingleLine(true)).Tooltip(t.lutPath)
 				a.ghostButton(st, "导入 .cube", lucide.Upload(), func() {
 					a.pickLUT(&t.lutPath, func() {
 						t.lut = nil
@@ -1760,8 +1768,9 @@ func (t *GradeTool) Panel(a *App) {
 				warnAlert(t.lutErr)
 			}
 			if t.lut != nil {
-				myui.Textf("%d³ 表 · %s", t.lut.Size, truncate(t.lut.Title, 20)).
-					Style(mygostyle.FontSize(10.5), mygostyle.TextColor(st.TextDim))
+				myui.Textf("%d³ 表 · %s", t.lut.Size, t.lut.Title).
+					Style(mygostyle.Width(mygostyle.Fill), mygostyle.FontSize(10.5), mygostyle.TextColor(st.TextDim), mygostyle.SingleLine(true)).
+					Tooltip(t.lut.Title)
 				sliderRow("强度", &t.lutStrength, 0, 100, 1, "%.0f%%")
 			}
 		})
@@ -2044,10 +2053,20 @@ func (t *FilterTool) Panel(a *App) {
 			restore := beginControlScope(scope)
 			defer restore()
 			switch kind {
-			case "grain", "sharpen":
+			case "grain", "sharpen", "duotone", "film":
 				sliderRow("幅度", &t.amount, 0, 100, 1, "%.0f")
 			case "vignette":
 				sliderRow("暗角", &t.amount, 0, 100, 1, "%.0f")
+			case "chromatic":
+				sliderRow("色差偏移", &t.radius, 1, 24, 1, "%.0f px")
+			case "bloom":
+				sliderRow("辉光半径", &t.radius, 1, 32, 1, "%.0f px")
+				sliderRow("辉光强度", &t.amount, 0, 100, 1, "%.0f")
+			case "tiltshift":
+				sliderRow("虚化半径", &t.radius, 1, 32, 1, "%.0f px")
+				sliderRow("焦点范围", &t.amount, 10, 90, 2, "%.0f%%")
+			case "halftone":
+				sliderRow("网点大小", &t.radius, 2, 24, 1, "%.0f px")
 			case "blur", "pixelate":
 				sliderRow("半径", &t.radius, 1, 64, 1, "%.0f px")
 			case "motion":
@@ -2205,7 +2224,7 @@ func (t *CompareTool) Panel(a *App) {
 			_ = t.changed()
 			rows := a.Session.Snapshot()
 			fileRowActions(st,
-				"参考图（原图）", pathLabel(t.reference, "尚未选择"),
+				"参考图", pathLabel(t.reference, "未选择"),
 				[]rowAction{
 					{Label: "用首张", Icon: lucide.Image(), OnClick: func() {
 						if len(rows) > 0 {
@@ -2218,7 +2237,7 @@ func (t *CompareTool) Panel(a *App) {
 					}},
 				})
 			fileRowActions(st,
-				"结果图（处理后）", pathLabel(t.result, "尚未选择"),
+				"结果图", pathLabel(t.result, "未选择"),
 				[]rowAction{
 					{Label: "用第二张", Icon: lucide.Image(), OnClick: func() {
 						if len(rows) > 1 {
@@ -2232,7 +2251,7 @@ func (t *CompareTool) Panel(a *App) {
 				})
 		})
 		myui.Column().Style(mygostyle.Gap(5)).Children(func() {
-			label("尺寸不一致时")
+			label("对齐方式")
 			segmentedOn(&t.align, []string{"不对齐", "拉伸对齐", "等比适配"}, func(int) {
 				t.recompute(a)
 			})
@@ -2263,11 +2282,11 @@ func (t *CompareTool) Panel(a *App) {
 				warnAlert(t.err)
 			}
 			if !t.metrics.Computable {
-				reason := t.metrics.Reason
-				if reason == "" {
-					reason = "选择两张图片后计算"
+				if t.metrics.Reason != "" {
+					warnAlert(t.metrics.Reason)
+				} else {
+					myui.Text("选择两张图片后计算").Style(mygostyle.FontSize(11.5), mygostyle.TextColor(st.TextDim))
 				}
-				warnAlert(reason)
 				return
 			}
 			metricRow(st, "PSNR", psnrText(t.metrics))
@@ -2278,6 +2297,37 @@ func (t *CompareTool) Panel(a *App) {
 			sliderRow("差异放大", &t.gain, 1, 10, 1, "%.0f×")
 			segmentedOn(&t.viewMode, []string{"结果图", "差异图", "热力图"}, func(v int) {
 				t.showDiff = v == 1
+			})
+			a.ghostButton(st, "导出差异图 PNG", lucide.Download(), func() {
+				var targetImg image.Image
+				suffix := "compare-diff.png"
+				if t.viewMode == 2 && t.heatmap != nil {
+					targetImg = t.heatmap
+					suffix = "compare-heatmap.png"
+				} else if t.diff != nil {
+					targetImg = t.diff
+				}
+				if targetImg == nil {
+					a.SetStatus("请先计算对比指标")
+					return
+				}
+				dir := a.outputFolder()
+				if dir == "" {
+					dir = filepath.Dir(t.reference)
+				}
+				a.resetPlan()
+				outPath, skipped := a.reserveOutput(filepath.Join(dir, suffix), a.Session.SettingsSnapshot())
+				if skipped {
+					a.SetStatus("对比图已跳过：目标已存在")
+					return
+				}
+				if err := codec.Save(targetImg, outPath, codec.SaveOptions{Quality: 95, SRGB: true}); err != nil {
+					a.SetStatus("导出对比图失败：" + err.Error())
+					return
+				}
+				a.rememberOutput(ToolCompare, outPath)
+				a.SetStatus("对比图已保存：" + filepath.Base(outPath))
+				a.Invalidate()
 			})
 		})
 	})
@@ -2308,8 +2358,8 @@ func fileRowActions(st style, caption, value string, actions []rowAction) {
 	myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(6)).Children(func() {
 		myui.Text(caption).Style(mygostyle.FontSize(12), mygostyle.FontWeight(500), mygostyle.TextColor(st.TextSub))
 		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
-			myui.Row().Style(mygostyle.Grow(1), mygostyle.Height(32), mygostyle.Padding(0, 10, 0, 10), mygostyle.Radius(st.RadiusControl), mygostyle.Align(mygostyle.Center), mygostyle.Background(st.Recessed), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.Divider)).Children(func() {
-				myui.Text(value).Style(mygostyle.FontSize(11.5), mygostyle.TextColor(st.TextSub), mygostyle.SingleLine(true))
+			myui.Row().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Overflow(mygostyle.Clip), mygostyle.Height(32), mygostyle.Padding(0, 10, 0, 10), mygostyle.Radius(st.RadiusControl), mygostyle.Align(mygostyle.Center), mygostyle.Background(st.Recessed), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.Divider)).Tooltip(value).Children(func() {
+				myui.Text(value).Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.FontSize(11.5), mygostyle.TextColor(st.TextSub), mygostyle.SingleLine(true))
 			})
 			for _, action := range actions {
 				action := action
@@ -2320,10 +2370,10 @@ func fileRowActions(st style, caption, value string, actions []rowAction) {
 }
 
 func metricRow(st style, name, value string) {
-	myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(24), mygostyle.Align(mygostyle.Center)).Children(func() {
-		myui.Text(name).Style(mygostyle.FontSize(11.5), mygostyle.TextColor(st.TextDim))
+	myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.MinHeight(24), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
+		myui.Text(name).Style(mygostyle.NoShrink(true), mygostyle.NoWrap(true), mygostyle.FontSize(11.5), mygostyle.TextColor(st.TextDim))
 		myui.Spacer().Style(mygostyle.Grow(1))
-		myui.Text(value).Style(mygostyle.FontSize(11.5), mygostyle.FontWeight(600), mygostyle.TextColor(st.Text))
+		myui.Text(value).Style(mygostyle.MinWidth(0), mygostyle.FontSize(11.5), mygostyle.FontWeight(600), mygostyle.TextColor(st.Text), mygostyle.SingleLine(true)).Tooltip(value)
 	})
 }
 
@@ -2530,6 +2580,9 @@ type AnalysisTool struct {
 	logY        bool
 	showRGB     bool
 	channelMask uint8
+	canvas      analysisCanvasState
+	workMu      sync.Mutex
+	closed      bool
 	probeX      float64
 	probeY      float64
 	busy        bool
@@ -2608,7 +2661,7 @@ func (t *AnalysisTool) Panel(a *App) {
 				return
 			}
 			if t.result.Width == 0 {
-				warnAlert("选择一张图片后分析")
+				myui.Text("未选择图片").Style(mygostyle.FontSize(11.5), mygostyle.TextColor(st.TextDim))
 				return
 			}
 			type channelEntry struct {
@@ -2726,7 +2779,7 @@ func (t *AnalysisTool) Panel(a *App) {
 				return
 			}
 			if t.result.Width == 0 {
-				warnAlert("先分析一张图片")
+				myui.Text("未选择图片").Style(mygostyle.FontSize(11.5), mygostyle.TextColor(st.TextDim))
 				return
 			}
 			maxX := float64(t.result.Width - 1)
@@ -2746,15 +2799,18 @@ func (t *AnalysisTool) Panel(a *App) {
 					return
 				}
 				if probe, ok := engine.SamplePixel(img, int(t.probeX), int(t.probeY)); ok {
-					swatchSig := myui.NewSignal(mygostyle.RGBA(probe.R, probe.G, probe.B, 1))
 					myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Align(mygostyle.Center), mygostyle.Gap(8)).Children(func() {
-						myui.ColorWell(swatchSig).
-							Style(mygostyle.Width(28), mygostyle.Height(28), mygostyle.Radius(st.RadiusPill), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.Divider))
+						myui.Box().Style(
+							mygostyle.Width(24), mygostyle.Height(24), mygostyle.NoShrink(true),
+							mygostyle.Radius(st.RadiusPill),
+							mygostyle.Background(mygostyle.RGBA(probe.R, probe.G, probe.B, 1)),
+							mygostyle.BorderWidth(1), mygostyle.BorderColor(st.Divider),
+						)
 						myui.Textf("#%02X%02X%02X · RGBA(%d,%d,%d,%d)",
 							probe.R, probe.G, probe.B, probe.R, probe.G, probe.B, probe.A).
-							Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextSub), mygostyle.SingleLine(true))
+							Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.FontSize(11), mygostyle.TextColor(st.TextSub), mygostyle.SingleLine(true))
 					})
-					metricRow(st, "叠加白底后对比度",
+					metricRow(st, "白底对比度",
 						fmt.Sprintf("%.2f:1", engine.ContrastRatio(probe, color.NRGBA{R: 255, G: 255, B: 255, A: 255})))
 				}
 			})
@@ -2767,13 +2823,7 @@ func (t *AnalysisTool) Panel(a *App) {
 			if t.result.Width == 0 {
 				return
 			}
-			scopeText := "全量统计"
-			if t.result.Sampled {
-				scopeText = "采样统计"
-			}
-			metricRow(st, "统计范围", scopeText)
 			metricRow(st, "尺寸", fmt.Sprintf("%d × %d", t.result.Width, t.result.Height))
-			metricRow(st, "取样像素", fmt.Sprintf("%d", t.result.SampledPixels))
 			metricRow(st, "平均亮度", fmt.Sprintf("%.1f", t.result.MeanLuma))
 			metricRow(st, "过曝像素", fmt.Sprintf("%d", t.result.OverexposedPixels))
 			metricRow(st, "纯黑像素", fmt.Sprintf("%d", t.result.UnderexposedPixels))
@@ -2787,11 +2837,23 @@ func (t *AnalysisTool) Panel(a *App) {
 	})
 }
 
+func (t *AnalysisTool) stopWork() {
+	t.workMu.Lock()
+	t.closed = true
+	t.workMu.Unlock()
+}
+
 // analyse measures one picture off the UI thread.
 func (t *AnalysisTool) analyse(a *App, path string) {
 	if path == "" {
 		return
 	}
+	t.workMu.Lock()
+	if t.closed {
+		t.workMu.Unlock()
+		return
+	}
+	t.workMu.Unlock()
 	t.path = path
 	t.err = ""
 	t.result = engine.AnalysisResult{}
@@ -2803,10 +2865,20 @@ func (t *AnalysisTool) analyse(a *App, path string) {
 	t.bump(a)
 	a.SetStatus("正在分析：" + filepath.Base(path))
 	go func() {
+		t.workMu.Lock()
+		if t.closed {
+			t.workMu.Unlock()
+			return
+		}
 		img, err := openSRGB(path)
 		var res engine.AnalysisResult
 		if err == nil {
 			res = engine.Analyze(engine.AnalysisRequest{Image: img, MaxSamples: 4_000_000})
+		}
+		closed := t.closed
+		t.workMu.Unlock()
+		if closed {
+			return
 		}
 		publish := func() {
 			t.busy = false
@@ -3188,7 +3260,7 @@ func (t *EmoteTool) Panel(a *App) {
 			label("字体")
 			selectField(&t.font, fontOptions())
 		})
-		sliderRow("字号（0 = 自动）", &t.size, 0, 140, 2, "%.0f")
+		sliderRow("字号", &t.size, 0, 140, 2, "%.0f")
 		myui.Column().Style(mygostyle.Gap(5)).Children(func() {
 			label("填充色")
 			colorFieldOn(&t.color, func(_ mygostyle.Color, h string) { t.colorHex = h })
@@ -3198,19 +3270,19 @@ func (t *EmoteTool) Panel(a *App) {
 			colorFieldOn(&t.strokeCol, func(_ mygostyle.Color, h string) { t.strokeHex = h })
 		})
 		sliderRow("文字描边", &t.stroke, 0, 20, 1, "%.0f")
-		sliderRow("透明主体贴纸白边", &t.stickerBorder, 0, 24, 1, "%.0f px")
+		sliderRow("贴纸白边", &t.stickerBorder, 0, 24, 1, "%.0f px")
 		switchField(&t.shadow, "投影")
 	})
 
 	sectionCard("动图帧区间", func() {
 		grid2(func() {
 			myui.Column().Style(mygostyle.Gap(5)).Children(func() {
-				label("起始帧（0 = 第一帧）")
+				label("起始帧")
 				numberField(&t.start, 0, 9999, 1, "0")
 			})
 			myui.Column().Style(mygostyle.Gap(5)).Children(func() {
-				label("结束帧（0 = 末帧）")
-				numberField(&t.end, 0, 9999, 1, "0")
+				label("结束帧")
+				numberField(&t.end, 0, 9999, 1, "末帧")
 			})
 		})
 		switchField(&t.applyLoop, "设置循环次数")
@@ -3394,7 +3466,7 @@ func (t *UpscaleTool) Panel(a *App) {
 	t.downloadPanel(a, st)
 
 	sectionCard("放大尺寸", func() {
-		switchField(&t.double, "双重放大（推理两次）")
+		switchField(&t.double, "双重放大")
 		switchField(&t.useCustomWidth, "按输出宽度")
 		type scaleMode struct {
 			custom bool

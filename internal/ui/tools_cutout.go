@@ -71,9 +71,13 @@ type CutoutTool struct {
 	bgToColor    s.Color
 	bgToHex      string
 	idPreset     int // 0=原尺寸, 1=1寸, 2=2寸, 3=电商方图
+	printSheet   bool
 	autoTrim     bool
 	outlineWidth float64
+	outlineColor s.Color
+	outlineHex   string
 	shadow       bool
+	outFormat    int // 0=png, 1=jpg, 2=webp (only active when bgMode > 0)
 }
 
 // cutoutPreviewResult 是一次预览的产物。
@@ -103,6 +107,8 @@ func (t *CutoutTool) ensure() {
 		t.bgColor = colorOf(t.bgHex)
 		t.bgToHex = "#FFFFFF"
 		t.bgToColor = colorOf(t.bgToHex)
+		t.outlineHex = "#FFFFFF"
+		t.outlineColor = colorOf(t.outlineHex)
 		t.initialised = true
 	}
 }
@@ -110,14 +116,19 @@ func (t *CutoutTool) ensure() {
 func (t *CutoutTool) styleOptions() engine.CutoutStyleOptions {
 	modes := []string{"transparent", "solid", "gradient"}
 	presets := []string{"", "1inch", "2inch", "square"}
+	outlineHex := t.outlineHex
+	if outlineHex == "" {
+		outlineHex = "#FFFFFF"
+	}
 	return engine.CutoutStyleOptions{
 		BackgroundMode: modes[t.bgMode%len(modes)],
 		BackgroundHex:  t.bgHex,
 		BackgroundTo:   t.bgToHex,
 		IDPhotoPreset:  presets[t.idPreset%len(presets)],
+		PrintSheet:     t.printSheet && (t.idPreset == 1 || t.idPreset == 2),
 		AutoTrim:       t.autoTrim,
 		OutlineWidth:   int(t.outlineWidth),
-		OutlineHex:     "#FFFFFF",
+		OutlineHex:     outlineHex,
 		Shadow:         t.shadow,
 	}
 }
@@ -170,6 +181,8 @@ func (t *CutoutTool) Panel(a *App) {
 					s.Cursor(s.CursorPointer),
 					s.Padding(0, 12, 0, 12),
 					s.BorderWidth(1),
+					motionPressedScale(0.985),
+					motionAttr(springTapAttr),
 					s.Dynamic(func() s.Attr {
 						if activeFn() {
 							return s.Of(s.Background(st.BrandSoft), s.BorderColor(st.Brand))
@@ -237,28 +250,25 @@ func (t *CutoutTool) Panel(a *App) {
 			_ = t.modelDownload.changed()
 			_ = a.settingsRevSig.Get()
 			spec, _ := t.spec()
-			if spec.Note != "" {
-				myui.Text(spec.Note).Style(s.FontSize(11), s.TextColor(st.TextDim))
-			}
 			t.statusCard(a, st, spec)
 		})
 	})
 
 	sectionCard("边缘", func() {
 		sliderRow("羽化", &t.feather, 0, 4, 0.5, "%.1f px")
-		switchField(&t.advanced, "高级选项（去白边与阈值）")
+		switchField(&t.advanced, "高级选项")
 		myui.Show(func() bool { _ = a.panelRev(); return t.advanced }, func() {
 			revealBlock("cutout-advanced", func() {
 				sliderRow("去白边", &t.despill, 0, 100, 5, "%.0f%%")
 				sliderRow("二值化阈值", &t.threshold, 0, 255, 1, "%.0f")
 				myui.Show(func() bool { _ = a.panelRev(); return t.threshold > 0 }, func() {
-					warnAlert("开启阈值将二值化边缘，可能损失发丝细节")
+					warnAlert("非零阈值会硬化边缘")
 				})
 			})
 		})
 	})
 
-	sectionCard("换底与造型（实时纯 Go 合成）", func() {
+	sectionCard("换底与造型", func() {
 		segmented(&t.bgMode, []string{"透明", "纯色", "渐变"})
 		myui.Show(func() bool { _ = a.panelRev(); return t.bgMode > 0 }, func() {
 			revealBlock("cutout-bg-colors", func() {
@@ -296,26 +306,29 @@ func (t *CutoutTool) Panel(a *App) {
 			})
 		})
 		segmented(&t.idPreset, []string{"原尺寸", "1寸证件", "2寸证件", "电商方图"})
-		switchField(&t.autoTrim, "自动裁去透明留白")
+		myui.Show(func() bool { _ = a.panelRev(); return t.idPreset == 1 || t.idPreset == 2 }, func() {
+			revealBlock("cutout-print-sheet", func() {
+				switchField(&t.printSheet, "6 寸冲印排版")
+			})
+		})
+		switchField(&t.autoTrim, "裁去透明边")
 		switchField(&t.shadow, "柔和投影")
-		sliderRow("贴纸白边描边", &t.outlineWidth, 0, 20, 1, "%.0f px")
+		sliderRow("贴纸白边", &t.outlineWidth, 0, 20, 1, "%.0f px")
+		myui.Show(func() bool { _ = a.panelRev(); return t.outlineWidth > 0 }, func() {
+			revealBlock("cutout-outline-col", func() {
+				labeledColorFieldOn("描边颜色", &t.outlineColor, func(_ s.Color, h string) { t.outlineHex = h })
+			})
+		})
 	})
 
 	sectionCard("输出", func() {
 		myui.Dynamic(func() {
 			_ = a.panelRev()
-			fmtLabel := "PNG（透明）"
-			if t.bgMode > 0 {
-				fmtLabel = "PNG（已换底）"
+			if t.bgMode == 0 {
+				metricRow(st, "格式", "PNG（透明）")
+				return
 			}
-			metricRow(st, "格式", fmtLabel)
-		})
-		myui.Dynamic(func() {
-			_ = t.probe.changed()
-			_ = a.panelRev()
-			if t.preview != nil {
-				metricRow(st, "主体占比", fmt.Sprintf("%.0f%%", t.preview.coverage*100))
-			}
+			segmented(&t.outFormat, []string{"PNG", "JPG", "WebP"})
 		})
 	})
 }
@@ -333,7 +346,6 @@ func (t *CutoutTool) statusCard(a *App, st style, spec cutout.Spec) {
 		return
 	case ready:
 		metricRow(st, "状态", "已就绪")
-		metricRow(st, "ONNX Runtime", t.state.LibraryVersion)
 		metricRow(st, "模型大小", fmt.Sprintf("%.1f MB", float64(spec.Size)/(1<<20)))
 		return
 	}
@@ -345,9 +357,9 @@ func (t *CutoutTool) statusCard(a *App, st style, spec cutout.Spec) {
 	if libraryBusy || modelBusy {
 		received := t.downloadProgress.received.Load()
 		total := t.downloadProgress.total.Load()
-		message := fmt.Sprintf("%s：%.1f MiB", t.downloadStage, float64(received)/(1<<20))
+		message := fmt.Sprintf("%s：%s", t.downloadStage, humanSize(received))
 		if total > 0 {
-			message += fmt.Sprintf(" / %.1f MiB", float64(total)/(1<<20))
+			message += " / " + humanSize(total)
 		}
 		myui.Text(message).Style(s.FontSize(11), s.TextColor(st.TextSub))
 		return
@@ -356,7 +368,6 @@ func (t *CutoutTool) statusCard(a *App, st style, spec cutout.Spec) {
 	myui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 		a.ghostButton(st, "一键下载", lucide.Download(), func() { t.download("", a, spec) })
 	})
-	myui.Text("安装到 models/"+spec.Name).Style(s.FontSize(11), s.TextColor(st.TextDim))
 }
 
 // downloadSummary 是一行「要下载什么」。
@@ -644,8 +655,13 @@ func (t *CutoutTool) Run(a *App) {
 		Threshold:   int(t.threshold),
 		Style:       t.styleOptions(),
 	}
+	ext := "png"
+	if t.bgMode > 0 {
+		exts := []string{"png", "jpg", "webp"}
+		ext = exts[t.outFormat%len(exts)]
+	}
 	a.runOutputBatchWithConcurrency("抠图", 1, func(index int, item batch.Item) (string, engine.Result) {
-		out, skipped := a.outputPathFor(item, "cutout", "png", index+1)
+		out, skipped := a.outputPathFor(item, "cutout", ext, index+1)
 		if skipped {
 			return "", engine.Skip("目标已存在")
 		}

@@ -141,6 +141,8 @@ func (a *App) sendOutputsToQueue() {
 type MetadataTool struct {
 	inspectJob studioJob[engine.MetadataReport]
 	lastPath   string
+	mode       int // 0=无损脱敏, 1=EXIF 摄影边框
+	frameDark  bool
 }
 
 func (t *MetadataTool) ID() string      { return ToolMetadata }
@@ -150,6 +152,15 @@ func (t *MetadataTool) Icon() *myui.SVG { return lucide.Lock() }
 func (t *MetadataTool) Panel(a *App) {
 	st := styles()
 	a.ensureSignals()
+
+	sectionCard("模式", func() {
+		segmented(&t.mode, []string{"无损脱敏", "EXIF 摄影边框"})
+		myui.Show(func() bool { _ = a.panelRev(); return t.mode == 1 }, func() {
+			revealBlock("meta-frame-opts", func() {
+				switchField(&t.frameDark, "暗色边框")
+			})
+		})
+	})
 
 	sectionCard("当前图片元数据", func() {
 		myui.Dynamic(func() {
@@ -164,7 +175,7 @@ func (t *MetadataTool) Panel(a *App) {
 				}
 			}
 			if path == "" {
-				myui.Text("添加图片后将自动检视 EXIF、相机参数与 GPS 隐私风险。").
+				myui.Text("未选择图片").
 					Style(s.FontSize(12), s.TextColor(st.TextDim))
 				return
 			}
@@ -174,31 +185,31 @@ func (t *MetadataTool) Panel(a *App) {
 			if busy {
 				myui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 					loadingIcon(14, st.Brand)
-					myui.Text("正在解析元数据…").Style(s.FontSize(12), s.TextColor(st.TextSub))
+					myui.Text("读取中…").Style(s.FontSize(12), s.TextColor(st.TextSub))
 				})
 				return
 			}
 			if err != nil {
-				warnAlert("解析失败：" + err.Error())
+				warnAlert("读取失败：" + err.Error())
 				return
 			}
 			if rep.HasGPS {
-				stateAlert(fmt.Sprintf("检测到 GPS 定位隐私（%.4f, %.4f），建议脱敏后再分享", rep.GPSLat, rep.GPSLon), st.Danger, lucide.TriangleAlert())
+				stateAlert(fmt.Sprintf("含 GPS 定位（%.4f, %.4f）", rep.GPSLat, rep.GPSLon), st.Danger, lucide.TriangleAlert())
 			} else if rep.HasEXIF {
-				stateAlert("包含 EXIF 拍摄元数据，可执行无损隐私清理", st.Warning, lucide.Info())
+				stateAlert("含 EXIF 元数据", st.Warning, lucide.Info())
 			} else {
-				stateAlert("未检测到敏感 EXIF / GPS 信息", st.Success, lucide.CircleCheck())
+				stateAlert("无敏感元数据", st.Success, lucide.CircleCheck())
 			}
-			metricRow(st, "文件", truncate(filepath.Base(rep.Path), 24))
+			metricRow(st, "文件", filepath.Base(rep.Path))
 			if rep.Width > 0 && rep.Height > 0 {
 				metricRow(st, "分辨率", fmt.Sprintf("%d × %d", rep.Width, rep.Height))
 			}
 			metricRow(st, "体积", humanSize(rep.FileSize))
 			if rep.Make != "" || rep.Model != "" {
-				metricRow(st, "相机设备", strings.TrimSpace(rep.Make+" "+rep.Model))
+				metricRow(st, "设备", strings.TrimSpace(rep.Make+" "+rep.Model))
 			}
 			if rep.Lens != "" {
-				metricRow(st, "镜头", truncate(rep.Lens, 24))
+				metricRow(st, "镜头", rep.Lens)
 			}
 			if rep.DateTime != "" {
 				metricRow(st, "拍摄时间", rep.DateTime)
@@ -206,23 +217,30 @@ func (t *MetadataTool) Panel(a *App) {
 			shot := strings.TrimSpace(strings.Join([]string{rep.FocalLength, rep.FNumber, rep.Exposure, rep.ISO}, " · "))
 			shot = strings.Trim(shot, " ·")
 			if shot != "" {
-				metricRow(st, "曝光参数", shot)
+				metricRow(st, "曝光", shot)
 			}
 			if rep.Software != "" {
-				metricRow(st, "编辑软件", truncate(rep.Software, 22))
+				metricRow(st, "软件", rep.Software)
 			}
 		})
 	})
-
-	sectionCard("无损脱敏说明", func() {
-		myui.Text("直接剥离 JPEG APP1/IPTC/COM、PNG eXIf/tEXt/iTXt 与 WebP EXIF/XMP 元数据块，不重编码图像像素，100% 保持原始画质并保留 ICC 色彩配置。").
-			Style(s.FontSize(11.5), s.TextColor(st.TextSub))
-	})
 }
 
-func (t *MetadataTool) PreviewCaption(a *App) string { return "EXIF 与隐私检视" }
+func (t *MetadataTool) PreviewCaption(a *App) string {
+	if t.mode == 1 {
+		return "EXIF 摄影边框"
+	}
+	return "EXIF 检视"
+}
 
 func (t *MetadataTool) Run(a *App) {
+	if t.mode == 1 {
+		dark := t.frameDark
+		a.runFileBatch("摄影边框", "frame", "jpg", func(_ context.Context, _ int, item batch.Item, out string) engine.Result {
+			return engine.ExportExifFrame(item.Path, out, dark)
+		})
+		return
+	}
 	a.runOutputBatch("无损脱敏", func(index int, item batch.Item) (string, engine.Result) {
 		ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(item.Path), "."))
 		switch ext {
@@ -279,15 +297,15 @@ func (t *DedupeTool) startScan(a *App) {
 	maxHamming := int(t.threshold)
 	t.scanVersion++
 	key := fmt.Sprintf("dedupe-%d-%d-%d", t.scanVersion, len(paths), maxHamming)
-	a.SetStatus(fmt.Sprintf("正在扫描 %d 张图片的指纹与视觉哈希…", len(paths)))
+	a.SetStatus(fmt.Sprintf("正在扫描 %d 张图片…", len(paths)))
 	_, _, _ = t.scanJob.request(a, key, func(ctx context.Context) (engine.DedupeReport, error) {
 		rep, err := engine.FindDuplicates(ctx, paths, maxHamming)
 		if err == nil {
 			a.post(func() {
 				if rep.Duplicates == 0 {
-					a.SetStatus(fmt.Sprintf("扫描完成（%d 张），未发现重复或相似图片", rep.TotalScanned))
+					a.SetStatus(fmt.Sprintf("扫描完成（%d 张），未发现重复图片", rep.TotalScanned))
 				} else {
-					a.SetStatus(fmt.Sprintf("发现 %d 组共 %d 张冗余图片（约可省 %s）", len(rep.Groups), rep.Duplicates, humanSize(rep.ReclaimBytes)))
+					a.SetStatus(fmt.Sprintf("发现 %d 组共 %d 张冗余图片（可省 %s）", len(rep.Groups), rep.Duplicates, humanSize(rep.ReclaimBytes)))
 				}
 				a.Invalidate()
 			})
@@ -301,13 +319,11 @@ func (t *DedupeTool) Panel(a *App) {
 	st := styles()
 	a.ensureSignals()
 
-	sectionCard("查重灵敏度", func() {
-		sliderRow("视觉相似度容差（汉明距离）", &t.threshold, 0, 16, 1, "%.0f")
-		myui.Text("0 = 仅精确一致或视觉完全相同；4–8 = 识别缩放、重新压缩与轻微裁剪后的相似图。").
-			Style(s.FontSize(11), s.TextColor(st.TextDim))
+	sectionCard("灵敏度", func() {
+		sliderRow("相似容差", &t.threshold, 0, 16, 1, "%.0f")
 	})
 
-	sectionCard("查重结果", func() {
+	sectionCard("结果", func() {
 		myui.Dynamic(func() {
 			_ = t.scanJob.changed()
 			_ = a.itemsRevSig.Get()
@@ -315,7 +331,7 @@ func (t *DedupeTool) Panel(a *App) {
 			if busy {
 				myui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 					loadingIcon(14, st.Brand)
-					myui.Text("正在并行计算 SHA-256 与感知哈希…").Style(s.FontSize(12), s.TextColor(st.TextSub))
+					myui.Text("正在查重…").Style(s.FontSize(12), s.TextColor(st.TextSub))
 				})
 				return
 			}
@@ -324,20 +340,20 @@ func (t *DedupeTool) Panel(a *App) {
 				return
 			}
 			if rep.TotalScanned == 0 {
-				myui.Text("添加多张图片或文件夹后，点击下方“开始查重”即可聚类分组。").
+				myui.Text("暂无结果").
 					Style(s.FontSize(12), s.TextColor(st.TextDim))
 				return
 			}
 			metricRow(st, "已扫描", fmt.Sprintf("%d 张", rep.TotalScanned))
-			metricRow(st, "重复分组", fmt.Sprintf("%d 组", len(rep.Groups)))
+			metricRow(st, "重复组", fmt.Sprintf("%d 组", len(rep.Groups)))
 			metricRow(st, "冗余文件", fmt.Sprintf("%d 张", rep.Duplicates))
-			metricRow(st, "可释放空间", humanSize(rep.ReclaimBytes))
+			metricRow(st, "可省空间", humanSize(rep.ReclaimBytes))
 
 			if rep.Duplicates == 0 {
-				stateAlert("队列中所有图片均互不重复", st.Success, lucide.CircleCheck())
+				stateAlert("未发现重复图片", st.Success, lucide.CircleCheck())
 				return
 			}
-			a.ghostButton(st, "从队列移除全部冗余项（仅留推荐原图）", lucide.Trash2(), func() {
+			a.ghostButton(st, "移除冗余项", lucide.Trash2(), func() {
 				removed := 0
 				curPreview := a.selectedPreviewPath()
 				previewRemoved := false
@@ -364,20 +380,20 @@ func (t *DedupeTool) Panel(a *App) {
 				}
 				t.scanJob.reset()
 				a.syncItems()
-				a.SetStatus(fmt.Sprintf("已从队列移除 %d 张冗余图片，仅保留每组最高画质原图", removed))
+				a.SetStatus(fmt.Sprintf("已移除 %d 张冗余图片", removed))
 				a.Invalidate()
-			})
+			}).Tooltip("仅保留每组推荐原图")
 			for gi, g := range rep.Groups {
-				if gi >= 12 {
-					myui.Textf("… 另有 %d 组重复图片", len(rep.Groups)-12).Style(s.FontSize(11), s.TextColor(st.TextDim))
+				if gi >= 30 {
+					myui.Textf("另有 %d 组", len(rep.Groups)-30).Style(s.FontSize(11), s.TextColor(st.TextDim))
 					break
 				}
 				grp := g
 				groupLabel := fmt.Sprintf("第 %d 组（%d 张）", gi+1, len(grp.Items))
 				if grp.Exact {
-					groupLabel += " · 完全相同"
+					groupLabel += " · 相同"
 				} else {
-					groupLabel += " · 视觉相似"
+					groupLabel += " · 相似"
 				}
 				sectionBox(groupLabel, func() {
 					for _, item := range grp.Items {
@@ -401,12 +417,13 @@ func (t *DedupeTool) Panel(a *App) {
 							} else if it.Exact {
 								statusPill("相同", st.Danger)
 							} else {
-								statusPill(fmt.Sprintf("距 %d", it.Distance), st.Warning)
+								statusPill("相似", st.Warning)
 							}
-							myui.Text(truncate(filepath.Base(it.Path), 20)).
-								Style(s.Grow(1), s.FontSize(11.5), s.TextColor(st.Text), s.SingleLine(true))
+							myui.Text(filepath.Base(it.Path)).
+								Style(s.Grow(1), s.MinWidth(0), s.FontSize(11.5), s.TextColor(st.Text), s.SingleLine(true)).
+								Tooltip(it.Path)
 							myui.Text(fmt.Sprintf("%d×%d · %s", it.Width, it.Height, humanSize(it.FileSize))).
-								Style(s.FontSize(10.5), s.TextColor(st.TextDim), s.NoWrap(true))
+								Style(s.NoShrink(true), s.FontSize(10.5), s.TextColor(st.TextDim), s.NoWrap(true))
 						})
 					}
 				})

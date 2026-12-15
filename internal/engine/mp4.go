@@ -105,6 +105,13 @@ type MP4Info struct {
 // 帧在缩放后才是最终常驻的形态。按解码尺寸算会把「缩到 360px 的 1080p 视频」
 // 误判成超出预算（实测按原尺寸只能转 15 帧）。
 func loadMP4(ctx context.Context, path string, fps, outW, outH int) (*Animation, error) {
+	return loadMP4Range(ctx, path, fps, outW, outH, 0, 0)
+}
+
+func loadMP4Range(ctx context.Context, path string, fps, outW, outH int, startSec, endSec float64) (*Animation, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if fps <= 0 {
 		fps = mp4DefaultFPS
 	}
@@ -136,38 +143,55 @@ func loadMP4(ctx context.Context, path string, fps, outW, outH int) (*Animation,
 		return nil, errors.New("MP4 视频轨为空")
 	}
 
-	// 先按容器元数据估算抽帧数量。超过上限时直接拒绝并给出可执行的建议：
-	// 用户改一下滑杆就能过，不需要先去剪视频。
-	//
-	// 上限必须用 mp4FrameCap 而不是 mp4MaxFrames 常量：后者不考虑像素预算，
-	// 按它放行的视频会在写入前被 animationSize 再拒一次，而那时全部帧已经解进
-	// 内存了。
 	duration := mp4Duration(track)
-	// 像素上限不能等解出第一帧再查：那时已经分配了解码器的帧缓冲。
-	// 容器头里的宽高就够做判断。
+	var clipStart, clipEnd time.Duration
+	if startSec > 0 {
+		clipStart = time.Duration(startSec * float64(time.Second))
+		if duration > 0 && clipStart >= duration {
+			return nil, fmt.Errorf("起始时间 %.1f 秒超出视频时长 %.1f 秒", startSec, duration.Seconds())
+		}
+	}
+	if endSec > 0 {
+		clipEnd = time.Duration(endSec * float64(time.Second))
+		if duration > 0 && clipEnd > duration {
+			clipEnd = duration
+		}
+		if clipEnd <= clipStart {
+			return nil, errors.New("结束时间必须大于起始时间")
+		}
+	}
+	effectiveDur := duration - clipStart
+	if clipEnd > 0 {
+		effectiveDur = clipEnd - clipStart
+	}
+	if effectiveDur < 0 {
+		effectiveDur = 0
+	}
+
 	if track.Width > 0 && track.Height > 0 {
 		if err := checkMP4Size(track.Width, track.Height); err != nil {
 			return nil, err
 		}
 	}
 	maxFrames := mp4OutputFrameCap(track.Width, track.Height, outW, outH)
-	if estimated := int(duration.Seconds() * float64(fps)); estimated > maxFrames {
-		suggestion := max(1, maxFrames/int(max(duration.Seconds(), 1)))
-		return nil, fmt.Errorf("视频 %.1f 秒，%d fps 需要约 %d 帧，当前尺寸（%d×%d）最多 %d 帧；请把帧率降到 %d fps 以下，或缩小输出尺寸",
-			duration.Seconds(), fps, estimated, track.Width, track.Height, maxFrames, suggestion)
+	if estimated := int(effectiveDur.Seconds() * float64(fps)); estimated > maxFrames {
+		suggestion := max(1, maxFrames/int(max(effectiveDur.Seconds(), 1)))
+		return nil, fmt.Errorf("片段 %.1f 秒，%d fps 需要约 %d 帧，当前尺寸（%d×%d）最多 %d 帧；请把帧率降到 %d fps 以下，或缩小输出尺寸",
+			effectiveDur.Seconds(), fps, estimated, track.Width, track.Height, maxFrames, suggestion)
+	}
+
+	if clipStart > 0 {
+		// Seek to nearest preceding keyframe when supported; fall back to linear skip on failure.
+		_ = video.Seek(clipStart)
 	}
 
 	out := &Animation{Loop: 0, Format: "MP4"}
-	// GIF 的延迟单位是 10 ms，低于 2 cs 的帧很多播放器会当成 10 cs。
 	delay := max(2, 100/fps)
 	interval := time.Second / time.Duration(fps)
-	// nextAt 是下一个想要的时间点。用「越过阈值就收下」而不是「序号取模」：
-	// 时间戳的抖动不会累积，也不会在乱序时间戳上卡住。
-	nextAt := time.Duration(0)
+	nextAt := clipStart
 	boundsChecked := false
 	targetW, targetH := 0, 0
 	var decodeBuf *image.RGBA
-	// frameTimes 记录每一帧在抽样网格上的理想显示时间，用于按绝对时间点算延迟。
 	var frameTimes []time.Duration
 	for {
 		if err := ctx.Err(); err != nil {
@@ -178,7 +202,6 @@ func loadMP4(ctx context.Context, path string, fps, outW, outH int) (*Animation,
 			break
 		}
 		if err != nil {
-			// 单帧解码失败不应该让整段视频报废：后面的帧可能仍然可解。
 			if out.Frames == nil {
 				return nil, fmt.Errorf("解码失败: %w", err)
 			}
@@ -187,10 +210,14 @@ func loadMP4(ctx context.Context, path string, fps, outW, outH int) (*Animation,
 		if picture == nil {
 			break
 		}
-		// 容许「at 略早于网格」：解码时间戳按显示顺序给出，但间隔并不严格恒定
-		// （实测 60/70 ms 交替，平均 66.7）。目标帧率与源帧率相近时，at 会在网格
-		// 前后各摆几毫秒，若严格要求 at >= nextAt，会跳过略早的那一帧、再在下一帧
-		// 补上，延迟出现 6,14,6,14 的抖动。半个间隔以内的提前量视为「就是这一帧」。
+		if clipStart > 0 && at+interval/2 < clipStart {
+			picture.Release()
+			continue
+		}
+		if clipEnd > 0 && at > clipEnd+interval/2 {
+			picture.Release()
+			break
+		}
 		if at+interval/2 < nextAt {
 			picture.Release()
 			continue
@@ -273,6 +300,83 @@ func loadMP4(ctx context.Context, path string, fps, outW, outH int) (*Animation,
 // roundToCentisecond 把时长四舍五入到 10 ms，返回以厘秒为单位的整数。
 func roundToCentisecond(d time.Duration) int {
 	return int((d + 5*time.Millisecond) / (10 * time.Millisecond))
+}
+
+// ExtractMP4Frame decodes a single preview frame at or immediately after atSec,
+// downscaled to maxEdge if positive.
+func ExtractMP4Frame(ctx context.Context, path string, atSec float64, maxEdge int) (image.Image, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	container, err := mp4.Open(file, info.Size())
+	if err != nil {
+		return nil, fmt.Errorf("不是可识别的 MP4: %w", err)
+	}
+	track := container.Video()
+	if track == nil {
+		return nil, errors.New("MP4 里没有视频轨")
+	}
+	video, err := avc.NewVideo(track)
+	if err != nil {
+		return nil, fmt.Errorf("视频编码不受支持（需要 H.264）: %w", err)
+	}
+	target := time.Duration(max(0, atSec) * float64(time.Second))
+	if target > 0 {
+		_ = video.Seek(target)
+	}
+	var last *image.NRGBA
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		picture, at, err := video.Next()
+		if errors.Is(err, io.EOF) || picture == nil {
+			break
+		}
+		if err != nil {
+			continue
+		}
+		w, h := picture.CropW, picture.CropH
+		if w <= 0 || h <= 0 {
+			picture.Release()
+			continue
+		}
+		if at+30*time.Millisecond >= target || last == nil {
+			rgba := image.NewRGBA(image.Rect(0, 0, w, h))
+			picture.ToRGBA(rgba)
+			picture.Release()
+			last = &image.NRGBA{Pix: rgba.Pix, Stride: rgba.Stride, Rect: rgba.Rect}
+			if at+30*time.Millisecond >= target {
+				break
+			}
+			continue
+		}
+		picture.Release()
+	}
+	if last == nil {
+		return nil, errors.New("无法读取视频预览帧")
+	}
+	if maxEdge > 0 && max(last.Bounds().Dx(), last.Bounds().Dy()) > maxEdge {
+		tw, th := last.Bounds().Dx(), last.Bounds().Dy()
+		if tw >= th {
+			th = max(1, th*maxEdge/tw)
+			tw = maxEdge
+		} else {
+			tw = max(1, tw*maxEdge/th)
+			th = maxEdge
+		}
+		return resizeImage(last, tw, th), nil
+	}
+	return last, nil
 }
 
 // mp4Duration 读最后一个样本的时间戳。容器层的 duration 在碎片化 MP4 里

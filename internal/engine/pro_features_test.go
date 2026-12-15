@@ -256,4 +256,123 @@ func TestAuditFixesRegressions(t *testing.T) {
 	if overRes.Success && overRes.OutputPath == inWebP {
 		t.Fatalf("Compress smallest overwrote input file: %+v", overRes)
 	}
+
+	// 8. 6-inch ID photo print sheet layout (1800x1200 @ 300 DPI).
+	sheet := StyleCutoutImage(src, CutoutStyleOptions{
+		BackgroundMode: "solid", BackgroundHex: "#438EDB", IDPhotoPreset: "1inch", PrintSheet: true,
+	})
+	if sheet == nil || sheet.Bounds().Dx() != 1800 || sheet.Bounds().Dy() != 1200 {
+		t.Fatalf("StyleCutoutImage PrintSheet bounds = %v, want 1800x1200", sheet.Bounds())
+	}
+
+	// 9. Pure-Go EXIF photography border frame (light & dark).
+	frameImg, ferr := RenderExifFrame(src, MetadataReport{
+		Make: "Leica", Model: "Q3", Lens: "28mm f/1.7",
+		FocalLength: "28mm", FNumber: "f/1.7", Exposure: "1/500s", ISO: "ISO 100", DateTime: "2026:12:15 10:00:00",
+	}, true)
+	if ferr != nil || frameImg == nil || frameImg.Bounds().Dy() <= src.Bounds().Dy() {
+		t.Fatalf("RenderExifFrame failed: err=%v", ferr)
+	}
+
+	// 10. Icon preview contain mode + custom AppName in site.webmanifest + in-memory palette extraction.
+	iconPrev, ierr := RenderIconPreview(src, IconRequest{FitMode: "contain", Padding: 10, Radius: 20, Background: "#FFFFFF"})
+	if ierr != nil || iconPrev == nil || iconPrev.Bounds().Dx() != iconPrev.Bounds().Dy() {
+		t.Fatalf("RenderIconPreview contain failed: err=%v", ierr)
+	}
+	palRes := ExtractColorsFromImage(src, 6)
+	if palRes.ThemeColor == "" || len(palRes.Colors) != 6 {
+		t.Fatalf("ExtractColorsFromImage failed: %+v", palRes)
+	}
+}
+
+func TestWorkstationPhases1To5(t *testing.T) {
+	dir := t.TempDir()
+	src := benchNRGBA(240, 160)
+	in := filepath.Join(dir, "sample.png")
+	if err := codec.Save(src, in, codec.SaveOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. CropBox normalized custom rect (freeform without RatioW/RatioH).
+	cropOut := filepath.Join(dir, "crop_rect.png")
+	cr := CropBox(CropRequest{
+		InputPath: in, OutputPath: cropOut,
+		UseRect: true, RectX: 0.25, RectY: 0.25, RectW: 0.5, RectH: 0.5,
+	})
+	if !cr.Success || cr.Width != 120 || cr.Height != 80 {
+		t.Fatalf("CropBox UseRect failed: %+v", cr)
+	}
+
+	// 2. RenderClippingMask highlights pure white (red) and pure black (cyan).
+	clipSrc := image.NewNRGBA(image.Rect(0, 0, 8, 4))
+	clipSrc.SetNRGBA(0, 0, color.NRGBA{255, 255, 255, 255})
+	clipSrc.SetNRGBA(1, 0, color.NRGBA{0, 0, 0, 255})
+	clipSrc.SetNRGBA(2, 0, color.NRGBA{120, 120, 120, 255})
+	masked := RenderClippingMask(clipSrc, true, true)
+	if c := masked.NRGBAAt(0, 0); c.R != 255 || c.G != 45 || c.B != 85 {
+		t.Fatalf("overexposed highlight wrong: %+v", c)
+	}
+	if c := masked.NRGBAAt(1, 0); c.R != 0 || c.G != 210 || c.B != 255 {
+		t.Fatalf("underexposed highlight wrong: %+v", c)
+	}
+	if c := masked.NRGBAAt(2, 0); c.R != 120 || c.G != 120 || c.B != 120 {
+		t.Fatalf("midtone pixel altered: %+v", c)
+	}
+
+	// 3. Smart scroll-screenshot overlap removal (two 200x300 frames sharing sticky 24px header + 80px content overlap).
+	fullDoc := image.NewNRGBA(image.Rect(0, 0, 200, 500))
+	for y := range 500 {
+		for x := range 200 {
+			// High-texture distinct bands every 12px so row gradient is unique per y.
+			v := uint8((x*7 + y*13 + (y/12)*53) % 230)
+			if (x+y*3)%17 < 4 {
+				v = 240 - v
+			}
+			fullDoc.SetNRGBA(x, y, color.NRGBA{v, uint8((int(v) + y) % 255), uint8((255 - int(v) + x) % 255), 255})
+		}
+	}
+	makeShot := func(scrollY int) *image.NRGBA {
+		shot := image.NewNRGBA(image.Rect(0, 0, 200, 260))
+		for y := range 24 {
+			for x := range 200 {
+				v := uint8(40 + (x%16)*10)
+				shot.SetNRGBA(x, y, color.NRGBA{v, v, v, 255})
+			}
+		}
+		for y := 24; y < 260; y++ {
+			for x := range 200 {
+				shot.SetNRGBA(x, y, fullDoc.NRGBAAt(x, scrollY+(y-24)))
+			}
+		}
+		return shot
+	}
+	s1 := filepath.Join(dir, "shot1.png")
+	s2 := filepath.Join(dir, "shot2.png")
+	_ = codec.Save(makeShot(0), s1, codec.SaveOptions{})
+	_ = codec.Save(makeShot(140), s2, codec.SaveOptions{}) // content height=236, scroll=140 -> overlap=96px
+	stitchedPath := filepath.Join(dir, "stitched.png")
+	sr := Stitch(StitchRequest{
+		InputPaths: []string{s1, s2}, OutputPath: stitchedPath, Direction: "vertical", SmartOverlap: true,
+	})
+	// Expected stitched height: 260 + 260 - 24 (sticky header) - 96 (overlap) = 400 (allow ±4px tolerance).
+	if !sr.Success || sr.Height < 394 || sr.Height > 406 {
+		t.Fatalf("smart overlap stitch height = %d, want ~400 (res=%+v)", sr.Height, sr)
+	}
+
+	// 4. In-memory EstimateCompressedFile (zero temp file, ctx-aware).
+	inSz, outSz, actualFmt, err := EstimateCompressedFile(context.Background(), CompressRequest{
+		InputPath: in, Format: "jpg", Quality: 75,
+	})
+	if err != nil || inSz <= 0 || outSz <= 0 || actualFmt != "jpg" {
+		t.Fatalf("EstimateCompressedFile failed: in=%d out=%d fmt=%s err=%v", inSz, outSz, actualFmt, err)
+	}
+
+	// 5. Multi-step in-memory RunPipeline across all 4 built-in recipes.
+	for _, rec := range BuiltinPipelineRecipes {
+		outP := filepath.Join(dir, "pipe_"+rec.Key+".webp")
+		pr := RunPipeline(context.Background(), in, outP, rec.Config, 1, "rename")
+		if !pr.Success || pr.OutputSize == 0 {
+			t.Fatalf("RunPipeline recipe %s failed: %+v", rec.Key, pr)
+		}
+	}
 }

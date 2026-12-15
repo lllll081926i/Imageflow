@@ -125,6 +125,7 @@ func (a *App) settingsPage(st style) {
 					wide := wideMemo.Get()
 					scope := &controlScope{onChange: func() { a.bumpPanel() }}
 					a.activePanelScope = scope
+					setFallbackControlScope(scope)
 					myui.OnCleanup(func() {
 						if a.activePanelScope == scope {
 							a.activePanelScope = nil
@@ -187,6 +188,8 @@ func (a *App) settingsOutput(st style, s *settings.Settings) {
 		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
 			myui.Row().Style(
 				mygostyle.Grow(1),
+				mygostyle.MinWidth(0),
+				mygostyle.Overflow(mygostyle.Clip),
 				mygostyle.Height(38),
 				mygostyle.Padding(0, 12, 0, 12),
 				mygostyle.Radius(st.RadiusControl),
@@ -194,7 +197,14 @@ func (a *App) settingsOutput(st style, s *settings.Settings) {
 				mygostyle.BorderWidth(1),
 				mygostyle.BorderColor(st.Divider),
 				mygostyle.Background(st.Recessed),
-			).Children(func() {
+			).Tooltip(func() string {
+				_ = a.panelRev()
+				_ = a.settingsRevSig.Get()
+				if s.DefaultOutputDir != "" {
+					return s.DefaultOutputDir
+				}
+				return "与源文件同目录"
+			}).Children(func() {
 				myui.Text(func() string {
 					_ = a.panelRev()
 					_ = a.settingsRevSig.Get()
@@ -202,7 +212,7 @@ func (a *App) settingsOutput(st style, s *settings.Settings) {
 						return s.DefaultOutputDir
 					}
 					return "与源文件同目录"
-				}).Style(mygostyle.FontSize(12.5), mygostyle.TextColor(st.TextSub), mygostyle.SingleLine(true))
+				}).Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.FontSize(12.5), mygostyle.TextColor(st.TextSub), mygostyle.SingleLine(true))
 			})
 			a.ghostButton(st, "浏览", lucide.FolderOpen(), a.pickOutputDirectory)
 			myui.Show(func() bool {
@@ -280,14 +290,16 @@ func (a *App) updatesSection(st style) myui.Element {
 				})
 			case state.Version != "":
 				myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(10), mygostyle.Align(mygostyle.Center)).Children(func() {
-					myui.Column().Style(mygostyle.Grow(1), mygostyle.Gap(5)).Children(func() {
+					myui.Column().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Gap(5)).Children(func() {
 						myui.Row().Style(mygostyle.Gap(6), mygostyle.Align(mygostyle.Center)).Children(func() {
 							statusPill("可更新", st.Brand)
 							myui.Text("v"+state.Version).Style(mygostyle.FontSize(12), mygostyle.FontWeight(600), mygostyle.TextColor(st.Text))
 						})
 						if state.Notes != "" {
-							myui.Text(truncate(strings.SplitN(state.Notes, "\n", 2)[0], 40)).
-								Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim), mygostyle.SingleLine(true))
+							firstLine := strings.SplitN(state.Notes, "\n", 2)[0]
+							myui.Text(firstLine).
+								Style(mygostyle.Width(mygostyle.Fill), mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim), mygostyle.SingleLine(true)).
+								Tooltip(state.Notes)
 						}
 					})
 					a.ghostButton(st, "立即更新", lucide.Download(), a.InstallUpdate)
@@ -328,7 +340,7 @@ func (a *App) aboutSection(st style) myui.Element {
 			mygostyle.Align(mygostyle.Center),
 			mygostyle.Cursor(mygostyle.CursorPointer),
 			mygostyle.Hover(mygostyle.Background(st.Recessed)),
-			springTapAttr,
+			motionAttr(springTapAttr),
 		).Label("打开项目主页").
 			FocusRingColor(st.Brand).FocusRingOffset(2)
 		row.Children(func() {
@@ -378,7 +390,7 @@ func switchRow(st style, title string, on *bool) {
 		mygostyle.Gap(12),
 		mygostyle.Cursor(mygostyle.CursorPointer),
 		mygostyle.Hover(mygostyle.Background(st.Recessed)),
-		springTapAttr,
+		motionAttr(springTapAttr),
 	)
 	row.Children(func() {
 		myui.Text(title).Style(mygostyle.FontSize(12.5), mygostyle.TextColor(st.Text))
@@ -410,11 +422,11 @@ func (a *App) settingsSaveBar(st style, compactMemo *myui.Memo[bool], onRestore 
 					mygostyle.MinHeight(24),
 					mygostyle.Gap(7),
 					mygostyle.Align(mygostyle.Center),
-					springSoftAttr,
+					motionAttr(springSoftAttr),
 				).Key("settings-saved-flash").
-					Role(myui.RoleStatus).Label(saved).Children(func() {
-					myui.Icon(icon).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(tint))
-					myui.Text(saved).Style(mygostyle.FontSize(11.5), mygostyle.TextColor(tint), mygostyle.SingleLine(true))
+					Role(myui.RoleStatus).Label(saved).Tooltip(saved).Children(func() {
+					myui.Icon(icon).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.NoShrink(true), mygostyle.TextColor(tint))
+					myui.Text(saved).Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.FontSize(11.5), mygostyle.TextColor(tint), mygostyle.SingleLine(true))
 				})
 			})
 		}

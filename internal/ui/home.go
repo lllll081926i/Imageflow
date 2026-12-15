@@ -9,7 +9,6 @@ package ui
 // order, as the sidebar — one information architecture, two ways into it.
 
 import (
-	"fmt"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -72,25 +71,19 @@ func (a *App) homePage(st style) {
 				myui.Show(func() bool { return !hasQuery() }, func() {
 					a.homeFavouriteRow(st, colsAttr)
 					a.homeGroups(st, colsAttr)
-					a.homeComponentState(st)
 				})
 			})
 		})
 	})
 }
 
-// homeHeader 显示产品名称与工具数量。
+// homeHeader 显示产品名称。
 func (a *App) homeHeader(st style) {
 	myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
 		if mark := logoBitmap(logoHomeSize); mark != nil {
 			myui.Image(mark).Fit(myui.Contain).Style(s.Width(logoHomeSize), s.Height(logoHomeSize))
 		}
-		myui.Column().Style(s.Gap(2)).Children(func() {
-			myui.Text("ImageFlow").Style(s.FontSize(22), s.FontWeight(700), s.TextColor(st.Text))
-			myui.Text("一站式本地图像处理工作台").Style(s.FontSize(12), s.TextColor(st.TextSub))
-		})
-		myui.Spacer().Style(s.Grow(1))
-		statusPill(fmt.Sprintf("%d 个工具", len(a.Tools)), st.Brand)
+		myui.Text("ImageFlow").Style(s.FontSize(22), s.FontWeight(700), s.TextColor(st.Text))
 	})
 }
 
@@ -105,6 +98,7 @@ func (a *App) homeSearch(st style) {
 		s.Align(s.Center),
 		s.Radius(st.RadiusControl),
 		s.BorderWidth(1),
+		motionAttr(springTapAttr),
 		s.Dynamic(func() s.Attr {
 			if focused.Get() {
 				return s.Of(
@@ -132,7 +126,7 @@ func (a *App) homeSearch(st style) {
 			}),
 		)
 		myui.TextInput(a.searchQuerySig).
-			Placeholder("搜索工具名称或关键词（如 压缩、遮盖、拼图）").
+			Placeholder("搜索工具…").
 			Style(
 				s.Grow(1),
 				s.Height(42),
@@ -181,7 +175,7 @@ func (a *App) homeSearchResults(st style, colsAttr s.Attr) {
 
 // homeFavouriteRow is the quick row of the six most common jobs.
 func (a *App) homeFavouriteRow(st style, colsAttr s.Attr) {
-	sectionTitleWithHint(st, "常用", "高频日常任务直达", len(homeFavourites))
+	sectionTitleWithHint(st, "常用", "", 0)
 	myui.Box().Style(s.Width(s.Fill), colsAttr, s.GapX(14), s.GapY(14)).Children(func() {
 		for _, id := range homeFavourites {
 			idx := a.toolIndex(id)
@@ -201,7 +195,7 @@ func (a *App) homeGroups(st style, colsAttr s.Attr) {
 			if len(tools) == 0 {
 				continue
 			}
-			sectionTitleIcon(st, group.Icon(), group.Label, group.Hint, len(tools))
+			sectionTitleIcon(st, group.Icon(), group.Label, "", 0)
 			myui.Box().Style(s.Width(s.Fill), colsAttr, s.GapX(14), s.GapY(14)).Children(func() {
 				for _, idx := range tools {
 					a.homeToolCard(st, idx)
@@ -325,68 +319,6 @@ func (a *App) openTool(idx int) {
 	a.railRevealTool = idx
 	a.Sync()
 	a.Invalidate()
-}
-
-// homeComponentState states, on the landing page, whether the optional AI component
-// is installed. It is the honest counterpart of the AI card below it: a user who
-// clicks 放大 and finds "组件未安装" should have been told here first.
-func (a *App) homeComponentState(st style) {
-	myui.Dynamic(func() {
-		_ = a.panelRev()
-		_ = a.settingsRevSig.Get()
-		upscaleTint := st.TextDim
-		upscaleText := "AI 高清放大：尚未检查"
-		cutoutTint := st.TextDim
-		cutoutText := "智能抠图：未检查"
-		for _, tool := range a.Tools {
-			switch page := tool.(type) {
-			case *UpscaleTool:
-				if page.env.Available {
-					upscaleTint = st.Success
-					upscaleText = "AI 高清放大：引擎可用"
-				} else if page.detected {
-					upscaleText = "AI 高清放大：未就绪"
-					if page.busy {
-						upscaleText = "AI 高清放大：正在检查"
-					}
-				}
-			case *CutoutTool:
-				readyModels := 0
-				for _, ok := range page.state.Models {
-					if ok {
-						readyModels++
-					}
-				}
-				switch {
-				case page.state.LibraryReady && readyModels > 0:
-					cutoutTint = st.Success
-					cutoutText = fmt.Sprintf("智能抠图：已就绪（%d 个模型）", readyModels)
-				case page.state.LibraryReady:
-					cutoutTint = st.Warning
-					cutoutText = "智能抠图：缺少模型"
-				case readyModels > 0:
-					cutoutTint = st.Warning
-					cutoutText = "智能抠图：缺少运行库"
-				default:
-					cutoutText = "智能抠图：未安装"
-				}
-			}
-		}
-		myui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Padding(10, 14, 10, 14), s.Gap(10), s.Align(s.Center), s.Radius(st.RadiusControl), s.Background(st.Section), s.BorderWidth(1), s.BorderColor(st.DividerTop)).Children(func() {
-			myui.Row().Style(s.Gap(7), s.Align(s.Center)).Children(func() {
-				myui.Icon(lucide.Sparkles()).Style(s.Width(14), s.Height(14), s.TextColor(upscaleTint))
-				myui.Text(upscaleText).Style(s.FontSize(11.5), s.TextColor(st.TextSub))
-			})
-			myui.Row().Style(s.Width(1), s.Height(12), s.Background(st.Divider))
-			myui.Row().Style(s.Gap(7), s.Align(s.Center)).Children(func() {
-				myui.Icon(lucide.Scissors()).Style(s.Width(14), s.Height(14), s.TextColor(cutoutTint))
-				myui.Text(cutoutText).Style(s.FontSize(11.5), s.TextColor(st.TextSub))
-			})
-			myui.Spacer().Style(s.Grow(1))
-			a.ghostButton(st, "AI 放大", lucide.ArrowUpRight(), func() { a.openTool(a.toolIndex(ToolUpscale)) })
-			a.ghostButton(st, "智能抠图", lucide.ArrowUpRight(), func() { a.openTool(a.toolIndex(ToolCutout)) })
-		})
-	})
 }
 
 // upscaleAvailable reports whether the AI page found a usable engine. It reads the
