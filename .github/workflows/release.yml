@@ -14,6 +14,53 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    name: 发布前测试（${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - ubuntu-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - name: 获取源码
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 安装 Linux 测试依赖
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-dejavu-core fonts-noto-cjk
+          curl -fsSL -o /tmp/oxipng.tar.gz https://github.com/oxipng/oxipng/releases/download/v9.1.5/oxipng-9.1.5-x86_64-unknown-linux-musl.tar.gz
+          tar -xzf /tmp/oxipng.tar.gz -C /tmp
+          sudo install -m755 /tmp/oxipng-*/oxipng /usr/local/bin/oxipng
+          oxipng --version
+
+      - name: 运行测试与静态检查
+        run: |
+          go test ./... -timeout 10m
+          if ($LASTEXITCODE -ne 0) { throw '测试失败' }
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { throw 'Go 静态检查失败' }
+          if ($env:RUNNER_OS -eq 'Windows') {
+            go tool mygo vet .
+            if ($LASTEXITCODE -ne 0) { throw 'MyGo 静态检查失败' }
+          }
+
   build:
     name: 构建 ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
@@ -30,9 +77,9 @@ jobs:
             runner: ubuntu-latest
           - target: linux/arm64
             runner: ubuntu-latest
-          - target: darwin/amd64
-            runner: macos-latest
-          - target: darwin/arm64
+          # macOS 托管机器排队时间长，两个架构放在同一台机器上构建，
+          # 只占用一个 macOS 并发名额，也避免两路先后被 15 分钟排队超时取消。
+          - target: darwin/amd64,darwin/arm64
             runner: macos-latest
     defaults:
       run:
@@ -40,6 +87,9 @@ jobs:
     env:
       CGO_ENABLED: '0'
       RELEASE_TARGET: ${{ matrix.target }}
+      # mygo build 通过 GitHub API 读取已发布版本的更新清单并下载旧归档，
+      # 带上令牌可避免公开接口限流并加快访问。
+      GH_TOKEN: ${{ github.token }}
     steps:
       - name: 获取源码
         uses: actions/checkout@v4
@@ -61,16 +111,6 @@ jobs:
             throw '请从与 mygo.json 版本一致的 v 开头标签运行发布流程。'
           }
 
-      - name: 运行测试与静态检查
-        if: matrix.target == 'windows/amd64'
-        run: |
-          go test ./... -timeout 10m
-          if ($LASTEXITCODE -ne 0) { throw '测试失败' }
-          go vet ./...
-          if ($LASTEXITCODE -ne 0) { throw 'Go 静态检查失败' }
-          go tool mygo vet .
-          if ($LASTEXITCODE -ne 0) { throw 'MyGo 静态检查失败' }
-
       - name: 构建安装包与签名更新包
         env:
           MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
@@ -83,8 +123,6 @@ jobs:
 
       - name: 验收 Windows 安装、升级、卸载与便携启动
         if: matrix.target == 'windows/amd64'
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: ./.github/scripts/verify-windows.ps1
 
       - name: 保存 Windows 验收证据
@@ -99,36 +137,41 @@ jobs:
       - name: 整理发布文件
         run: |
           $config = Get-Content mygo.json -Raw | ConvertFrom-Json
-          $target = $env:RELEASE_TARGET.Replace('/', '-')
-          $stage = Join-Path build $target
           New-Item -ItemType Directory -Path release-assets -Force | Out-Null
-          $assets = Get-ChildItem $stage -File | Where-Object {
-            $_.Name -match '\.(tar\.gz|deb|dmg|delta)$' -or
-            $_.Name -match '^imageflow-setup-.*\.exe$' -or
-            $_.Name -eq ('update-' + $target + '.json')
-          }
-          foreach ($asset in $assets) {
-            Copy-Item -LiteralPath $asset.FullName -Destination release-assets
-          }
-          $manifestPath = Join-Path release-assets ('update-' + $target + '.json')
-          if (-not (Test-Path $manifestPath)) { throw '缺少更新签名清单' }
-          $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
-          if ($manifest.version -ne $config.version -or -not $manifest.signature) {
-            throw '更新清单版本或签名无效'
-          }
-          $archiveName = [Uri]::UnescapeDataString(([Uri]$manifest.url).Segments[-1])
-          $archivePath = Join-Path release-assets $archiveName
-          if (-not (Test-Path $archivePath)) { throw '更新清单对应的压缩包缺失' }
-          if ((Get-Item $archivePath).Length -ne $manifest.size) { throw '更新压缩包大小不匹配' }
-          if ($target.StartsWith('windows-')) {
-            $portableFiles = @(
-              (Join-Path $stage 'ImageFlow.exe'),
-              (Join-Path $stage 'icon.png'),
-              (Join-Path $stage '.mygo-files'),
-              'LICENSE'
-            )
-            $zip = Join-Path release-assets ('imageflow-' + $config.version + '-' + $target + '-portable.zip')
-            Compress-Archive -LiteralPath $portableFiles -DestinationPath $zip
+          foreach ($spec in ($env:RELEASE_TARGET -split ',')) {
+            $spec = $spec.Trim()
+            if ([string]::IsNullOrWhiteSpace($spec)) { continue }
+            $target = $spec.Replace('/', '-')
+            $stage = Join-Path build $target
+            if (-not (Test-Path $stage)) { throw "缺少构建目录：$stage" }
+            $assets = Get-ChildItem $stage -File | Where-Object {
+              $_.Name -match '\.(tar\.gz|deb|dmg|delta)$' -or
+              $_.Name -match '^imageflow-setup-.*\.exe$' -or
+              $_.Name -eq ('update-' + $target + '.json')
+            }
+            foreach ($asset in $assets) {
+              Copy-Item -LiteralPath $asset.FullName -Destination release-assets
+            }
+            $manifestPath = Join-Path release-assets ('update-' + $target + '.json')
+            if (-not (Test-Path $manifestPath)) { throw "缺少更新签名清单：$manifestPath" }
+            $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
+            if ($manifest.version -ne $config.version -or -not $manifest.signature) {
+              throw "更新清单版本或签名无效：$target"
+            }
+            $archiveName = [Uri]::UnescapeDataString(([Uri]$manifest.url).Segments[-1])
+            $archivePath = Join-Path release-assets $archiveName
+            if (-not (Test-Path $archivePath)) { throw "更新清单对应的压缩包缺失：$target" }
+            if ((Get-Item $archivePath).Length -ne $manifest.size) { throw "更新压缩包大小不匹配：$target" }
+            if ($target.StartsWith('windows-')) {
+              $portableFiles = @(
+                (Join-Path $stage 'ImageFlow.exe'),
+                (Join-Path $stage 'icon.png'),
+                (Join-Path $stage '.mygo-files'),
+                'LICENSE'
+              )
+              $zip = Join-Path release-assets ('imageflow-' + $config.version + '-' + $target + '-portable.zip')
+              Compress-Archive -LiteralPath $portableFiles -DestinationPath $zip
+            }
           }
 
       - name: 保存构建产物
@@ -142,7 +185,9 @@ jobs:
   publish:
     name: 发布 GitHub Release
     if: github.ref_type == 'tag'
-    needs: build
+    needs:
+      - verify
+      - build
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -170,7 +215,7 @@ jobs:
           $notes = Get-Content CHANGELOG.md -Raw
           $sectionPattern = '(?s)^.*?## ' + [regex]::Escape($config.version) + '\s*'
           $notes = ($notes -replace $sectionPattern, '') -split '\r?\n## ' | Select-Object -First 1
-          $notes += "`n`n## 下载与验证`n`n- Windows：提供 x64 / ARM64 安装包和便携 ZIP。`n- macOS：提供 Intel / Apple Silicon 的 DMG 和压缩包，未经过 Apple 开发者签名和公证。`n- Linux：提供 x64 / ARM64 的 DEB 和压缩包。`n- 全部产物由 GitHub Actions 云端构建。Windows 执行测试及静态检查；其他平台执行编译打包，尚未完成各平台人工运行验证。`n- 附带 SHA256SUMS 和各平台签名更新清单。PNG 压缩引擎仅内置 Windows x64；其他平台需安装 OxiPNG。`n- 从旧版 Python/React 应用升级时，请下载安装包；旧版设置与更新机制未验证兼容。`n"
+          $notes += "`n`n## 下载与验证`n`n- Windows：提供 x64 / ARM64 安装包和便携 ZIP。`n- macOS：提供 Intel / Apple Silicon 的 DMG 和压缩包，未经过 Apple 开发者签名和公证。`n- Linux：提供 x64 / ARM64 的 DEB 和压缩包。`n- 全部产物由 GitHub Actions 云端构建。Windows 与 Linux 执行测试及静态检查；macOS 执行编译打包，尚未完成各平台人工运行验证。`n- 附带 SHA256SUMS 和各平台签名更新清单。PNG 压缩引擎仅内置 Windows x64；其他平台需安装 OxiPNG。`n- 从旧版 Python/React 应用升级时，请下载安装包；旧版设置与更新机制未验证兼容。`n"
           [IO.File]::WriteAllText((Join-Path (Get-Location) 'release-notes.md'), $notes, [Text.UTF8Encoding]::new($false))
 
       - name: 创建并发布版本
