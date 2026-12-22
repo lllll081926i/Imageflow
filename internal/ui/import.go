@@ -29,9 +29,6 @@ func (a *App) CancelImport() {
 }
 
 func (a *App) syncImporting() {
-	if a.importingSig == nil {
-		return
-	}
 	a.post(func() {
 		if a.importingSig != nil {
 			imp := a.IsImporting()

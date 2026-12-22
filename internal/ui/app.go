@@ -343,16 +343,14 @@ func (a *App) SetStatus(text string) {
 	a.mu.Lock()
 	a.Status = text
 	a.mu.Unlock()
-	if a.statusSig != nil {
-		a.post(func() {
-			if a.statusSig != nil {
-				cur := a.StatusLine()
-				if a.statusSig.Peek() != cur {
-					a.statusSig.Set(cur)
-				}
+	a.post(func() {
+		if a.statusSig != nil {
+			cur := a.StatusLine()
+			if a.statusSig.Peek() != cur {
+				a.statusSig.Set(cur)
 			}
-		})
-	}
+		}
+	})
 }
 
 // SaveCollage schedules a write of the collage page's parameters.
@@ -471,17 +469,15 @@ func (a *App) SetProgress(percent float32, text string) {
 	a.Progress = percent
 	a.ProgressText = text
 	a.mu.Unlock()
-	if a.progressSig != nil || a.progressLabelSig != nil {
-		a.post(func() {
-			pct, plabel := a.ProgressState()
-			if a.progressSig != nil && a.progressSig.Peek() != pct {
-				a.progressSig.Set(pct)
-			}
-			if a.progressLabelSig != nil && a.progressLabelSig.Peek() != plabel {
-				a.progressLabelSig.Set(plabel)
-			}
-		})
-	}
+	a.post(func() {
+		pct, plabel := a.ProgressState()
+		if a.progressSig != nil && a.progressSig.Peek() != pct {
+			a.progressSig.Set(pct)
+		}
+		if a.progressLabelSig != nil && a.progressLabelSig.Peek() != plabel {
+			a.progressLabelSig.Set(plabel)
+		}
+	})
 }
 
 // ProgressState returns the progress percentage and its caption.
@@ -496,13 +492,11 @@ func (a *App) SetRunning(on bool) {
 	a.mu.Lock()
 	a.Running = on
 	a.mu.Unlock()
-	if a.runningSig != nil {
-		a.post(func() {
-			if a.runningSig != nil && a.runningSig.Peek() != on {
-				a.runningSig.Set(on)
-			}
-		})
-	}
+	a.post(func() {
+		if a.runningSig != nil && a.runningSig.Peek() != on {
+			a.runningSig.Set(on)
+		}
+	})
 }
 
 // IsRunning reports whether a batch is in flight.

@@ -805,13 +805,11 @@ func (a *App) Start() {
 	a.Running = true
 	delete(a.canvasOutputs, tool.ID())
 	a.mu.Unlock()
-	if a.runningSig != nil {
-		a.post(func() {
-			if a.runningSig != nil && !a.runningSig.Peek() {
-				a.runningSig.Set(true)
-			}
-		})
-	}
+	a.post(func() {
+		if a.runningSig != nil && !a.runningSig.Peek() {
+			a.runningSig.Set(true)
+		}
+	})
 	a.SetProgress(0, "准备中")
 	tool.Run(a)
 }
