@@ -1923,8 +1923,9 @@ func (t *GradeTool) Run(a *App) {
 			}
 			return engine.Fail("READ_FAILED", err.Error())
 		}
-		params.Context = ctx
-		img, gradeErr := engine.GradeContext(ctx, opened, params)
+		localParams := params
+		localParams.Context = ctx
+		img, gradeErr := engine.GradeContext(ctx, opened, localParams)
 		if gradeErr != nil {
 			return engine.Fail("CANCELLED", "已取消")
 		}
@@ -2127,8 +2128,9 @@ func (t *FilterTool) Run(a *App) {
 			}
 			return engine.Fail("READ_FAILED", err.Error())
 		}
-		req.Context = ctx
-		img := engine.ApplyFilterContext(ctx, opened, req)
+		localReq := req
+		localReq.Context = ctx
+		img := engine.ApplyFilterContext(ctx, opened, localReq)
 		if img == nil && ctx.Err() != nil {
 			return engine.Fail("CANCELLED", "已取消")
 		}

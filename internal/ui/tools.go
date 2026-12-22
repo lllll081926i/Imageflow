@@ -2165,9 +2165,7 @@ func (t *RichTextTool) ensure() {
 func (t *RichTextTool) Panel(a *App) {
 	t.ensure()
 	st := styles()
-	if st.Dark && t.theme == "" && strings.EqualFold(t.bgHex, "#FFFFFF") {
-		t.theme = "dark"
-		t.applyRichTextTheme()
+	if st.Dark && t.applyDarkDefault(true) {
 		a.previewMu.Lock()
 		if a.studioToolID == ToolRichText {
 			a.studioOutput = nil
@@ -2278,6 +2276,17 @@ var richTextPalettes = map[string][4]string{
 
 // applyRichTextTheme copies the theme's colours into the editable fields, so the
 // colour wells and the rendered canvas never disagree.
+// applyDarkDefault switches the default white paper to the dark palette when
+// the dark UI is active. It reports whether the palette changed.
+func (t *RichTextTool) applyDarkDefault(dark bool) bool {
+	if !dark || t.theme != "" || !strings.EqualFold(t.bgHex, "#FFFFFF") {
+		return false
+	}
+	t.theme = "dark"
+	t.applyRichTextTheme()
+	return true
+}
+
 func (t *RichTextTool) applyRichTextTheme() {
 	pal, ok := richTextPalettes[t.theme]
 	if !ok {

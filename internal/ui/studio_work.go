@@ -283,6 +283,7 @@ func (a *App) requestStudioPreview(tool Tool) {
 		render = func(context.Context) (image.Image, error) { return engine.RenderWatermarkImage(source, req) }
 	case *RichTextTool:
 		current.ensure()
+		current.applyDarkDefault(a.darkMode.Load())
 		req := current.request()
 		params = req
 		render = func(context.Context) (image.Image, error) { return engine.RenderRichTextImage(req) }
@@ -322,6 +323,9 @@ func (a *App) requestStudioPreview(tool Tool) {
 		render = func(context.Context) (image.Image, error) { return engine.RenderEmote(source, req) }
 	case *CollageStudioTool:
 		current.ensure()
+		if source == nil && len(current.layers) == 0 {
+			return
+		}
 		req := engine.CanvasRequest{Width: int(current.width), Height: int(current.height), Background: current.bgHex,
 			Layers: append([]engine.CanvasLayer(nil), current.layers...)}
 		params = req

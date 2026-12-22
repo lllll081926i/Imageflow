@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	myui "github.com/egoist/mygo/ui"
+
+	"github.com/lllll081926i/imageflow-go/internal/cutout"
 )
 
 // TestCutoutPageRendersWithoutComponents 固定「基础包无组件仍可用」这条约束：
@@ -17,6 +19,13 @@ func TestCutoutPageRendersWithoutComponents(t *testing.T) {
 	tester.Frame()
 	if !tester.HasText("智能抠图") {
 		t.Fatal("页面标题缺失")
+	}
+	if _, err := cutout.LibraryFor(); err != nil {
+		// 仅登记了 Windows 运行库；其它平台应明确提示暂不支持，而不是要求下载。
+		if !tester.HasText("暂无可下载") {
+			t.Fatalf("不支持的平台未说明原因：%v", tester.Texts())
+		}
+		return
 	}
 	// 测试环境的模型目录是空的，状态必须是「组件未安装」。
 	if !tester.HasText("组件未安装") {

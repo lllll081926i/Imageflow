@@ -255,8 +255,12 @@ type App struct {
 	postUI           func(func())
 	// postMu guards posted and postUI: posts may come from background
 	// goroutines while the view mounts or a test swaps windows.
-	postMu              sync.Mutex
-	posted              []func()
+	postMu sync.Mutex
+	posted []func()
+	// darkMode mirrors the mounted view's theme so background-safe helpers
+	// (such as the rich-text preview request) can pick the dark default
+	// without touching the UI runtime outside a render.
+	darkMode            atomic.Bool
 	railLongPressCancel func()
 	activePanelScope    *controlScope
 }
@@ -755,7 +759,9 @@ func (a *App) post(fn func()) {
 		window.Update(a.drainPosted)
 		return
 	}
-	a.drainPosted()
+	// No mounted UI target (e.g. a headless test): keep the callback queued
+	// until View mounts or a test drains it on its own goroutine. Running
+	// reactive updates from a worker here would race with the UI runtime.
 }
 
 // drainPosted runs every queued post on the UI thread, in order.
@@ -910,7 +916,9 @@ func (a *App) View() {
 	a.postMu.Lock()
 	a.postUI = c.Post
 	a.postMu.Unlock()
-	a.drainPosted()
+	// Drain callbacks left over from a previous mount after this mount is
+	// installed, so signal writes stay out of the build's reactive owner.
+	c.Post(a.drainPosted)
 	c.SetThemes(brandTheme(false), brandTheme(true))
 	// Let the engine's own transitions (hover states, scroll glides, Enter/Exit)
 	// follow the app's 减弱动效 switch and the desktop's reduced-motion preference.
@@ -946,6 +954,7 @@ func (a *App) View() {
 
 	myui.DynamicOn(func() bool { return c.Theme().Dark }, func(dark bool) {
 		// Set the frame theme before building child styles.
+		a.darkMode.Store(dark)
 		motionReduced = a.Settings.UIReducedMotion
 		st := newStyle(dark)
 

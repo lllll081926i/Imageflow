@@ -15,6 +15,17 @@ func TestPreferredFontIsACJKFace(t *testing.T) {
 		t.Skip("no known font family installed")
 	}
 	if got == "Arial" || got == "DejaVu Sans" || got == "Liberation Sans" {
+		families := engine.AvailableFonts()
+		cjk := false
+		for _, family := range families {
+			switch family {
+			case "微软雅黑", "黑体", "宋体", "等线", "苹方", "Noto Sans CJK":
+				cjk = true
+			}
+		}
+		if !cjk {
+			t.Skip("本机未安装 CJK 候选字体，无法验证首选策略")
+		}
 		t.Errorf("preferred font = %q, want the platform's first installed candidate", got)
 	}
 	// The preference list must be a prefix of what the family resolves to.
