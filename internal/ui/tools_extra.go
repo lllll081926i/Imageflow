@@ -8,10 +8,11 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 
 	"github.com/lllll081926i/imageflow-go/internal/batch"
 	"github.com/lllll081926i/imageflow-go/internal/engine"
+	"github.com/lllll081926i/imageflow-go/internal/history"
 )
 
 // CropTool cuts every input to one aspect ratio.
@@ -31,11 +32,12 @@ type CropTool struct {
 	format        string
 	quality       float64
 	canvas        cropCanvasState
+	steps         *history.Stack[cropSnapshot]
 }
 
-func (t *CropTool) ID() string      { return ToolCrop }
-func (t *CropTool) Name() string    { return "图片裁剪" }
-func (t *CropTool) Icon() *myui.SVG { return lucide.Crop() }
+func (t *CropTool) ID() string         { return ToolCrop }
+func (t *CropTool) Name() string       { return "图片裁剪" }
+func (t *CropTool) Icon() *icons.Glyph { return icons.Crop() }
 
 func (t *CropTool) ensure() {
 	if t.customText == "" {
@@ -148,9 +150,10 @@ func (t *CropTool) PreviewCaption(a *App) string {
 func (t *CropTool) Run(a *App) {
 	t.ensure()
 	request := t.request()
-	a.runFileBatch("裁剪", "crop", extOf(request.OutputFormat), func(_ context.Context, _ int, item batch.Item, out string) engine.Result {
+	a.runFileBatch("裁剪", "crop", extOf(request.OutputFormat), func(ctx context.Context, _ int, item batch.Item, out string) engine.Result {
 		req := request
 		req.InputPath, req.OutputPath = item.Path, out
+		req.Context = ctx
 		return engine.CropBox(req)
 	})
 }
@@ -196,9 +199,9 @@ type IconTool struct {
 	initialised  bool
 }
 
-func (t *IconTool) ID() string      { return ToolIcon }
-func (t *IconTool) Name() string    { return "图标生成" }
-func (t *IconTool) Icon() *myui.SVG { return lucide.AppWindow() }
+func (t *IconTool) ID() string         { return ToolIcon }
+func (t *IconTool) Name() string       { return "图标生成" }
+func (t *IconTool) Icon() *icons.Glyph { return icons.AppWindow() }
 
 func (t *IconTool) ensure() {
 	// An application icon wants a transparent background by default: a white
@@ -230,7 +233,7 @@ func (t *IconTool) Panel(a *App) {
 						statusPill("透明", st.TextDim)
 					})
 					myui.Row().Style(s.Width(s.Fill)).Children(func() {
-						a.ghostButton(st, "选择颜色", lucide.Palette(), func() {
+						a.ghostButton(st, "选择颜色", icons.Palette(), func() {
 							t.bgHex = "#FFFFFF"
 							t.background = colorOf(t.bgHex)
 							a.bumpPanel()
@@ -239,7 +242,7 @@ func (t *IconTool) Panel(a *App) {
 				} else {
 					labeledColorFieldOn("背景色", &t.background, func(_ s.Color, h string) { t.bgHex = h })
 					myui.Row().Style(s.Width(s.Fill)).Children(func() {
-						a.ghostButton(st, "设为透明", lucide.Eraser(), func() {
+						a.ghostButton(st, "设为透明", icons.Eraser(), func() {
 							t.bgHex = ""
 							t.background = s.Color{}
 							a.bumpPanel()
@@ -301,8 +304,9 @@ func (t *IconTool) Run(a *App) {
 	if t.fitMode == 1 {
 		fit = "contain"
 	}
-	a.runDirBatch("图标", "_icons", func(_ context.Context, _ int, item batch.Item, dir string) engine.Result {
+	a.runDirBatch("图标", "_icons", func(ctx context.Context, _ int, item batch.Item, dir string) engine.Result {
 		return engine.BuildIconSet(engine.IconRequest{
+			Context:      ctx,
 			InputPath:    item.Path,
 			OutputDir:    dir,
 			Padding:      padding,

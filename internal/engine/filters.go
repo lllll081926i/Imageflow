@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"image"
 	"math"
 )
@@ -12,6 +13,8 @@ type FilterRequest struct {
 	Radius   float64 `json:"radius"`
 	Levels   int     `json:"levels"`
 	Angle    float64 `json:"angle"`
+	// Context cancels a job in flight; nil means no cancellation.
+	Context context.Context `json:"-"`
 }
 
 type FilterKind struct {
@@ -55,7 +58,13 @@ func FilterLabel(key string) string {
 }
 
 func ApplyFilter(src image.Image, req FilterRequest) image.Image {
-	if src == nil {
+	return ApplyFilterContext(req.Context, src, req)
+}
+
+// ApplyFilterContext applies the filter and stops between stages when ctx is
+// canceled, returning nil for the caller to treat as a cancelled job.
+func ApplyFilterContext(ctx context.Context, src image.Image, req FilterRequest) image.Image {
+	if src == nil || contextDone(ctx) {
 		return nil
 	}
 	strength := clampF(req.Strength, 0, 100) / 100
@@ -63,10 +72,17 @@ func ApplyFilter(src image.Image, req FilterRequest) image.Image {
 		return src
 	}
 	filtered := runFilter(src, req)
+	if contextDone(ctx) {
+		return nil
+	}
 	if strength >= 1 {
 		return filtered
 	}
-	return blendImages(src, filtered, strength)
+	out := blendImages(src, filtered, strength)
+	if contextDone(ctx) {
+		return nil
+	}
+	return out
 }
 
 func runFilter(src image.Image, req FilterRequest) image.Image {

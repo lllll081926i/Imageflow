@@ -16,6 +16,10 @@ var segmentSlide = myui.Animation{
 	Oklab:  true,
 }
 
+// segmentCellMotion fades label color/opacity while the indicator slides, so the
+// text never snaps between selected and resting states.
+var segmentCellMotion = myui.Animate(&myui.Transition{Animation: controlCurve, Colors: true, Opacity: true})
+
 // segmentedSwitch draws the switch and reports the chosen index.
 func segmentedSwitch(selected *int, options []string) {
 	segmentedSwitchSized(selected, options, nil, 30, 3, 12)
@@ -114,6 +118,7 @@ func segmentedSwitchSized(selected *int, options []string, onSelect func(int), c
 						s.Pressed(s.Opacity(0.65)),
 					)
 				}),
+				motionAttr(segmentCellMotion),
 			).Label(option).FocusRingColor(st.Brand).FocusRingOffset(1)
 
 			cell.Children(func() {
@@ -126,6 +131,7 @@ func segmentedSwitchSized(selected *int, options []string, onSelect func(int), c
 						}
 						return s.Of(s.FontWeight(500), s.TextColor(st.TextSub))
 					}),
+					motionAttr(segmentCellMotion),
 				)
 			})
 			cell.OnClick(func() {

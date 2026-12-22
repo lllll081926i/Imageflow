@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"image"
 
 	"github.com/egoist/mygo"
@@ -16,8 +17,20 @@ func openSRGB(path string) (image.Image, error) {
 	return opened.Image, nil
 }
 
+func openSRGBContext(ctx context.Context, path string) (image.Image, error) {
+	opened, err := codec.OpenSRGBContext(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	return opened.Image, nil
+}
+
 func saveImage(img image.Image, path string, quality int) error {
 	return codec.Save(img, path, codec.SaveOptions{Quality: quality, SRGB: true})
+}
+
+func saveImageContext(ctx context.Context, img image.Image, path string, quality int) error {
+	return codec.SaveContext(ctx, img, path, codec.SaveOptions{Quality: quality, SRGB: true})
 }
 
 func loadPreviewImage(path string) (image.Image, error) {

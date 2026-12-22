@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"image"
@@ -10,7 +11,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/rwcarlsen/goexif/exif"
 
@@ -26,6 +30,7 @@ type MetadataReport struct {
 	Height       int     `json:"height"`
 	FileSize     int64   `json:"file_size"`
 	HasEXIF      bool    `json:"has_exif"`
+	HasXMP       bool    `json:"has_xmp,omitempty"`
 	HasGPS       bool    `json:"has_gps"`
 	GPSLat       float64 `json:"gps_lat,omitempty"`
 	GPSLon       float64 `json:"gps_lon,omitempty"`
@@ -61,61 +66,172 @@ func InspectMetadata(path string) (MetadataReport, error) {
 	}
 	defer f.Close()
 
-	if x, xerr := exif.Decode(f); xerr == nil && x != nil {
-		rep.HasEXIF = true
-		if tag, err := x.Get(exif.Make); err == nil {
-			rep.Make = cleanExifStr(tag.String())
-		}
-		if tag, err := x.Get(exif.Model); err == nil {
-			rep.Model = cleanExifStr(tag.String())
-		}
-		if tag, err := x.Get(exif.LensModel); err == nil {
-			rep.Lens = cleanExifStr(tag.String())
-		}
-		if tag, err := x.Get(exif.DateTimeOriginal); err == nil {
-			rep.DateTime = cleanExifStr(tag.String())
-		} else if tag, err := x.Get(exif.DateTime); err == nil {
-			rep.DateTime = cleanExifStr(tag.String())
-		}
-		if tag, err := x.Get(exif.ExposureTime); err == nil {
-			if n, d, err := tag.Rat2(0); err == nil && d != 0 {
-				if n == 1 || n < d {
-					rep.Exposure = fmt.Sprintf("%d/%d s", n, d)
-				} else {
-					rep.Exposure = fmt.Sprintf("%.2f s", float64(n)/float64(d))
-				}
+	// PNG eXIf and WebP EXIF chunks carry a bare TIFF/EXIF block (the "Exif\x00\x00"
+	// APP1 prefix may appear only in copy-pasted files). goexif's own Decode only
+	// understands JPEG/TIFF streams, so read the container blocks first and hand
+	// their EXIF payload to goexif; otherwise EXIF/GPS in PNG and WebP was reported
+	// as "no sensitive metadata".
+	if blocks, berr := codec.ReadMetadataBlocks(path); berr == nil {
+		if len(blocks.EXIF) > 0 {
+			rep.HasEXIF = true
+			if x, xerr := exif.Decode(bytes.NewReader(blocks.EXIF)); xerr == nil && x != nil {
+				fillExifReport(&rep, x)
 			}
 		}
-		if tag, err := x.Get(exif.FNumber); err == nil {
-			if n, d, err := tag.Rat2(0); err == nil && d != 0 {
-				rep.FNumber = fmt.Sprintf("f/%.1f", float64(n)/float64(d))
+		rep.HasXMP = len(blocks.XMP) > 0
+	}
+	// TIFF and unusual containers are not covered by the block reader; let
+	// goexif parse the file stream as before.
+	if !rep.HasEXIF {
+		if _, serr := f.Seek(0, io.SeekStart); serr == nil {
+			if x, xerr := exif.Decode(f); xerr == nil && x != nil {
+				rep.HasEXIF = true
+				fillExifReport(&rep, x)
 			}
-		}
-		if tag, err := x.Get(exif.ISOSpeedRatings); err == nil {
-			if v, err := tag.Int(0); err == nil {
-				rep.ISO = fmt.Sprintf("ISO %d", v)
-			}
-		}
-		if tag, err := x.Get(exif.FocalLength); err == nil {
-			if n, d, err := tag.Rat2(0); err == nil && d != 0 {
-				rep.FocalLength = fmt.Sprintf("%.0f mm", float64(n)/float64(d))
-			}
-		}
-		if tag, err := x.Get(exif.Software); err == nil {
-			rep.Software = cleanExifStr(tag.String())
-		}
-		if tag, err := x.Get(exif.Orientation); err == nil {
-			if v, err := tag.Int(0); err == nil {
-				rep.Orientation = v
-			}
-		}
-		if lat, lon, err := x.LatLong(); err == nil {
-			rep.HasGPS = true
-			rep.GPSLat = lat
-			rep.GPSLon = lon
 		}
 	}
 	return rep, nil
+}
+
+// fillExifReport fills the camera and GPS fields of rep from a decoded EXIF block.
+func fillExifReport(rep *MetadataReport, x *exif.Exif) {
+	if tag, err := x.Get(exif.Make); err == nil {
+		rep.Make = cleanExifStr(tag.String())
+	}
+	if tag, err := x.Get(exif.Model); err == nil {
+		rep.Model = cleanExifStr(tag.String())
+	}
+	if tag, err := x.Get(exif.LensModel); err == nil {
+		rep.Lens = cleanExifStr(tag.String())
+	}
+	if tag, err := x.Get(exif.DateTimeOriginal); err == nil {
+		rep.DateTime = cleanExifStr(tag.String())
+	} else if tag, err := x.Get(exif.DateTime); err == nil {
+		rep.DateTime = cleanExifStr(tag.String())
+	}
+	if tag, err := x.Get(exif.ExposureTime); err == nil {
+		if n, d, err := tag.Rat2(0); err == nil && d != 0 {
+			if n == 1 || n < d {
+				rep.Exposure = fmt.Sprintf("%d/%d s", n, d)
+			} else {
+				rep.Exposure = fmt.Sprintf("%.2f s", float64(n)/float64(d))
+			}
+		}
+	}
+	if tag, err := x.Get(exif.FNumber); err == nil {
+		if n, d, err := tag.Rat2(0); err == nil && d != 0 {
+			rep.FNumber = fmt.Sprintf("f/%.1f", float64(n)/float64(d))
+		}
+	}
+	if tag, err := x.Get(exif.ISOSpeedRatings); err == nil {
+		if v, err := tag.Int(0); err == nil {
+			rep.ISO = fmt.Sprintf("ISO %d", v)
+		}
+	}
+	if tag, err := x.Get(exif.FocalLength); err == nil {
+		if n, d, err := tag.Rat2(0); err == nil && d != 0 {
+			rep.FocalLength = fmt.Sprintf("%.0f mm", float64(n)/float64(d))
+		}
+	}
+	if tag, err := x.Get(exif.Software); err == nil {
+		rep.Software = cleanExifStr(tag.String())
+	}
+	if tag, err := x.Get(exif.Orientation); err == nil {
+		if v, err := tag.Int(0); err == nil {
+			rep.Orientation = v
+		}
+	}
+	if lat, lon, err := x.LatLong(); err == nil {
+		rep.HasGPS = true
+		rep.GPSLat = lat
+		rep.GPSLon = lon
+	}
+}
+
+// MetadataScan summarizes a privacy pre-check over a set of files.
+type MetadataScan struct {
+	Total      int
+	Scanned    int
+	EXIF       int
+	XMP        int
+	GPS        int
+	Unreadable int
+	Risky      []string
+	// Cancelled reports that ctx stopped the scan before every path finished;
+	// the counters then describe only the files actually inspected.
+	Cancelled bool
+}
+
+// ScanMetadata inspects paths concurrently (bounded) and reports how many files
+// carry EXIF, XMP or GPS metadata before a batch strip runs.
+func ScanMetadata(ctx context.Context, paths []string) MetadataScan {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	result := MetadataScan{Total: len(paths)}
+	if len(paths) == 0 {
+		return result
+	}
+	if ctx.Err() != nil {
+		result.Cancelled = true
+		return result
+	}
+	workers := min(len(paths), min(4, max(1, runtime.GOMAXPROCS(0))))
+	type outcome struct {
+		exif, xmp, gps, unreadable bool
+		path                       string
+	}
+	results := make([]outcome, len(paths))
+	var next atomic.Int64
+	var completed atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				i := int(next.Add(1) - 1)
+				if i >= len(paths) {
+					return
+				}
+				rep, err := InspectMetadata(paths[i])
+				if err != nil {
+					results[i] = outcome{unreadable: true, path: paths[i]}
+					completed.Add(1)
+					continue
+				}
+				results[i] = outcome{exif: rep.HasEXIF, xmp: rep.HasXMP, gps: rep.HasGPS, path: paths[i]}
+				completed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	result.Scanned = int(completed.Load())
+	if ctx.Err() != nil {
+		result.Cancelled = true
+	}
+	for _, r := range results {
+		if r.unreadable {
+			result.Unreadable++
+			continue
+		}
+		if r.exif {
+			result.EXIF++
+		}
+		if r.xmp {
+			result.XMP++
+		}
+		if r.gps {
+			result.GPS++
+		}
+		if r.exif || r.xmp || r.gps {
+			result.Risky = append(result.Risky, r.path)
+		}
+	}
+	return result
 }
 
 func cleanExifStr(s string) string {
@@ -125,6 +241,17 @@ func cleanExifStr(s string) string {
 // StripMetadataLossless removes EXIF, XMP, GPS, and text comments without re-encoding image pixels
 // for JPEG, PNG, and WebP. Unsupported containers fall back to a clean re-encode without metadata.
 func StripMetadataLossless(inputPath, outputPath string) Result {
+	return StripMetadataLosslessContext(context.Background(), inputPath, outputPath)
+}
+
+// StripMetadataLosslessContext is StripMetadataLossless with cooperative cancellation.
+func StripMetadataLosslessContext(ctx context.Context, inputPath, outputPath string) Result {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if strings.TrimSpace(inputPath) == "" || strings.TrimSpace(outputPath) == "" {
 		return Fail("BAD_INPUT", "缺少输入或输出路径")
 	}
@@ -132,6 +259,9 @@ func StripMetadataLossless(inputPath, outputPath string) Result {
 	raw, err := os.ReadFile(inputPath)
 	if err != nil {
 		return Fail("READ_FAILED", err.Error())
+	}
+	if contextDone(ctx) {
+		return cancelResult()
 	}
 	var cleaned []byte
 	lossless := false
@@ -147,12 +277,18 @@ func StripMetadataLossless(inputPath, outputPath string) Result {
 		lossless = err == nil
 	}
 	if !lossless {
-		opened, oerr := codec.Open(inputPath)
+		opened, oerr := codec.OpenContext(ctx, inputPath)
 		if oerr != nil {
+			if contextDone(ctx) {
+				return cancelResult()
+			}
 			return Fail("READ_FAILED", oerr.Error())
 		}
-		if serr := codec.Save(opened.Image, outputPath, codec.SaveOptions{Quality: 95, KeepMetadata: false}); serr != nil {
-			return Fail("WRITE_FAILED", serr.Error())
+		if err := codec.SaveContext(ctx, opened.Image, outputPath, codec.SaveOptions{Quality: 95, KeepMetadata: false}); err != nil {
+			if contextDone(ctx) {
+				return cancelResult()
+			}
+			return Fail("WRITE_FAILED", err.Error())
 		}
 		res := withSizes(OK(), inputPath, outputPath)
 		res.OutputPath, res.Width, res.Height = outputPath, opened.Width, opened.Height
@@ -431,19 +567,45 @@ func RenderExifFrame(src image.Image, rep MetadataReport, dark bool) (*image.NRG
 
 // ExportExifFrame renders an EXIF camera spec frame around inputPath and writes outputPath.
 func ExportExifFrame(inputPath, outputPath string, dark bool) Result {
+	return ExportExifFrameContext(context.Background(), inputPath, outputPath, dark)
+}
+
+// ExportExifFrameContext is ExportExifFrame with cooperative cancellation.
+func ExportExifFrameContext(ctx context.Context, inputPath, outputPath string, dark bool) Result {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if strings.TrimSpace(inputPath) == "" || strings.TrimSpace(outputPath) == "" {
 		return Fail("BAD_INPUT", "缺少输入或输出路径")
 	}
 	rep, _ := InspectMetadata(inputPath)
-	opened, err := codec.OpenSRGB(inputPath)
+	if contextDone(ctx) {
+		return cancelResult()
+	}
+	opened, err := codec.OpenSRGBContext(ctx, inputPath)
 	if err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("READ_FAILED", err.Error())
+	}
+	if contextDone(ctx) {
+		return cancelResult()
 	}
 	framed, err := RenderExifFrame(opened.Image, rep, dark)
 	if err != nil {
 		return Fail("OUTPUT_TOO_LARGE", err.Error())
 	}
-	if err := codec.Save(framed, outputPath, codec.SaveOptions{Quality: 95, SRGB: true}); err != nil {
+	if contextDone(ctx) {
+		return cancelResult()
+	}
+	if err := codec.SaveContext(ctx, framed, outputPath, codec.SaveOptions{Quality: 95, SRGB: true}); err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("WRITE_FAILED", err.Error())
 	}
 	res := withSizes(OK(), inputPath, outputPath)

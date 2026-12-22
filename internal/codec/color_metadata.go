@@ -70,6 +70,24 @@ func PreserveMetadata(data []byte, format, source string, keep bool) ([]byte, er
 	return nil, fmt.Errorf("%s 输出不能保留源图片色彩配置或元数据，请选择 PNG / WebP / JPG / AVIF", format)
 }
 
+// MetadataBlocks carries the raw metadata blocks read from an image container.
+type MetadataBlocks struct {
+	EXIF []byte
+	XMP  []byte
+	ICC  []byte
+}
+
+// ReadMetadataBlocks extracts the EXIF, XMP and ICC blocks from JPEG, PNG, WebP,
+// AVIF/HEIF and TIFF containers using the same bounded container reader as the
+// converter's metadata preservation path.
+func ReadMetadataBlocks(path string) (MetadataBlocks, error) {
+	m, err := readMetadata(path)
+	if err != nil {
+		return MetadataBlocks{}, err
+	}
+	return MetadataBlocks{EXIF: m.exif, XMP: m.xmp, ICC: m.icc}, nil
+}
+
 func readMetadata(path string) (imageMetadata, error) {
 	var m imageMetadata
 	f, err := os.Open(path)

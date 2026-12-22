@@ -9,7 +9,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lllll081926i/imageflow-go/internal/appcache"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 )
 
 func (a *App) cacheSection(st style) {
@@ -18,7 +18,7 @@ func (a *App) cacheSection(st style) {
 			a.requestCache(false)
 		}
 	}
-	settingsSection(st, lucide.Trash2(), "缓存", func() {
+	settingsSection(st, icons.Trash2(), "缓存", func() {
 		myui.Dynamic(func() {
 			_ = a.cacheJob.changed()
 			_ = a.runningSig.Get()
@@ -39,8 +39,8 @@ func (a *App) cacheSection(st style) {
 				warnAlert("缓存处理失败：" + err.Error())
 			}
 			myui.Row().Style(s.Gap(8)).Children(func() {
-				a.ghostButtonState(st, "一键清理缓存", lucide.Trash2(), busy || a.cacheOperationBlocked(), false, func() { a.requestCache(true) })
-				a.ghostButtonState(st, "刷新", lucide.RefreshCw(), busy, false, func() { a.requestCache(false) })
+				a.ghostButtonState(st, "一键清理缓存", icons.Trash2(), busy || a.cacheOperationBlocked(), false, func() { a.requestCache(true) })
+				a.ghostButtonState(st, "刷新", icons.RefreshCw(), busy, false, func() { a.requestCache(false) })
 			})
 		})
 	})

@@ -8,6 +8,7 @@ package engine
 // to stay predictable.
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"image/color"
@@ -61,20 +62,38 @@ type EditRequest struct {
 
 	OutputFormat string `json:"output_format"`
 	Quality      int    `json:"quality"`
+	// Context cancels a job in flight; nil means no cancellation.
+	Context context.Context `json:"-"`
 }
 
 // BasicEdit applies the request to one image.
 func BasicEdit(req EditRequest) Result {
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if strings.TrimSpace(req.InputPath) == "" || strings.TrimSpace(req.OutputPath) == "" {
 		return Fail("BAD_INPUT", "缺少输入或输出路径")
 	}
-	opened, err := codec.Open(req.InputPath)
+	opened, err := codec.OpenContext(ctx, req.InputPath)
 	if err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("READ_FAILED", err.Error())
+	}
+	if contextDone(ctx) {
+		return cancelResult()
 	}
 	img, err := RenderEdit(opened.Image, req)
 	if err != nil {
 		return Fail("EDIT_FAILED", err.Error())
+	}
+	if contextDone(ctx) {
+		return cancelResult()
 	}
 	target, format := resolveTarget(req.OutputPath, req.OutputFormat, "png")
 	if format == "" {
@@ -92,7 +111,10 @@ func BasicEdit(req EditRequest) Result {
 			img = compositeOnto(img, colorOrDefault(req.Background, color.NRGBA{R: 255, G: 255, B: 255, A: 255}))
 		}
 	}
-	if err := codec.Save(img, target, opts); err != nil {
+	if err := codec.SaveContext(ctx, img, target, opts); err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("WRITE_FAILED", err.Error())
 	}
 	res := OK()

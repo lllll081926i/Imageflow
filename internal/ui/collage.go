@@ -20,7 +20,7 @@ import (
 	mygostyle "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/transfer"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 
 	"github.com/lllll081926i/imageflow-go/internal/batch"
 	"github.com/lllll081926i/imageflow-go/internal/codec"
@@ -50,12 +50,12 @@ const (
 var collageMarkTools = []struct {
 	Kind  string
 	Label string
-	Icon  func() *myui.SVG
+	Icon  func() *icons.Glyph
 }{
-	{"text", "文字", lucide.Type},
-	{"arrow", "箭头", lucide.MoveUpRight},
-	{"rect", "方框", lucide.Square},
-	{"ellipse", "圆圈", lucide.Circle},
+	{"text", "文字", icons.Type},
+	{"arrow", "箭头", icons.MoveUpRight},
+	{"rect", "方框", icons.Square},
+	{"ellipse", "圆圈", icons.Circle},
 }
 
 // collageMarkColors is the palette a new annotation takes from.
@@ -163,17 +163,23 @@ type CollageTool struct {
 
 	// The preview canvas: the composed bitmap, the signature it was composed
 	// from, and the pointer state of an interactive canvas.
-	previewBitmap *myui.Bitmap
-	previewKey    string
-	previewErr    string
-	previewBusy   bool
-	previewGen    uint64
-	previewCancel context.CancelFunc
-	previewWork   *sync.Mutex
+	previewBitmap  *myui.Bitmap
+	previewKey     string
+	previewErr     string
+	previewBusy    bool
+	previewGen     uint64
+	previewCancel  context.CancelFunc
+	previewWork    *sync.Mutex
+	previewRunning bool
+	previewQueued  *engine.CollageRequest
+	previewPublish func(func())
 
 	selectedCell int
 	dragCell     int
 	dragFrom     [2]float64
+	reordering   bool
+	reorderCell  int
+	reorderMoved bool
 	showGuides   bool
 	lastClick    time.Time
 	lastClickAt  int
@@ -186,9 +192,9 @@ type CollageTool struct {
 	initialised bool
 }
 
-func (t *CollageTool) ID() string      { return ToolCollage }
-func (t *CollageTool) Name() string    { return "图片拼图" }
-func (t *CollageTool) Icon() *myui.SVG { return lucide.LayoutTemplate() }
+func (t *CollageTool) ID() string         { return ToolCollage }
+func (t *CollageTool) Name() string       { return "图片拼图" }
+func (t *CollageTool) Icon() *icons.Glyph { return icons.LayoutTemplate() }
 
 // ensure fills the tool's defaults. The拼图 page's parameters live in the
 // persisted settings, so a fresh tool is seeded from them once: a template, a
@@ -633,7 +639,9 @@ func (t *CollageTool) PreviewPanel(a *App) {
 	myui.Watch(func() uint64 {
 		return uint64(a.panelRev()) + a.itemsRevSig.Get() + t.previewRev.Get()
 	}, func(_, _ uint64) {
-		t.requestPreview(a)
+		if a.ActiveTool() == t {
+			t.requestPreview(a)
+		}
 	})
 
 	box := myui.Column().Style(
@@ -648,7 +656,7 @@ func (t *CollageTool) PreviewPanel(a *App) {
 	).Label("拼图预览区")
 	box.Children(func() {
 		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Align(mygostyle.Center), mygostyle.Gap(5)).Children(func() {
-			myui.Icon(lucide.LayoutTemplate()).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(st.TextDim))
+			icons.View(icons.LayoutTemplate()).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(st.TextDim))
 			myui.Text("拼图预览").Style(mygostyle.FontSize(11), mygostyle.FontWeight(500), mygostyle.TextColor(st.TextSub), mygostyle.NoWrap(true))
 			myui.Show(func() bool { _ = t.previewRev.Get(); return t.previewBusy }, func() {
 				myui.Text("合成中…").Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim), mygostyle.NoWrap(true))
@@ -658,30 +666,30 @@ func (t *CollageTool) PreviewPanel(a *App) {
 				_ = t.previewRev.Get()
 				_ = a.panelRev()
 				if t.selectedCell >= 0 {
-					a.ghostButton(st, "换图", lucide.ImagePlus(), func() { t.replaceCell(a, t.selectedCell) })
+					a.ghostButton(st, "换图", icons.ImagePlus(), func() { t.replaceCell(a, t.selectedCell) })
 					if _, replaced := t.overrides[t.selectedCell]; replaced {
-						a.ghostButton(st, "还原", lucide.Undo2(), func() {
+						a.ghostButton(st, "还原", icons.Undo2(), func() {
 							t.resetCell(t.selectedCell)
 							t.bumpPreview()
 							a.bumpPanel()
 						})
 					}
-					a.ghostButton(st, "镜像", lucide.FlipHorizontal(), func() {
+					a.ghostButton(st, "镜像", icons.FlipHorizontal(), func() {
 						t.toggleFlip(t.selectedCell, true)
 						t.bumpPreview()
 					})
-					a.ghostButton(st, "翻转", lucide.FlipVertical(), func() {
+					a.ghostButton(st, "翻转", icons.FlipVertical(), func() {
 						t.toggleFlip(t.selectedCell, false)
 						t.bumpPreview()
 					})
-					a.ghostButton(st, "居中", lucide.Focus(), func() {
+					a.ghostButton(st, "居中", icons.Focus(), func() {
 						delete(t.frames, t.selectedCell)
 						t.previewKey = ""
 						t.bumpPreview()
 					})
 				}
 			})
-			a.ghostButton(st, "辅助线", lucide.Grid2X2(), func() {
+			a.ghostButton(st, "辅助线", icons.Grid2X2(), func() {
 				t.showGuides = !t.showGuides
 				if t.handle.Valid() {
 					t.handle.Repaint()
@@ -720,7 +728,7 @@ func (t *CollageTool) PreviewPanel(a *App) {
 					mygostyle.Overflow(mygostyle.Clip),
 					mygostyle.Cursor(mygostyle.CursorPointer),
 				).Focusable().FocusRingColor(st.Brand).FocusRingOffset(2).
-					Label("拼图画布").Ref(&t.handle)
+					Label("拼图画布").Tooltip("拖动调整取景；按住 Shift 拖动交换格子").Ref(&t.handle)
 				t.canvasInput(a, canvas)
 				canvas.Children(func() {
 					myui.Dynamic(func() {
@@ -768,7 +776,7 @@ func (t *CollageTool) PreviewPanel(a *App) {
 				warnAlert("预览失败：" + t.previewErr)
 			})
 			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(6), mygostyle.Align(mygostyle.Center)).Children(func() {
-				myui.Icon(lucide.MousePointerClick()).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.TextColor(st.TextDim))
+				icons.View(icons.MousePointerClick()).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.TextColor(st.TextDim))
 				myui.Text(func() string {
 					_ = a.panelRev()
 					_ = t.previewRev.Get()
@@ -886,6 +894,49 @@ func absInt(v int) int {
 	return v
 }
 
+// swapCells exchanges the pictures and framing of two collage cells, writing
+// per-cell path overrides and frame entries so preview and export see the same
+// arrangement. Marks stay at their canvas coordinates.
+func (t *CollageTool) swapCells(a *App, from, to int) {
+	if from == to || from < 0 || to < 0 {
+		return
+	}
+	rows := a.Session.Snapshot()
+	cells := t.applyFrames(cellsFor(rows, t.slotCount()))
+	if from >= len(cells) || to >= len(cells) {
+		return
+	}
+	if t.overrides == nil {
+		t.overrides = map[int]string{}
+	}
+	if t.frames == nil {
+		t.frames = map[int]collageFrame{}
+	}
+	pathFrom, pathTo := cells[from].Path, cells[to].Path
+	if pathTo != "" {
+		t.overrides[from] = pathTo
+	} else {
+		delete(t.overrides, from)
+	}
+	if pathFrom != "" {
+		t.overrides[to] = pathFrom
+	} else {
+		delete(t.overrides, to)
+	}
+	frameFrom, okFrom := t.frames[from]
+	frameTo, okTo := t.frames[to]
+	if okTo {
+		t.frames[from] = frameTo
+	} else {
+		delete(t.frames, from)
+	}
+	if okFrom {
+		t.frames[to] = frameFrom
+	} else {
+		delete(t.frames, to)
+	}
+}
+
 func (t *CollageTool) canvasInput(a *App, canvas myui.Element) {
 	geometry := func() (myui.Rect, int, int, float32, float32, []collage.RectPx, bool) {
 		bounds := t.handle.Bounds()
@@ -956,6 +1007,18 @@ func (t *CollageTool) canvasInput(a *App, canvas myui.Element) {
 				return
 			}
 			cell := hit(ev.X, ev.Y)
+			if ev.Mods&myui.Shift != 0 && cell >= 0 {
+				// Shift+拖动交换格子顺序：拖动期间光标经过哪个格子就与源格交换，
+				// 松开后提交一次参数状态（预览与导出同步）。
+				t.selectedCell = cell
+				t.reordering = true
+				t.reorderCell = cell
+				t.reorderMoved = false
+				t.dragCell = -1
+				t.bumpPreview()
+				a.bumpPanel()
+				return
+			}
 			double := cell >= 0 && t.lastClickAt == cell && time.Since(t.lastClick) < 400*time.Millisecond
 			t.selectedCell = cell
 			t.dragCell = cell
@@ -968,6 +1031,19 @@ func (t *CollageTool) canvasInput(a *App, canvas myui.Element) {
 			t.bumpPreview()
 			a.bumpPanel()
 		case myui.PointerMove:
+			if t.reordering {
+				target := hit(ev.X, ev.Y)
+				if target >= 0 && target != t.reorderCell {
+					t.swapCells(a, t.reorderCell, target)
+					t.reorderCell = target
+					t.selectedCell = target
+					t.reorderMoved = true
+					t.previewKey = ""
+					t.bumpPreview()
+					a.bumpPanel()
+				}
+				return
+			}
 			if t.markDrag >= 0 {
 				dx := (float64(ev.X) - t.markFrom[0]) / float64(box.W)
 				dy := (float64(ev.Y) - t.markFrom[1]) / float64(box.H)
@@ -1006,6 +1082,17 @@ func (t *CollageTool) canvasInput(a *App, canvas myui.Element) {
 			t.previewKey = ""
 			t.bumpPreview()
 		case myui.PointerRelease, myui.PointerCancel:
+			if t.reordering {
+				t.reordering = false
+				t.reorderCell = -1
+				if t.reorderMoved {
+					a.SetStatus("已交换格子顺序")
+				}
+				t.previewKey = ""
+				t.bumpPreview()
+				a.bumpPanel()
+				return
+			}
 			if t.markDrag >= 0 {
 				t.markDrag = -1
 				t.previewKey = ""
@@ -1127,6 +1214,9 @@ func (t *CollageTool) requestPreview(a *App) {
 			t.previewCancel()
 		}
 		t.previewGen++
+		t.previewRunning = false
+		t.previewQueued = nil
+		t.previewPublish = nil
 		t.previewBusy = false
 		t.previewBitmap = nil
 		t.previewKey = ""
@@ -1162,6 +1252,18 @@ func (t *CollageTool) requestPreview(a *App) {
 }
 
 func (t *CollageTool) startPreview(a *App, req engine.CollageRequest, publish func(func())) {
+	// Compose at most one preview at a time. Dragging a cell or a mark bumps the
+	// preview on every pointer move (up to 240 times a second); cancelling and
+	// restarting a composition for each one threw away work and churned memory.
+	// The newest request waits and runs as soon as the current one finishes.
+	if t.previewRunning {
+		queued := req
+		t.previewQueued = &queued
+		t.previewPublish = publish
+		t.previewBusy = true
+		return
+	}
+	t.previewRunning = true
 	if t.previewCancel != nil {
 		t.previewCancel()
 	}
@@ -1186,19 +1288,7 @@ func (t *CollageTool) startPreview(a *App, req engine.CollageRequest, publish fu
 			if gen != t.previewGen || ctx.Err() != nil {
 				return
 			}
-			t.previewBusy = false
-			if !res.Success {
-				t.previewErr = res.Error
-				t.previewBitmap = nil
-			} else {
-				if t.previewBitmap != nil {
-					t.previewBitmap.Update(img)
-				} else {
-					t.previewBitmap = myui.NewBitmap(img)
-				}
-				t.previewErr = ""
-			}
-			t.bumpPreview()
+			t.applyPreviewResult(a, img, res)
 		}
 		if publish == nil {
 			commit()
@@ -1211,6 +1301,34 @@ func (t *CollageTool) startPreview(a *App, req engine.CollageRequest, publish fu
 	} else {
 		go render()
 	}
+}
+
+// applyPreviewResult installs one composed preview and immediately starts the
+// newest queued request, if any. It runs on the UI thread.
+func (t *CollageTool) applyPreviewResult(a *App, img image.Image, res engine.Result) {
+	if t.previewQueued != nil {
+		next := *t.previewQueued
+		nextPublish := t.previewPublish
+		t.previewQueued = nil
+		t.previewRunning = false
+		t.startPreview(a, next, nextPublish)
+		return
+	}
+	t.previewRunning = false
+	t.previewPublish = nil
+	t.previewBusy = false
+	if !res.Success {
+		t.previewErr = res.Error
+		t.previewBitmap = nil
+	} else {
+		if t.previewBitmap != nil {
+			t.previewBitmap.Update(img)
+		} else {
+			t.previewBitmap = myui.NewBitmap(img)
+		}
+		t.previewErr = ""
+	}
+	t.bumpPreview()
 }
 
 func renderCollageSafely(ctx context.Context, req engine.CollageRequest) (image.Image, engine.Result) {
@@ -1302,7 +1420,7 @@ func (t *CollageTool) resetSection(a *App) {
 	st := styles()
 	myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Align(mygostyle.Center)).Children(func() {
 		myui.Spacer().Style(mygostyle.Grow(1))
-		a.ghostButton(st, "恢复默认设置", lucide.RotateCcw(), func() {
+		a.ghostButton(st, "恢复默认设置", icons.RotateCcw(), func() {
 			t.resetToDefaults()
 			a.SetStatus("拼图设置已恢复默认")
 			a.syncPanelControls()
@@ -1386,7 +1504,7 @@ func (t *CollageTool) layoutSection(a *App) {
 			if t.useCustom {
 				t.mergeEditor(st, a)
 				myui.Row().Style(mygostyle.Width(mygostyle.Fill)).Children(func() {
-					a.ghostButton(st, "返回预设", lucide.LayoutGrid(), func() {
+					a.ghostButton(st, "返回预设", icons.LayoutGrid(), func() {
 						t.useCustom = false
 						t.mergeAnchor = -1
 						t.frames = map[int]collageFrame{}
@@ -1409,7 +1527,7 @@ func (t *CollageTool) layoutSection(a *App) {
 				})
 			}
 			myui.Row().Style(mygostyle.Width(mygostyle.Fill)).Children(func() {
-				a.ghostButton(st, "自定义网格", lucide.Grid2X2(), func() {
+				a.ghostButton(st, "自定义网格", icons.Grid2X2(), func() {
 					t.useCustom = true
 					t.mergeAnchor = -1
 					t.frames = map[int]collageFrame{}
@@ -1584,7 +1702,7 @@ func (t *CollageTool) mergeEditor(st style, a *App) {
 			})
 		})
 		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(6)).Children(func() {
-			a.ghostButton(st, "重置网格", lucide.RotateCcw(), func() {
+			a.ghostButton(st, "重置网格", icons.RotateCcw(), func() {
 				t.grid.Reset()
 				t.mergeAnchor = -1
 				t.frames = map[int]collageFrame{}
@@ -1592,7 +1710,7 @@ func (t *CollageTool) mergeEditor(st style, a *App) {
 				t.boardHandle.Repaint()
 				a.bumpPanel()
 			})
-			a.ghostButton(st, "左右翻转", lucide.FlipHorizontal(), func() {
+			a.ghostButton(st, "左右翻转", icons.FlipHorizontal(), func() {
 				t.grid.Mirror()
 				t.frames = map[int]collageFrame{}
 				t.previewKey = ""
@@ -1711,7 +1829,7 @@ func (t *CollageTool) styleSection(a *App) {
 			})
 		})
 		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(6)).Children(func() {
-			a.ghostButton(st, "上传背景图", lucide.ImagePlus(), func() {
+			a.ghostButton(st, "上传背景图", icons.ImagePlus(), func() {
 				a.pickImageInto(&t.bgPath, func() {
 					t.previewKey = ""
 					a.bumpPanel()
@@ -1722,7 +1840,7 @@ func (t *CollageTool) styleSection(a *App) {
 				_ = a.settingsRevSig.Get()
 				return t.bgPath != ""
 			}, func() {
-				a.ghostButton(st, "移除", lucide.Trash2(), func() {
+				a.ghostButton(st, "移除", icons.Trash2(), func() {
 					t.bgPath = ""
 					t.previewKey = ""
 					a.bumpPanel()
@@ -1779,7 +1897,7 @@ func (t *CollageTool) markSection(a *App) {
 						}
 						return st.TextSub
 					}
-					myui.Icon(tool.Icon()).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(tintFn))
+					icons.View(tool.Icon()).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(tintFn))
 					myui.Text(tool.Label).Style(mygostyle.FontSize(11), mygostyle.TextColor(tintFn))
 				})
 				btn.OnClick(func() {
@@ -1861,11 +1979,11 @@ func (t *CollageTool) markSection(a *App) {
 			}
 		})
 		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Wrap(true), mygostyle.Gap(6)).Children(func() {
-			a.ghostButton(st, "随机", lucide.Dices(), func() {
+			a.ghostButton(st, "随机", icons.Dices(), func() {
 				t.addRandomMark()
 				a.bumpPanel()
 			})
-			a.ghostButton(st, "撤销", lucide.Undo2(), func() {
+			a.ghostButton(st, "撤销", icons.Undo2(), func() {
 				if len(t.marks) > 0 {
 					t.marks = t.marks[:len(t.marks)-1]
 					if t.selectedMark >= len(t.marks) {
@@ -1875,7 +1993,7 @@ func (t *CollageTool) markSection(a *App) {
 					a.bumpPanel()
 				}
 			})
-			a.ghostButtonState(st, "删除选中", lucide.Trash2(), false, false, func() {
+			a.ghostButtonState(st, "删除选中", icons.Trash2(), false, false, func() {
 				t.deleteSelectedMark()
 				a.bumpPanel()
 			}).Disabled(func() bool {
@@ -1883,7 +2001,7 @@ func (t *CollageTool) markSection(a *App) {
 				_ = t.previewRev.Get()
 				return t.selectedMark < 0
 			})
-			a.ghostButton(st, "清除", lucide.Eraser(), func() {
+			a.ghostButton(st, "清除", icons.Eraser(), func() {
 				t.marks = nil
 				t.selectedMark = -1
 				t.previewKey = ""
@@ -2034,7 +2152,7 @@ func (t *CollageTool) exportSection(a *App) {
 		// Copying is a separate action from 开始处理: it writes no file, so it
 		// must not create (or overwrite) anything in the output directory.
 		myui.Row().Style(mygostyle.Width(mygostyle.Fill)).Children(func() {
-			a.ghostButtonState(st, "复制到剪贴板", lucide.ClipboardCopy(),
+			a.ghostButtonState(st, "复制到剪贴板", icons.ClipboardCopy(),
 				false, t.copying, func() {
 					t.copyToClipboard(a)
 				}).Disabled(func() bool {
@@ -2130,6 +2248,9 @@ func (a *App) CancelCollageWork() {
 				collageTool.copyCancel()
 			}
 			collageTool.previewGen++
+			collageTool.previewRunning = false
+			collageTool.previewQueued = nil
+			collageTool.previewPublish = nil
 			collageTool.copyGen++
 			collageTool.previewBusy = false
 			collageTool.copying = false

@@ -154,8 +154,8 @@ func (a *App) importPaths(raw []string, publish func(func())) {
 						}
 						var preview image.Image
 						if !isVideoPath(file.Path) && !previewClaimed.Swap(true) {
-							if opened, err := codec.OpenSRGB(file.Path); err == nil {
-								preview = opened.Image
+							if thumb, err := codec.OpenThumbnail(file.Path, maxPreviewEdge); err == nil {
+								preview = thumb
 							} else {
 								previewClaimed.Store(false)
 							}

@@ -7,18 +7,20 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 )
 
 var (
 	// 物理弹簧动效预设：全界面采用速度连续的解析弹簧 + Oklab 感知色彩插值。
-	pressPose    = myui.Animation{Spring: myui.SpringOptions{Duration: 200 * time.Millisecond, Bounce: 0.16}, Oklab: true}
-	hoverPose    = myui.Animation{Spring: myui.SpringOptions{Duration: 260 * time.Millisecond, Bounce: 0.14}, Oklab: true}
-	snappySpring = myui.Animation{Spring: myui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0.16}, Oklab: true}
-	smoothCurve  = myui.Animation{Spring: myui.SpringOptions{Duration: 320 * time.Millisecond, Bounce: 0.10}, Oklab: true}
-	controlCurve = myui.Animation{Spring: myui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0.14}, Oklab: true}
-	shellCurve   = myui.Animation{Spring: myui.SpringOptions{Duration: 340 * time.Millisecond, Bounce: 0.10}, Oklab: true}
+	pressPose     = myui.Animation{Spring: myui.SpringOptions{Duration: 200 * time.Millisecond, Bounce: 0.16}, Oklab: true}
+	hoverPose     = myui.Animation{Spring: myui.SpringOptions{Duration: 260 * time.Millisecond, Bounce: 0.14}, Oklab: true}
+	snappySpring  = myui.Animation{Spring: myui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0.16}, Oklab: true}
+	smoothCurve   = myui.Animation{Spring: myui.SpringOptions{Duration: 320 * time.Millisecond, Bounce: 0.10}, Oklab: true}
+	controlCurve  = myui.Animation{Spring: myui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0.14}, Oklab: true}
+	shellCurve    = myui.Animation{Spring: myui.SpringOptions{Duration: 340 * time.Millisecond, Bounce: 0.10}, Oklab: true}
 	elasticSpring = myui.Animation{Spring: myui.SpringOptions{Duration: 380 * time.Millisecond, Bounce: 0.22}, Oklab: true}
+	// 预览缩放用低回弹弹簧，避免放大图片时出现明显过冲。
+	previewZoomSpring = myui.Animation{Spring: myui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0.10}, Oklab: true}
 
 	springTapAttr = s.Of(
 		myui.Animate(&myui.Transition{
@@ -72,6 +74,9 @@ var (
 	)
 	numericMotion = myui.ContentTransition{Animation: snappySpring, Numeric: true}
 	fadeMotion    = myui.ContentTransition{Animation: smoothCurve}
+	// Inputs animate hover/focus colors and the focus shadow instead of snapping
+	// between two resolved styles on the same frame.
+	fieldFocusMotion = myui.Animate(&myui.Transition{Animation: controlCurve, Colors: true, Shadow: true})
 
 	motionReduced bool
 )
@@ -280,7 +285,7 @@ func pathPickerField(st style, title string, value *string, placeholder string, 
 			myui.Box().Style(s.Grow(1)).Children(func() {
 				textField(value, placeholder)
 			})
-			ghostButtonOfState(st, btnText, lucide.FolderOpen(), false, false, onPick)
+			ghostButtonOfState(st, btnText, icons.FolderOpen(), false, false, onPick)
 		})
 	})
 }
@@ -313,6 +318,7 @@ func fieldStyleAttr(st style, invalid bool) s.Attr {
 			s.BorderColor(st.Divider),
 			s.TextColor(st.TextDim),
 		),
+		motionAttr(fieldFocusMotion),
 	)
 }
 
@@ -685,15 +691,15 @@ func switchField(on *bool, text string) {
 	})
 }
 
-func ghostButtonOfState(st style, text string, icon *myui.SVG, disabled, loading bool, onClick func()) myui.Element {
+func ghostButtonOfState(st style, text string, icon *icons.Glyph, disabled, loading bool, onClick func()) myui.Element {
 	return ghostButtonSized(st, text, icon, disabled, loading, 32, 11, 13, 12, onClick)
 }
 
-func compactGhostButton(st style, text string, icon *myui.SVG, onClick func()) myui.Element {
+func compactGhostButton(st style, text string, icon *icons.Glyph, onClick func()) myui.Element {
 	return ghostButtonSized(st, text, icon, false, false, 26, 8, 12, 11.5, onClick)
 }
 
-func ghostButtonSized(st style, text string, icon *myui.SVG, disabled, loading bool, height, padX, iconSize, fontSize float32, onClick func()) myui.Element {
+func ghostButtonSized(st style, text string, icon *icons.Glyph, disabled, loading bool, height, padX, iconSize, fontSize float32, onClick func()) myui.Element {
 	unavailable := disabled || loading
 	btn := myui.ButtonBase().Style(
 		s.Height(height),
@@ -721,7 +727,7 @@ func ghostButtonSized(st style, text string, icon *myui.SVG, disabled, loading b
 		if loading {
 			loadingIcon(iconSize, secondary)
 		} else if icon != nil {
-			myui.Icon(icon).Style(s.Width(iconSize), s.Height(iconSize), s.NoShrink(true), s.TextColor(secondary))
+			icons.View(icon).Style(s.Width(iconSize), s.Height(iconSize), s.NoShrink(true), s.TextColor(secondary))
 		}
 		myui.Text(text).Style(s.FontSize(fontSize), s.TextColor(foreground), s.NoWrap(true))
 	})
@@ -938,7 +944,7 @@ func statusPillSized(text string, tint s.Color, padY, padX, fontSize float32) {
 	})
 }
 
-func stateAlert(text string, tint s.Color, icon *myui.SVG) {
+func stateAlert(text string, tint s.Color, icon *icons.Glyph) {
 	st := styles()
 	myui.Row().Style(
 		s.Width(s.Fill),
@@ -951,22 +957,22 @@ func stateAlert(text string, tint s.Color, icon *myui.SVG) {
 		s.BorderColor(s.RGBA(tint.R, tint.G, tint.B, float32(42)/255)),
 		motionAttr(springSoftAttr),
 	).Role(myui.RoleStatus).Label(text).Children(func() {
-		myui.Icon(icon).Style(s.Width(14), s.Height(14), s.NoShrink(true), s.TextColor(tint))
+		icons.View(icon).Style(s.Width(14), s.Height(14), s.NoShrink(true), s.TextColor(tint))
 		myui.Text(text).Style(s.Grow(1), s.MinWidth(0), s.FontSize(11.5), s.TextColor(tint))
 	})
 }
 
 func warnAlert(text string) {
-	stateAlert(text, styles().Warning, lucide.TriangleAlert())
+	stateAlert(text, styles().Warning, icons.TriangleAlert())
 }
 
 func loadingIcon(size float32, tint s.Color) {
 	if motionReduced {
-		myui.Icon(lucide.LoaderCircle()).Style(s.Width(size), s.Height(size), s.TextColor(tint))
+		icons.View(icons.LoaderCircle()).Style(s.Width(size), s.Height(size), s.TextColor(tint))
 		return
 	}
 	rot := myui.Loop(900*time.Millisecond, myui.Linear)
-	myui.Icon(lucide.LoaderCircle()).Style(
+	icons.View(icons.LoaderCircle()).Style(
 		s.Width(size),
 		s.Height(size),
 		s.TextColor(tint),
@@ -976,7 +982,7 @@ func loadingIcon(size float32, tint s.Color) {
 	)
 }
 
-func primaryButton(st style, text string, icon *myui.SVG, disabled, loading bool, onClick func()) myui.Element {
+func primaryButton(st style, text string, icon *icons.Glyph, disabled, loading bool, onClick func()) myui.Element {
 	unavailable := disabled || loading
 	btn := myui.ButtonBase().Style(
 		s.Height(42),
@@ -1015,7 +1021,7 @@ func primaryButton(st style, text string, icon *myui.SVG, disabled, loading bool
 		if loading {
 			loadingIcon(15, foreground)
 		} else if icon != nil {
-			myui.Icon(icon).Style(s.Width(15), s.Height(15), s.TextColor(foreground))
+			icons.View(icon).Style(s.Width(15), s.Height(15), s.TextColor(foreground))
 		}
 		myui.Text(text).Style(s.FontSize(13.5), s.FontWeight(600), s.TextColor(foreground), s.NoWrap(true))
 	})

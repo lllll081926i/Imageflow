@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -44,6 +45,8 @@ type WatermarkRequest struct {
 	BatchIndex   int     `json:"batch_index,omitempty"`
 	Quality      int     `json:"quality"`
 	OutputForm   string  `json:"output_format"`
+	// Context cancels a job in flight; nil means no cancellation.
+	Context context.Context `json:"-"`
 }
 
 var watermarkPositions = map[string]bool{
@@ -54,20 +57,36 @@ var watermarkPositions = map[string]bool{
 
 // Watermark stamps a text or image/SVG logo watermark onto one image.
 func Watermark(req WatermarkRequest) Result {
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if strings.TrimSpace(req.InputPath) == "" || strings.TrimSpace(req.OutputPath) == "" {
 		return Fail("BAD_INPUT", "缺少输入或输出路径")
 	}
 	if strings.TrimSpace(req.Text) == "" && strings.TrimSpace(req.LogoPath) == "" {
 		return Fail("WM_NO_TEXT", "水印内容为空")
 	}
-	opened, err := codec.Open(req.InputPath)
+	opened, err := codec.OpenContext(ctx, req.InputPath)
 	if err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("READ_FAILED", err.Error())
+	}
+	if contextDone(ctx) {
+		return cancelResult()
 	}
 	req.Text = expandWatermarkTokens(req.Text, req.InputPath, opened.Width, opened.Height, req.BatchIndex)
 	layer, result := renderWatermarkImage(opened.Image, req)
 	if !result.Success {
 		return result
+	}
+	if contextDone(ctx) {
+		return cancelResult()
 	}
 	format := normalizeFormat(req.OutputForm)
 	if format == "" {
@@ -81,7 +100,10 @@ func Watermark(req WatermarkRequest) Result {
 	if quality <= 0 {
 		quality = 95
 	}
-	if err := codec.Save(layer, target, codec.SaveOptions{Quality: quality, MetadataSource: req.InputPath}); err != nil {
+	if err := codec.SaveContext(ctx, layer, target, codec.SaveOptions{Quality: quality, MetadataSource: req.InputPath}); err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("WRITE_FAILED", err.Error())
 	}
 	out := OK()
@@ -259,12 +281,13 @@ func renderWatermarkImage(base image.Image, req WatermarkRequest) (image.Image, 
 
 // PaletteRequest extracts a colour palette from one image.
 type PaletteRequest struct {
-	InputPath    string `json:"input_path"`
-	OutputPath   string `json:"output_path"`
-	SwatchHeight int    `json:"swatch_height"`
-	IncludeText  bool   `json:"include_hex_text"`
-	OutputFormat string `json:"output_format"`
-	Colors       int    `json:"colors"`
+	InputPath    string          `json:"input_path"`
+	OutputPath   string          `json:"output_path"`
+	SwatchHeight int             `json:"swatch_height"`
+	IncludeText  bool            `json:"include_hex_text"`
+	OutputFormat string          `json:"output_format"`
+	Colors       int             `json:"colors"`
+	Context      context.Context `json:"-"`
 }
 
 // PaletteResult carries the extracted colours back to the UI.

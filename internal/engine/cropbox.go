@@ -9,6 +9,7 @@ package engine
 // team asks for: 1:1, 4:3, 3:2, 16:9, 21:9 and their portrait turns.
 
 import (
+	"context"
 	"errors"
 	"image"
 	"image/color"
@@ -59,9 +60,9 @@ type CropRequest struct {
 	ScaledWidth  int `json:"scaled_width"`
 	ScaledHeight int `json:"scaled_height"`
 	// Radius rounds the result's corners, in percent of its short side.
-	Radius        int    `json:"radius"`
-	Background    string `json:"background"`
-	OutputFormat  string `json:"output_format"`
+	Radius        int     `json:"radius"`
+	Background    string  `json:"background"`
+	OutputFormat  string  `json:"output_format"`
 	Quality       int     `json:"quality"`
 	AutoTrim      bool    `json:"auto_trim,omitempty"`
 	TrimTolerance int     `json:"trim_tolerance,omitempty"`
@@ -70,23 +71,41 @@ type CropRequest struct {
 	RectY         float64 `json:"rect_y,omitempty"`
 	RectW         float64 `json:"rect_w,omitempty"`
 	RectH         float64 `json:"rect_h,omitempty"`
+	// Context cancels a job in flight; nil means no cancellation.
+	Context context.Context `json:"-"`
 }
 
 // CropBox cuts one image to a ratio and optionally scales it.
 func CropBox(req CropRequest) Result {
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if strings.TrimSpace(req.InputPath) == "" || strings.TrimSpace(req.OutputPath) == "" {
 		return Fail("BAD_INPUT", "缺少输入或输出路径")
 	}
 	if !req.AutoTrim && !req.UseRect && (req.RatioW <= 0 || req.RatioH <= 0) {
 		return Fail("CROP_BAD_RATIO", "裁剪比例无效")
 	}
-	opened, err := codec.Open(req.InputPath)
+	opened, err := codec.OpenContext(ctx, req.InputPath)
 	if err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("READ_FAILED", err.Error())
+	}
+	if contextDone(ctx) {
+		return cancelResult()
 	}
 	cropped, err := RenderCropImage(opened.Image, req)
 	if err != nil {
 		return Fail("OUTPUT_TOO_LARGE", err.Error())
+	}
+	if contextDone(ctx) {
+		return cancelResult()
 	}
 
 	format := normalizeFormat(req.OutputFormat)
@@ -101,7 +120,10 @@ func CropBox(req CropRequest) Result {
 	if quality <= 0 {
 		quality = 95
 	}
-	if err := codec.Save(cropped, target, codec.SaveOptions{Quality: quality, MetadataSource: req.InputPath}); err != nil {
+	if err := codec.SaveContext(ctx, cropped, target, codec.SaveOptions{Quality: quality, MetadataSource: req.InputPath}); err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("WRITE_FAILED", err.Error())
 	}
 	out := OK()

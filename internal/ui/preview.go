@@ -116,9 +116,12 @@ func (a *App) selectPreview(path string) {
 		}
 		var img image.Image
 		err := batch.Execute(func(_ *batch.Cancel) error {
-			opened, err := codec.OpenSRGB(path)
+			// 预览只以最长边 1600 显示：让解码阶段就缩放，避免 24–64MP 原图先完整
+			// 解码再缩小造成的内存峰值与切图卡顿。OpenThumbnail 同时完成方向与色彩
+			// 配置归一化。
+			thumb, err := codec.OpenThumbnail(path, maxPreviewEdge)
 			if err == nil {
-				img = fitForPreview(opened.Image)
+				img = thumb
 			}
 			return err
 		}, nil)

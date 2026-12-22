@@ -8,16 +8,16 @@
 
 | 模块 | 版本 | 用途 | 许可证（上游仓库） | 是否随包分发 | 备注 |
 |---|---|---|---|---|---|
-| `github.com/egoist/mygo` | v0.8.4-0.20261108082913-9233663736ca | 原生 GUI、窗口、对话框、shell、更新 | 见上游仓库 LICENSE | 是（编译进主程序） | 版本固定为伪版本，不得自动升级 |
-| `github.com/lobehub/lobe-mygo` | v0.0.0-20261108200421-40d9ea87a3c0 | 控件外观与 Lucide 图标集 | 见上游仓库 LICENSE（图标为 ISC） | 是（编译进主程序） | 图标字形数据由 `scripts/gen-lucide.ts` 生成 |
+| `github.com/egoist/mygo` | v1.0.0-beta.14 | 原生 GUI、窗口、对话框、shell、更新 | 见上游仓库 LICENSE | 是（编译进主程序） | 版本由 `go.mod` 锁定；升级必须同步本表 |
 | `github.com/disintegration/imaging` | v1.6.2 | 缩放、裁剪、旋转、翻转、模糊 | MIT | 是 | 几何内核主力 |
+| `github.com/ebitengine/purego` | v0.11.3 | 加载 jpegli / webp / avif / heic / onnxruntime 动态库 | Apache-2.0 | 是 | 直接依赖；不引入 cgo |
 | `golang.org/x/image` | v0.47.0 | `draw` 插值、`bmp`/`tiff` 编解码、`font`/`opentype`/`sfnt` 字体渲染 | BSD-3-Clause | 是 | 字体渲染路径 |
 | `github.com/gen2brain/jpegli` | v0.4.2 | JPEG 编码（量化表优化） | MIT（绑定层）+ BSD（libjpegli） | 是 | 通过 `ebitengine/purego` 调用 |
 | `github.com/gen2brain/webp` | v0.6.4 | WebP 静态与动画读写 | MIT（绑定层）+ BSD（libwebp） | 是 | 需登记 libwebp 版本 |
 | `github.com/gen2brain/avif` | v0.6.0 | AVIF 读写 | MIT（绑定层）+ BSD（libavif/AOM） | 是 | 需登记 libavif/AOM 版本 |
 | `github.com/gen2brain/heic` | v0.7.2 | HEIF 解码 | MIT（绑定层）；后端分别核验 | 是 | 默认尝试系统 libheif 动态库，失败使用内嵌 Rust heic 0.1.6 WASM；不内嵌 libheif |
-| `github.com/gen2brain/h264` | v0.1.3 | H.264 解码（MP4 转 GIF） | MIT | 否 | 纯 Go，零传递依赖，无 cgo |
-| `github.com/gen2brain/demux` | v0.1.2 | MP4/MOV 容器解复用 | MIT | 否 | 纯 Go，零传递依赖，无 cgo |
+| `github.com/gen2brain/h264` | v0.1.3 | H.264 解码（MP4 转 GIF） | MIT | 是（编译进主程序） | 纯 Go，零传递依赖，无 cgo |
+| `github.com/gen2brain/demux` | v0.1.2 | MP4/MOV 容器解复用 | MIT | 是（编译进主程序） | 纯 Go，零传递依赖，无 cgo |
 | `github.com/kettek/apng` | v0.0.0-20250827064933-2bb5f5fcf253 | APNG 读写 | 见上游仓库 LICENSE | 是 | 动画容器 |
 | `github.com/sergeymakinen/go-ico` | v1.0.0 | ICO 多尺寸读写 | MIT | 是 | 图标生成 |
 | `github.com/rwcarlsen/goexif` | v0.0.0-20190401172101-9e8deecbddbd | EXIF 方向与元数据 | BSD-2-Clause | 是 | 方向归一路径 |
@@ -25,24 +25,28 @@
 | `github.com/pdfcpu/pdfcpu` | v0.16.4 | PDF 生成与加密（冻结功能） | Apache-2.0 | 是 | LEG-01，不扩展 |
 | `github.com/signintech/gopdf` | v0.38.4 | PDF 排版（冻结功能） | MIT | 是 | LEG-01，不扩展 |
 | `github.com/boolean-maybe/go-resvg` | v0.0.2 | SVG 栅格化 | 见上游仓库 LICENSE | 是 | 只读 SVG |
+| `golang.org/x/net` | v0.62.0 | 下载代理与 HTTP 传输（含 pdfcpu 使用） | BSD-3-Clause | 是 | 直接依赖 |
+| `golang.org/x/sys` | v0.50.0 | Windows 系统代理与平台调用 | BSD-3-Clause | 是 | 直接依赖 |
 
 ## 2. 间接依赖（`require` 第二块）
 
 | 模块 | 版本 | 引入者 | 许可证（上游） |
 |---|---|---|---|
+| `github.com/ProtonMail/go-crypto` | v1.4.1 | mygo 构建工具（不编译进主程序） | BSD-3-Clause |
 | `github.com/clipperhouse/uax29/v2` | v2.7.0 | pdfcpu | MIT |
-| `github.com/ebitengine/purego` | v0.11.1 | avif / heic / jpegli / webp | Apache-2.0 |
+| `github.com/cloudflare/circl` | v1.6.2 | mygo 构建工具（不编译进主程序） | BSD-3-Clause |
 | `github.com/go-text/typesetting` | v0.3.5 | pdfcpu | MIT / BSD 混合 |
 | `github.com/hhrutter/tiff` | v1.0.7 | pdfcpu | BSD-3-Clause |
+| `github.com/klauspost/compress` | v1.18.6 | mygo 构建工具（不编译进主程序） | BSD-3-Clause |
 | `github.com/mattn/go-runewidth` | v0.0.31 | pdfcpu | MIT |
-| `github.com/phpdave11/gofpdi` | v0.0.0-20211212211723-1f10f9844311 | gopdf | MIT |
+| `github.com/phpdave11/gofpdi` | v1.0.14-0.20211212211723-1f10f9844311 | gopdf | MIT |
 | `github.com/pkg/errors` | v0.8.1 | pdfcpu | BSD-2-Clause |
 | `github.com/sergeymakinen/go-bmp` | v1.0.0 | go-ico | MIT |
+| `github.com/ulikunitz/xz` | v0.5.15 | mygo 构建工具（不编译进主程序） | BSD-3-Clause |
+| `go.digitalxero.dev/rpm` | v0.3.4 | mygo 构建工具（不编译进主程序） | MIT |
 | `github.com/xdg-go/stringprep` | v1.0.4 | pdfcpu | Apache-2.0 |
 | `go.yaml.in/yaml/v3` | v3.0.5 | pdfcpu | MIT / Apache-2.0 |
 | `golang.org/x/crypto` | v0.59.0 | pdfcpu | BSD-3-Clause |
-| `golang.org/x/net` | v0.62.0 | 下载代理 / pdfcpu，直接依赖 | BSD-3-Clause |
-| `golang.org/x/sys` | v0.50.0 | 系统代理 / 多处，直接依赖 | BSD-3-Clause |
 | `golang.org/x/text` | v0.44.0 | 多处 | BSD-3-Clause |
 
 ## 3. 随包分发的二进制
@@ -52,6 +56,15 @@
 | `oxipng.exe` | `internal/pngopt/assets/` | 见上游发布 | `421ce9013342db4a2d9ee6c595adc673d4fe0c69bb0b5c6b9a8794c83226093d` | MIT | Windows 打包内嵌；运行时由 `bundled_windows_amd64.go` 校验哈希后再执行；非 Windows 走外部检测（`external.go`），不随包分发 |
 | `lcms.wasm` | `internal/colorprofile/wasm/` | Little CMS（WASM 构建） | 构建时嵌入，哈希由 `go:embed` 保证内容一致 | MIT | 通过 wazero 执行；用于 ICC 转换 |
 
+## 3.1 内嵌图标资源（Kubai Icons）
+
+界面图标来自 [Kubai Icons](https://icons.kubai.design/) 线性风格。上游 MyGo 包 v0.30.0（`github.com/kubai087/kubai-icons/packages/mygo/line`）针对 MyGo 1.0 之前 API，与当前 MyGo 1.0 beta.14 不兼容，因此将运行时（`bend.go`、`cut.go`、`icon.go`、`line.go`、`motion.go`）与所用 89 个图标的压缩数据（`icons_gen.go`）内嵌到 `internal/kubai/`，仅重写视图接入层（`internal/icons/`）。不新增 Go 模块依赖。
+
+| 文件 | 来源 | 许可证 | 备注 |
+|---|---|---|---|
+| `internal/kubai/*.go` | kubai-icons packages/mygo v0.30.0（MIT） | MIT，见 `internal/kubai/LICENSE` | 仅适配 MyGo 1.0 绘制接入，未改变图形与动效算法 |
+| `internal/kubai/icons_gen.go` | Kubai Icons 线性图标（v0.30.0） | MIT，见 `internal/kubai/licenses/kubai-icons.txt` | 89 个图标的路径数据；含文本图标的字形轮廓来自 Go 字体，见 `internal/kubai/licenses/go-fonts.txt` |
+
 ## 4. 测试与文档素材
 
 | 文件 | 许可证 / 来源 | 用途 |
@@ -59,23 +72,26 @@
 | `internal/codec/testdata/color/cmyk.jpeg` | 仓库自带，见同目录 `README.md` 与 `LICENSE-GO` | CMYK ICC 输入回归 |
 | `internal/codec/testdata/color/hlg10.avif`、`pq10.avif` | 仓库自带 | HDR10 色调映射回归 |
 | `internal/colorprofile/profiles/*.icc` | 同目录 `LICENSE`（Little CMS 附带配置文件） | sRGB、Display P3、CGATS001 回归 |
-| `docs/Go_Image_Toolbox_Full_Delivery_v2.0/assets/fixtures/*` | 交付包原创合成，见 `fixture_manifest.json` | 回归与验收样本 |
 
 ## 5. 模型权重（不随包分发）
 
-`internal/upscale` 的模型注册表（`upscale.Registry`）在发布构建中**所有 SHA256 为空**，因此任何模型都显示"未登记哈希，不能启用"。这意味着：
+`internal/upscale` 的 `UpscaylModels()` 登记 7 个模型的固定 SHA256（对齐 Upscayl v2.15.0）。基础安装包**不包含**任何 AI 权重与推理引擎：
 
-- 基础安装包**不包含**任何 AI 权重。
-- 用户自行安装的权重必须显式导入可信清单；内置下载器只从固定官方归档提取所选 param/bin，并核验归档及模型哈希，再登记到本地可信清单。
-- `DownloadableModels()` 的固定哈希不等于程序内已安装权重，不自动信任任何本地文件。
+- 用户点击「一键下载」后，下载器从固定 HTTPS 资源获取引擎与模型，先核验固定 SHA256 再安装；哈希不符拒绝安装。页面不提供手动可信清单。
+- 固定哈希只用于校验下载结果，不表示基础包内已包含权重。
+- `DownloadableModels()` 的固定哈希不等于本机已安装文件；本机文件仍需通过大小与 SHA256 校验才会被接受。
 
 | 名称 | 用途 | 原生倍率 | 权重许可证 | 引擎许可证 | 哈希登记 | 再分发审查 |
 |---|---|---|---|---|---|---|
-| `realesrgan-x4plus` | 照片 | 4× | 上游项目 BSD-3-Clause；具体权重授权需核对 | MIT（Real-ESRGAN-ncnn-vulkan） | 下载器已登记固定哈希 | 不随安装包分发 |
-| `realesrgan-x4plus-anime` | 插画 / 动漫 | 4× | 同上 | MIT | 下载器已登记固定哈希 | 不随安装包分发 |
-| `realesr-animevideov3` | 动漫视频帧 | 2× | 同上 | MIT | 下载器已登记固定哈希 | 不随安装包分发 |
+| `upscayl-standard-4x` | 照片 / 通用 | 4× | 见上游模型说明，须核对 | AGPL-3.0（Upscayl 组件，独立进程） | 下载器已登记固定哈希 | 不随安装包分发 |
+| `upscayl-lite-4x` | 照片 / 低显存快速处理 | 4× | 同上 | 同上 | 下载器已登记固定哈希 | 不随安装包分发 |
+| `hfa2k-4x` | 照片 / 保留细节 | 4× | 同上 | 同上 | 下载器已登记固定哈希 | 不随安装包分发 |
+| `remacri-4x` | 照片 / 纹理细节 | 4× | 同上 | 同上 | 下载器已登记固定哈希 | 不随安装包分发 |
+| `ultramix-balanced-4x` | 照片 / 均衡增强 | 4× | 同上 | 同上 | 下载器已登记固定哈希 | 不随安装包分发 |
+| `ultrasharp-4x` | 照片 / 锐化细节 | 4× | 同上 | 同上 | 下载器已登记固定哈希 | 不随安装包分发 |
+| `digital-art-4x` | 插画 / 动漫 | 4× | 同上 | 同上 | 下载器已登记固定哈希 | 不随安装包分发 |
 
-2026-11-17 实际核对：`https://github.com/xinntao/Real-ESRGAN/blob/master/LICENSE` 为 BSD-3-Clause；`https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan/blob/master/LICENSE` 为 MIT（包含 nihui 许可声明）。官方 ZIP 的 README 未单列权重许可。旧文档将三款权重一律写成 CC-BY-NC-SA-4.0，缺少依据，现已撤回。项目许可证不替代对具体权重的授权核对，不在此声称已取得权重再分发许可。
+引擎源码位于 Upscayl 固定提交 `4f39acfc6f88260d105920a64deff8431d5e1544`。项目许可证不替代对具体权重的授权核对，不在此声称已取得权重再分发许可。
 
 **高风险项（标红）**：
 
@@ -85,7 +101,7 @@
 
 ## 6. 离线抠图组件（`internal/cutout`，不随包分发）
 
-抠图走 `internal/onnxrt` + ONNX Runtime，不引入 cgo（决策与实测约束见 [`ADR-010`](../ADRs/ADR-010-purego-onnx-runtime.md)）。与 §5 一样的口径：
+抠图走 `internal/onnxrt` + ONNX Runtime，不引入 cgo（通过 `ebitengine/purego` 动态加载）。与 §5 一样的口径：
 
 - 基础安装包**不包含** ONNX Runtime 动态库与任何抠图权重。
 - 用户点「一键下载」时，动态库与模型从固定 HTTPS 地址下载，**先校验固定 SHA256 再安装**；哈希不匹配即拒绝，不写入目标路径。
@@ -158,5 +174,5 @@ ONNX 导出均来自 danielgatis/rembg（MoDelNet 除外，见下文）；BiRefN
 - 编解码后端（libjpegli / libwebp / libavif / AOM / Rust heic WASM）的完整版本与哈希尚未逐项登记到本表；系统动态加载的 libheif 不随包分发。
 - 字体使用系统已安装字体，不随包分发；字体许可由用户系统承担，界面不内嵌字体文件。
 - 六平台构建的产物哈希与签名清单由 CI 记录，不在本文件重复登记。
-- 抠图模型的 MODNet / BiRefNet-lite 尚未登记哈希，因此不可下载也不可运行；交互式点选抠图同样未接入。ONNX Runtime 目前只登记了 Windows amd64/arm64 的包摘要，Linux 与 macOS 需要各自的 nupkg 摘要。
+- 抠图的交互式点选分割尚未接入。ONNX Runtime 目前只登记了 Windows amd64/arm64 的包摘要，Linux 与 macOS 需要各自的 nupkg 摘要。
 

@@ -11,7 +11,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/transfer"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 
 	"github.com/lllll081926i/imageflow-go/internal/batch"
 	"github.com/lllll081926i/imageflow-go/internal/engine"
@@ -140,14 +140,17 @@ func (a *App) sendOutputsToQueue() {
 
 type MetadataTool struct {
 	inspectJob studioJob[engine.MetadataReport]
+	scanJob    studioJob[engine.MetadataScan]
+	scanSeq    int
+	scanned    bool
 	lastPath   string
 	mode       int // 0=无损脱敏, 1=EXIF 摄影边框
 	frameDark  bool
 }
 
-func (t *MetadataTool) ID() string      { return ToolMetadata }
-func (t *MetadataTool) Name() string    { return "EXIF / 隐私脱敏" }
-func (t *MetadataTool) Icon() *myui.SVG { return lucide.Lock() }
+func (t *MetadataTool) ID() string         { return ToolMetadata }
+func (t *MetadataTool) Name() string       { return "EXIF / 隐私脱敏" }
+func (t *MetadataTool) Icon() *icons.Glyph { return icons.Lock() }
 
 func (t *MetadataTool) Panel(a *App) {
 	st := styles()
@@ -194,11 +197,20 @@ func (t *MetadataTool) Panel(a *App) {
 				return
 			}
 			if rep.HasGPS {
-				stateAlert(fmt.Sprintf("含 GPS 定位（%.4f, %.4f）", rep.GPSLat, rep.GPSLon), st.Danger, lucide.TriangleAlert())
-			} else if rep.HasEXIF {
-				stateAlert("含 EXIF 元数据", st.Warning, lucide.Info())
+				stateAlert(fmt.Sprintf("含 GPS 定位（%.4f, %.4f）", rep.GPSLat, rep.GPSLon), st.Danger, icons.TriangleAlert())
+			} else if rep.HasEXIF || rep.HasXMP {
+				label := "含 EXIF 元数据"
+				if rep.HasXMP && !rep.HasEXIF {
+					label = "含 XMP 元数据"
+				} else if rep.HasXMP {
+					label = "含 EXIF / XMP 元数据"
+				}
+				stateAlert(label, st.Warning, icons.Info())
 			} else {
-				stateAlert("无敏感元数据", st.Success, lucide.CircleCheck())
+				stateAlert("无敏感元数据", st.Success, icons.CircleCheck())
+			}
+			if t.mode == 0 && !metadataLosslessFormat(path) {
+				warnAlert("该格式不支持无损剥离，将重新编码为同格式（Quality 95），画质可能变化")
 			}
 			metricRow(st, "文件", filepath.Base(rep.Path))
 			if rep.Width > 0 && rep.Height > 0 {
@@ -222,8 +234,75 @@ func (t *MetadataTool) Panel(a *App) {
 			if rep.Software != "" {
 				metricRow(st, "软件", rep.Software)
 			}
+			if rep.HasXMP {
+				metricRow(st, "XMP", "存在（脱敏时一并清除）")
+			}
 		})
 	})
+
+	sectionCard("队列隐私预检", func() {
+		myui.Dynamic(func() {
+			_ = a.itemsRevSig.Get()
+			_ = t.scanJob.changed()
+			_ = a.panelRev()
+			scan, busy, err := t.scanJob.snapshot()
+			if busy {
+				myui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+					loadingIcon(14, st.Brand)
+					myui.Text("正在扫描队列…").Style(s.FontSize(12), s.TextColor(st.TextSub))
+				})
+			} else if t.scanned && err != nil {
+				warnAlert("扫描失败：" + err.Error())
+			} else if t.scanned {
+				switch {
+				case scan.Cancelled:
+					warnAlert(fmt.Sprintf("扫描已取消，仅检查了 %d / %d 张，结果不完整", scan.Scanned, scan.Total))
+				case scan.Total == 0:
+					myui.Text("队列为空").Style(s.FontSize(12), s.TextColor(st.TextDim))
+				case len(scan.Risky) == 0 && scan.Unreadable == 0:
+					stateAlert(fmt.Sprintf("已扫描 %d 张：未发现 EXIF / XMP / GPS 元数据", scan.Total), st.Success, icons.CircleCheck())
+				default:
+					text := fmt.Sprintf("已扫描 %d 张：含 EXIF %d，XMP %d，GPS %d", scan.Total, scan.EXIF, scan.XMP, scan.GPS)
+					if scan.Unreadable > 0 {
+						text += fmt.Sprintf("，无法读取 %d", scan.Unreadable)
+					}
+					tint := st.Warning
+					icon := icons.Info()
+					if scan.GPS > 0 {
+						tint = st.Danger
+						icon = icons.TriangleAlert()
+					}
+					stateAlert(text, tint, icon)
+				}
+			}
+			a.ghostButtonState(st, "扫描队列", icons.ScanEye(), busy, busy, func() {
+				if a.IsImporting() {
+					return
+				}
+				rows := a.Session.Snapshot()
+				paths := make([]string, len(rows))
+				for i, row := range rows {
+					paths[i] = row.Path
+				}
+				t.scanSeq++
+				t.scanned = true
+				key := fmt.Sprintf("scan-%d", t.scanSeq)
+				t.scanJob.request(a, key, func(ctx context.Context) (engine.MetadataScan, error) {
+					return engine.ScanMetadata(ctx, paths), nil
+				})
+				a.bumpPanel()
+			})
+		})
+	})
+}
+
+// metadataLosslessFormat reports whether the lossless container strip covers ext.
+func metadataLosslessFormat(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".jpg", ".jpeg", ".png", ".apng", ".webp":
+		return true
+	}
+	return false
 }
 
 func (t *MetadataTool) PreviewCaption(a *App) string {
@@ -236,8 +315,8 @@ func (t *MetadataTool) PreviewCaption(a *App) string {
 func (t *MetadataTool) Run(a *App) {
 	if t.mode == 1 {
 		dark := t.frameDark
-		a.runFileBatch("摄影边框", "frame", "jpg", func(_ context.Context, _ int, item batch.Item, out string) engine.Result {
-			return engine.ExportExifFrame(item.Path, out, dark)
+		a.runFileBatch("摄影边框", "frame", "jpg", func(ctx context.Context, _ int, item batch.Item, out string) engine.Result {
+			return engine.ExportExifFrameContext(ctx, item.Path, out, dark)
 		})
 		return
 	}
@@ -256,8 +335,8 @@ func (t *MetadataTool) Run(a *App) {
 			return "", engine.Skip("目标已存在")
 		}
 		return out, engine.OK()
-	}, func(_ context.Context, _ int, item batch.Item, out string) engine.Result {
-		return engine.StripMetadataLossless(item.Path, out)
+	}, func(ctx context.Context, _ int, item batch.Item, out string) engine.Result {
+		return engine.StripMetadataLosslessContext(ctx, item.Path, out)
 	})
 }
 
@@ -272,9 +351,9 @@ type DedupeTool struct {
 	scanVersion uint64
 }
 
-func (t *DedupeTool) ID() string      { return ToolDedupe }
-func (t *DedupeTool) Name() string    { return "重复图查重" }
-func (t *DedupeTool) Icon() *myui.SVG { return lucide.Layers() }
+func (t *DedupeTool) ID() string         { return ToolDedupe }
+func (t *DedupeTool) Name() string       { return "重复图查重" }
+func (t *DedupeTool) Icon() *icons.Glyph { return icons.Layers() }
 
 func (t *DedupeTool) ensure() {
 	if t.initialised {
@@ -350,10 +429,10 @@ func (t *DedupeTool) Panel(a *App) {
 			metricRow(st, "可省空间", humanSize(rep.ReclaimBytes))
 
 			if rep.Duplicates == 0 {
-				stateAlert("未发现重复图片", st.Success, lucide.CircleCheck())
+				stateAlert("未发现重复图片", st.Success, icons.CircleCheck())
 				return
 			}
-			a.ghostButton(st, "移除冗余项", lucide.Trash2(), func() {
+			a.ghostButton(st, "移除冗余项", icons.Trash2(), func() {
 				removed := 0
 				curPreview := a.selectedPreviewPath()
 				previewRemoved := false

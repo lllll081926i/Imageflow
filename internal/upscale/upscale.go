@@ -667,9 +667,9 @@ var (
 	Registry = defaultRegistry()
 )
 
-// defaultRegistry is the shipping catalogue. The hashes are intentionally empty:
-// the app ships no weights, and a user who installs a set must record its hash in
-// the settings before the page will run it.
+// defaultRegistry is the shipping catalogue: the seven Upscayl v2.15.0 models with
+// their fixed download hashes. The app ships no weights; a model is only usable
+// after its installed files match the recorded SHA256.
 func defaultRegistry() []Model {
 	return UpscaylModels()
 }

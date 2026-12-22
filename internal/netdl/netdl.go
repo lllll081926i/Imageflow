@@ -119,6 +119,39 @@ func NewClient(opts ProxyOptions) (*http.Client, error) {
 	}, nil
 }
 
+// Probe checks that address is reachable through client (and its proxy). It
+// accepts any 2xx/3xx response and returns the HTTP status code. Servers that
+// reject HEAD with 405/501 are retried once with a one-byte ranged GET.
+func Probe(ctx context.Context, client *http.Client, address string) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probe := func(method string, ranged bool) (int, error) {
+		req, err := http.NewRequestWithContext(ctx, method, address, nil)
+		if err != nil {
+			return 0, err
+		}
+		req.Header.Set("User-Agent", "ImageFlow-connection-test")
+		if ranged {
+			req.Header.Set("Range", "bytes=0-0")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return resp.StatusCode, fmt.Errorf("服务器返回 HTTP %d", resp.StatusCode)
+		}
+		return resp.StatusCode, nil
+	}
+	code, err := probe(http.MethodHead, false)
+	if err == nil || (code != http.StatusMethodNotAllowed && code != http.StatusNotImplemented) {
+		return code, err
+	}
+	return probe(http.MethodGet, true)
+}
+
 // FetchToFile 将 HTTPS 响应流式写入 destPath，同时计算 SHA256 与节流进度回调。
 func FetchToFile(ctx context.Context, client *http.Client, address, userAgent, destPath string, maxBytes int64, progress func(received, total int64)) (string, error) {
 	if err := ctx.Err(); err != nil {

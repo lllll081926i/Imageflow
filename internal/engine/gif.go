@@ -69,6 +69,8 @@ type GIFRequest struct {
 	SourceFPS int     `json:"source_fps"`
 	StartSec  float64 `json:"start_sec,omitempty"`
 	EndSec    float64 `json:"end_sec,omitempty"`
+	// Context cancels a GIF job in flight; nil means no cancellation.
+	Context context.Context `json:"-"`
 }
 
 // LoadAnimationPreview loads an animated GIF/APNG/WebP downscaled to maxEdge for low-RAM UI scrubbing.
@@ -544,6 +546,13 @@ func loadAnimationFor(req GIFRequest) (*Animation, error) {
 
 // exportFrames 把动画逐帧写成静图。
 func exportFrames(req GIFRequest) Result {
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if req.InputPath == "" || req.OutputDir == "" {
 		return Fail("GIF_BAD_REQUEST", "缺少输入路径或输出目录")
 	}
@@ -598,10 +607,17 @@ func exportFrames(req GIFRequest) Result {
 					mu.Unlock()
 					return
 				}
+				if contextDone(ctx) {
+					if firstErr == nil {
+						firstErr = ctx.Err()
+					}
+					mu.Unlock()
+					return
+				}
 				idx := nextIdx
 				nextIdx++
 				mu.Unlock()
-				if err := codec.Save(animation.Frames[start+idx].Image, targets[idx], codec.SaveOptions{Quality: quality, MetadataSource: req.InputPath}); err != nil {
+				if err := codec.SaveContext(ctx, animation.Frames[start+idx].Image, targets[idx], codec.SaveOptions{Quality: quality, MetadataSource: req.InputPath}); err != nil {
 					mu.Lock()
 					if firstErr == nil {
 						firstErr = err
@@ -623,7 +639,15 @@ func exportFrames(req GIFRequest) Result {
 	return out
 }
 
-func transformAnimation(req GIFRequest, mutation func(*Animation) error) Result {	if req.InputPath == "" || req.OutputPath == "" {
+func transformAnimation(req GIFRequest, mutation func(*Animation) error) Result {
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
+	if req.InputPath == "" || req.OutputPath == "" {
 		return Fail("GIF_BAD_REQUEST", "缺少输入或输出路径")
 	}
 	animation, err := loadAnimationFor(req)
@@ -663,7 +687,10 @@ func transformAnimation(req GIFRequest, mutation func(*Animation) error) Result 
 	if err := animationSize(animation.Width, animation.Height, len(animation.Frames)); err != nil {
 		return Fail("OUTPUT_TOO_LARGE", err.Error())
 	}
-	if err := writeAnimationContext(context.Background(), animation, target, format, req.Quality); err != nil {
+	if err := writeAnimationContext(ctx, animation, target, format, req.Quality); err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		if strings.HasPrefix(err.Error(), "不支持") {
 			return Fail("GIF_BAD_REQUEST", err.Error())
 		}
@@ -870,9 +897,9 @@ func (writer animationWriter) Write(data []byte) (int, error) {
 }
 
 type palLUTCache struct {
-	gen  uint32
-	tag  [32768]uint32
-	idx  [32768]uint8
+	gen uint32
+	tag [32768]uint32
+	idx [32768]uint8
 }
 
 var palLUTPool = sync.Pool{New: func() any { return new(palLUTCache) }}
@@ -975,6 +1002,3 @@ outer:
 	}
 	return pal
 }()
-
-
-

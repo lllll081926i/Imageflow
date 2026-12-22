@@ -14,7 +14,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lllll081926i/imageflow-go/internal/cutout"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 )
 
 // homeFavourites is the quick row: the pages an ordinary user opens to get one task
@@ -60,7 +60,7 @@ func (a *App) homePage(st style) {
 		}
 	})
 	card.Children(func() {
-		myui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
+		myui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).TrackScroll(a.scrollState("home")).Children(func() {
 			myui.Column().Style(s.Width(s.Fill), s.Padding(22, 24, 24, 24), s.Gap(18)).Children(func() {
 				a.homeHeader(st)
 				a.homeSearch(st)
@@ -115,7 +115,7 @@ func (a *App) homeSearch(st style) {
 		}),
 	)
 	row.Children(func() {
-		myui.Icon(lucide.Search()).Style(
+		icons.View(icons.Search()).Style(
 			s.Width(17),
 			s.Height(17),
 			s.TextColor(func() s.Color {
@@ -142,7 +142,7 @@ func (a *App) homeSearch(st style) {
 
 		hasQuery := func() bool { return strings.TrimSpace(a.searchQuerySig.Get()) != "" }
 		myui.Show(hasQuery, func() {
-			a.ghostButton(st, "清除", lucide.X(), func() {
+			a.ghostButton(st, "清除", icons.X(), func() {
 				a.searchQuery = ""
 				a.searchQuerySig.Set("")
 			})
@@ -161,7 +161,7 @@ func (a *App) homeSearchResults(st style, colsAttr s.Attr) {
 		_ = a.searchQuerySig.Get()
 		matches := a.matchedTools()
 		if len(matches) == 0 {
-			stateAlert("没有匹配的工具", st.Warning, lucide.Info())
+			stateAlert("没有匹配的工具", st.Warning, icons.Info())
 			return
 		}
 		myui.Textf("找到 %d 个工具", len(matches)).Style(s.FontSize(12), s.FontWeight(600), s.TextColor(st.TextSub))
@@ -269,11 +269,11 @@ func (a *App) homeToolCard(st style, idx int) {
 				)),
 			).Children(func() {
 				if icon := tool.Icon(); icon != nil {
-					myui.Icon(icon).Style(s.Width(21), s.Height(21), s.TextColor(featureTint(idx, st)))
+					icons.View(icon).Style(s.Width(21), s.Height(21), s.TextColor(featureTint(idx, st)))
 				}
 			})
 			myui.Spacer().Style(s.Grow(1))
-			myui.Icon(lucide.ArrowUpRight()).Style(
+			icons.View(icons.ArrowUpRight()).Style(
 				s.Width(15),
 				s.Height(15),
 				s.TextColor(func() s.Color {
@@ -348,10 +348,10 @@ func sectionTitleWithHint(st style, title, hint string, count int) {
 }
 
 // sectionTitleIcon is the same heading with a glyph, used for the group sections.
-func sectionTitleIcon(st style, icon *myui.SVG, title, hint string, count int) {
+func sectionTitleIcon(st style, icon *icons.Glyph, title, hint string, count int) {
 	myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(9), s.Padding(4, 0, 0, 0)).Children(func() {
 		myui.Row().Style(s.Width(28), s.Height(28), s.Radius(st.RadiusPill), s.Justify(s.Center), s.Align(s.Center), s.Background(st.BrandSoft)).Children(func() {
-			myui.Icon(icon).Style(s.Width(14), s.Height(14), s.TextColor(st.Brand))
+			icons.View(icon).Style(s.Width(14), s.Height(14), s.TextColor(st.Brand))
 		})
 		myui.Column().Style(s.Grow(1), s.Gap(1)).Children(func() {
 			myui.Text(title).Style(s.FontSize(14), s.FontWeight(700), s.TextColor(st.Text))
@@ -367,7 +367,7 @@ func sectionTitleIcon(st style, icon *myui.SVG, title, hint string, count int) {
 
 // homeEntry is the sidebar's route back to the landing page.
 func (a *App) homeEntry(st style, labelAlphaFn func() float32) {
-	a.railFooterItem(st, "rail-home", lucide.House(), "首页", func() bool {
+	a.railFooterItem(st, "rail-home", icons.House(), "首页", func() bool {
 		return a.showHomeSig.Get() && !a.showSettingsSig.Get()
 	}, labelAlphaFn, func() {
 		a.ShowHome = true

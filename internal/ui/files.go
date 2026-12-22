@@ -8,7 +8,7 @@ import (
 	"github.com/egoist/mygo"
 	mygostyle "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 
 	"github.com/lllll081926i/imageflow-go/internal/batch"
 	"github.com/lllll081926i/imageflow-go/internal/codec"
@@ -125,7 +125,7 @@ func (a *App) fileRow(st style, item *batch.Item, r myui.ListRow) {
 		a.thumbBox(st, item)
 		myui.Column().Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.Gap(1)).Children(func() {
 			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.MinWidth(0), mygostyle.Gap(5), mygostyle.Align(mygostyle.Center)).Children(func() {
-				myui.Text(item.Name).Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.FontSize(12.5), mygostyle.FontWeight(500), mygostyle.TextColor(st.Text), mygostyle.SingleLine(true)).Tooltip(item.Path)
+				myui.Text(item.Name).Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.FontSize(12.5), mygostyle.FontWeight(500), mygostyle.TextColor(st.Text), mygostyle.SingleLine(true)).Tooltip(item.Path).TooltipFollowsPointer()
 				if item.Format != "" {
 					myui.Row().Style(mygostyle.NoShrink(true), mygostyle.Padding(1, 4, 1, 4), mygostyle.Radius(4), mygostyle.Background(st.Recessed)).Children(func() {
 						myui.Text(item.Format).Style(mygostyle.FontSize(9), mygostyle.FontWeight(600), mygostyle.TextColor(st.TextDim), mygostyle.NoWrap(true))
@@ -155,7 +155,7 @@ func (a *App) fileRow(st style, item *batch.Item, r myui.ListRow) {
 						mygostyle.TextColor(tint),
 						mygostyle.SingleLine(true),
 						mygostyle.NoWrap(true),
-					).Tooltip(item.Message)
+					).Tooltip(item.Message).TooltipFollowsPointer()
 				}
 			})
 		}
@@ -168,6 +168,71 @@ func (a *App) selectBrowserPreview(path string) {
 	a.previewMu.Lock()
 	a.previewFocusPending = false
 	a.previewMu.Unlock()
+}
+
+// browserInputRows returns the rows shown in the file browser after applying the
+// queue status filter (0 全部, 1 失败/取消, 2 已完成/跳过, 3 未处理). Batch runs
+// still operate on the full session, not just the filtered view.
+func (a *App) browserInputRows() []batch.Item {
+	items := a.visibleInputRows()
+	filter := 0
+	if a.fileFilterSig != nil {
+		filter = a.fileFilterSig.Get()
+	} else {
+		filter = a.fileFilter
+	}
+	if filter == 0 {
+		return items
+	}
+	out := make([]batch.Item, 0, len(items))
+	for _, item := range items {
+		switch filter {
+		case 1:
+			if item.Status == "failed" || item.Status == "cancelled" {
+				out = append(out, item)
+			}
+		case 2:
+			if item.Status == "ok" || item.Status == "skipped" {
+				out = append(out, item)
+			}
+		case 3:
+			if item.Status == "" {
+				out = append(out, item)
+			}
+		}
+	}
+	return out
+}
+
+func (a *App) failedInputCount() int {
+	count := 0
+	for _, item := range a.visibleInputRows() {
+		if item.Status == "failed" || item.Status == "cancelled" {
+			count++
+		}
+	}
+	return count
+}
+
+// retryFailed starts the current tool again, restricted to failed/cancelled rows.
+func (a *App) retryFailed() {
+	if a.IsRunning() || a.IsImporting() {
+		return
+	}
+	tool := a.ActiveTool()
+	if tool == nil || !toolSupportsSingleExport(tool) {
+		a.SetStatus("当前工具不支持仅重试失败项")
+		return
+	}
+	if a.failedInputCount() == 0 {
+		a.SetStatus("没有需要重试的失败项")
+		return
+	}
+	a.mu.Lock()
+	a.singleItemPath = ""
+	a.retryFailedOnly = true
+	a.mu.Unlock()
+	a.Start()
 }
 
 func (a *App) fileBrowser(st style, _ []batch.Item) {
@@ -190,7 +255,8 @@ func (a *App) fileBrowserGrid(st style, layout int) {
 	rowsSource := func() []batch.Item {
 		_ = a.itemsRevSig.Get()
 		_ = a.activeSig.Get()
-		return a.visibleInputRows()
+		_ = a.fileFilterSig.Get()
+		return a.browserInputRows()
 	}
 	grid := myui.GridView(
 		rowsSource,
@@ -212,7 +278,7 @@ func (a *App) fileBrowserGrid(st style, layout int) {
 		Select(a.previewPathSig).
 		ItemLabel(func(item batch.Item) string { return item.Name }).
 		Reorder(func(moving []int, to int) {
-			if !a.IsRunning() && !a.IsImporting() {
+			if !a.IsRunning() && !a.IsImporting() && a.fileFilter == 0 {
 				a.reorderInputs(a.visibleInputRows(), moving, to)
 			}
 		}).
@@ -247,7 +313,7 @@ func (a *App) fileBrowserGrid(st style, layout int) {
 		}
 		a.previewMu.Unlock()
 		if reveal {
-			rows := a.visibleInputRows()
+			rows := a.browserInputRows()
 			for i, row := range rows {
 				if row.Path == selected {
 					grid.ScrollTo(i, mygostyle.Center)
@@ -292,7 +358,7 @@ func (a *App) fileTile(st style, layout int, item *batch.Item, r myui.ListRow) {
 	}
 	if layout == 2 {
 		tile := myui.Row().Style(append(baseAttrs, mygostyle.Padding(3, 5, 3, 4), mygostyle.Gap(6), mygostyle.Align(mygostyle.Center))...).
-			Label("预览 " + item.Name).Tooltip(item.Path).
+			Label("预览 " + item.Name).Tooltip(item.Path).TooltipFollowsPointer().
 			OnClick(func() { a.selectBrowserPreview(item.Path) })
 		tile.Children(func() {
 			a.thumbBoxSize(st, item, 32)
@@ -308,7 +374,7 @@ func (a *App) fileTile(st style, layout int, item *batch.Item, r myui.ListRow) {
 	}
 
 	tile := myui.Column().Style(append(baseAttrs, mygostyle.Padding(4), mygostyle.Gap(3))...).
-		Label("预览 " + item.Name).Tooltip(item.Path).
+		Label("预览 " + item.Name).Tooltip(item.Path).TooltipFollowsPointer().
 		OnClick(func() { a.selectBrowserPreview(item.Path) })
 	tile.Children(func() {
 		myui.Box().Style(
@@ -323,7 +389,7 @@ func (a *App) fileTile(st style, layout int, item *batch.Item, r myui.ListRow) {
 				myui.Image(bitmap).Fit(myui.Contain).Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill))
 			} else {
 				myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center)).Children(func() {
-					myui.Icon(lucide.FileImage()).Style(mygostyle.Width(17), mygostyle.Height(17), mygostyle.TextColor(st.TextDim))
+					icons.View(icons.FileImage()).Style(mygostyle.Width(17), mygostyle.Height(17), mygostyle.TextColor(st.TextDim))
 				})
 			}
 		})
@@ -393,7 +459,7 @@ func (a *App) thumbBoxSize(st style, item *batch.Item, size float32) {
 			myui.Image(bitmap).Fit(myui.Contain).Style(mygostyle.Width(size), mygostyle.Height(size))
 			return
 		}
-		myui.Icon(lucide.FileImage()).Style(mygostyle.Width(size*0.36), mygostyle.Height(size*0.36), mygostyle.TextColor(st.TextDim))
+		icons.View(icons.FileImage()).Style(mygostyle.Width(size*0.36), mygostyle.Height(size*0.36), mygostyle.TextColor(st.TextDim))
 	})
 }
 
@@ -426,7 +492,7 @@ func (a *App) fileRemoveActionSize(st style, item *batch.Item, boxSize, iconSize
 		Disabled(func() bool { return a.runningSig.Get() || a.importingSig.Get() }).
 		OnClick(func() { a.removeByPath(item.Path) }).
 		Children(func() {
-			myui.Icon(lucide.X()).Style(mygostyle.Width(iconSize), mygostyle.Height(iconSize))
+			icons.View(icons.X()).Style(mygostyle.Width(iconSize), mygostyle.Height(iconSize))
 		})
 }
 
@@ -695,21 +761,34 @@ func (a *App) pickOutputDirectory() {
 	}()
 }
 
+// clearRunIntent drops one-shot Start options when a run cannot be claimed, so
+// a blocked retry or single-export never leaks into the next ordinary run.
+func (a *App) clearRunIntent() {
+	a.mu.Lock()
+	a.singleItemPath = ""
+	a.retryFailedOnly = false
+	a.mu.Unlock()
+}
+
 // Start runs the active tool over every row.
 func (a *App) Start() {
 	if a.cacheCleaning.Load() {
+		a.clearRunIntent()
 		a.SetStatus("正在清理缓存，请稍后开始处理")
 		return
 	}
 	if a.IsImporting() {
+		a.clearRunIntent()
 		a.SetStatus("正在导入图片，请等待导入完成")
 		return
 	}
 	tool := a.ActiveTool()
 	if tool == nil {
+		a.clearRunIntent()
 		return
 	}
 	if a.Session.Len() == 0 && !toolRunsWithoutList(tool) {
+		a.clearRunIntent()
 		a.SetStatus("先添加图片")
 		return
 	}
@@ -720,6 +799,7 @@ func (a *App) Start() {
 	a.mu.Lock()
 	if a.Running {
 		a.mu.Unlock()
+		a.clearRunIntent()
 		return
 	}
 	a.Running = true
@@ -744,6 +824,7 @@ func (a *App) StartSingle() {
 		return
 	}
 	a.mu.Lock()
+	a.retryFailedOnly = false
 	a.singleItemPath = path
 	a.mu.Unlock()
 	a.Start()

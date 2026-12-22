@@ -63,6 +63,9 @@ var (
 	fontIndexOnce sync.Once
 	fontIndex     map[string]string // lower-case base name -> absolute path
 
+	extraFontsMu sync.RWMutex
+	extraFonts   []FontChoice // 用户导入的字体文件，标签为文件名去扩展名
+
 	faceCacheMu sync.Mutex
 	sfntCache   = map[string]*sfnt.Font{}
 	faceCache   = map[faceKey]*fontHolder{}
@@ -105,6 +108,47 @@ func buildFontIndex() {
 	}
 }
 
+// SetExtraFontFiles registers user-imported font files so every text tool can
+// pick them alongside system fonts. Missing or unparsable files are ignored.
+func SetExtraFontFiles(paths []string) {
+	var list []FontChoice
+	seen := map[string]bool{}
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		ext := strings.ToLower(filepath.Ext(p))
+		if ext != ".ttf" && ext != ".ttc" && ext != ".otf" && ext != ".otc" {
+			continue
+		}
+		if info, err := os.Stat(p); err != nil || info.IsDir() {
+			continue
+		}
+		label := strings.TrimSuffix(filepath.Base(p), filepath.Ext(p))
+		if label == "" || seen[strings.ToLower(label)] {
+			continue
+		}
+		if _, err := loadSFNT(p); err != nil {
+			continue
+		}
+		seen[strings.ToLower(label)] = true
+		list = append(list, FontChoice{Label: label, File: p})
+	}
+	extraFontsMu.Lock()
+	extraFonts = list
+	extraFontsMu.Unlock()
+}
+
+func extraFontChoices() []FontChoice {
+	extraFontsMu.RLock()
+	defer extraFontsMu.RUnlock()
+	return append([]FontChoice(nil), extraFonts...)
+}
+
 // AvailableFonts lists the families this machine actually has.
 func AvailableFonts() []string {
 	fontIndexOnce.Do(buildFontIndex)
@@ -120,6 +164,12 @@ func AvailableFonts() []string {
 		}
 		seen[c.Label] = true
 		out = append(out, c.Label)
+	}
+	for _, c := range extraFontChoices() {
+		if !seen[c.Label] {
+			seen[c.Label] = true
+			out = append(out, c.Label)
+		}
 	}
 	if len(out) == 0 {
 		out = append(out, "系统默认")
@@ -147,6 +197,11 @@ func PreferredFont() string {
 func resolveFontPath(label string, bold bool) (string, error) {
 	fontIndexOnce.Do(buildFontIndex)
 	want := strings.TrimSpace(label)
+	for _, c := range extraFontChoices() {
+		if strings.EqualFold(c.Label, want) {
+			return c.File, nil
+		}
+	}
 	for _, c := range fontCandidates {
 		if !strings.EqualFold(c.Label, want) {
 			continue

@@ -41,6 +41,9 @@ type Settings struct {
 	AIModelMirror           string           `json:"ai_model_mirror"`
 	AIModelProxyMode        string           `json:"ai_model_proxy_mode"`
 	AIModelProxyURL         string           `json:"ai_model_proxy_url"`
+	// CustomFonts are user-imported font files (.ttf/.otf/.ttc) usable by every
+	// text-rendering tool in addition to system fonts.
+	CustomFonts []string `json:"custom_fonts,omitempty"`
 	// RailOrder is the sidebar's row order as legacy tool indexes: position →
 	// index into the v3.1.0 tool list. It is read only to migrate a file written
 	// before stable identifiers existed; RailOrderIDs is what the app writes.

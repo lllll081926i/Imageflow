@@ -7,7 +7,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 
 	"github.com/lllll081926i/imageflow-go/internal/engine"
 )
@@ -68,19 +68,24 @@ func (t *AnalysisTool) PreviewPanel(a *App) {
 
 	// Auto-analyze when the user selects an image from the file queue.
 	myui.Watch(func() string { return a.previewPathSig.Get() }, func(_, path string) {
-		if path != "" && path != t.path && !t.busy {
+		if a.ActiveTool() == t && path != "" && path != t.path && !t.busy {
 			t.analyse(a, path)
 		}
 	})
 	myui.Watch(func() uint64 { return t.changed() + uint64(a.panelRev()) }, func(_, _ uint64) {
 		t.canvas.handle.Repaint()
 	})
-	// Trigger initial analysis if queue already has a selected image.
-	if t.path == "" && !t.busy {
+	// Trigger initial analysis after the page has actually presented a frame in
+	// the active window. Doing it during view build started background work even
+	// for stale windows rebuilt during synchronization.
+	myui.AfterFrame(func() {
+		if a.ActiveTool() != t || t.path != "" || t.busy {
+			return
+		}
 		if path := a.selectedPreviewPath(); path != "" {
 			t.analyse(a, path)
 		}
-	}
+	})
 
 	box := myui.Column().Style(
 		s.Width(s.Fill),
@@ -98,18 +103,18 @@ func (t *AnalysisTool) PreviewPanel(a *App) {
 
 	box.Children(func() {
 		myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-			myui.Icon(lucide.Pipette()).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(st.TextDim))
+			icons.View(icons.Pipette()).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(st.TextDim))
 			myui.Text("取色").Style(s.FontSize(11), s.FontWeight(500), s.TextColor(st.TextSub), s.NoWrap(true))
 			myui.Spacer().Style(s.Grow(1))
 			myui.Dynamic(func() {
 				_ = t.canvas.rev.Get()
 				_ = t.changed()
 				_ = a.panelRev()
-				previewToolChip(st, "过曝", lucide.Sun(), t.canvas.showOver, "高亮显示纯白过曝区域", func() {
+				previewToolChip(st, "过曝", icons.Sun(), t.canvas.showOver, "高亮显示纯白过曝区域", func() {
 					t.canvas.showOver = !t.canvas.showOver
 					bump()
 				})
-				previewToolChip(st, "纯黑", lucide.Moon(), t.canvas.showUnder, "高亮显示纯黑欠曝区域", func() {
+				previewToolChip(st, "纯黑", icons.Moon(), t.canvas.showUnder, "高亮显示纯黑欠曝区域", func() {
 					t.canvas.showUnder = !t.canvas.showUnder
 					bump()
 				})

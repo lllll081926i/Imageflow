@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"math"
@@ -27,10 +28,19 @@ type ResizeRequest struct {
 	NoUpscale    bool    `json:"no_upscale,omitempty"`
 	// Filter selects the resampling kernel: "" / "lanczos", "catmullrom", "linear", "nearest".
 	Filter string `json:"filter,omitempty"`
+	// Context cancels a job in flight; nil means no cancellation.
+	Context context.Context `json:"-"`
 }
 
 // Resize scales one image by percent, long edge or short edge.
 func Resize(req ResizeRequest) Result {
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if strings.TrimSpace(req.InputPath) == "" || strings.TrimSpace(req.OutputPath) == "" {
 		return Fail("BAD_INPUT", "缺少输入或输出路径")
 	}
@@ -43,8 +53,11 @@ func Resize(req ResizeRequest) Result {
 	}
 	target := ensureExtension(req.OutputPath, format)
 
-	opened, err := codec.Open(req.InputPath)
+	opened, err := codec.OpenContext(ctx, req.InputPath)
 	if err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("READ_FAILED", err.Error())
 	}
 	img := opened.Image
@@ -69,6 +82,9 @@ func Resize(req ResizeRequest) Result {
 	if err != nil {
 		return Fail("OUTPUT_TOO_LARGE", err.Error())
 	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if err := output.CheckImage(resized); err != nil {
 		return Fail("OUTPUT_TOO_LARGE", err.Error())
 	}
@@ -76,7 +92,10 @@ func Resize(req ResizeRequest) Result {
 	if quality <= 0 {
 		quality = 95
 	}
-	if err := codec.Save(resized, target, codec.SaveOptions{Quality: quality, MetadataSource: req.InputPath}); err != nil {
+	if err := codec.SaveContext(ctx, resized, target, codec.SaveOptions{Quality: quality, MetadataSource: req.InputPath}); err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("WRITE_FAILED", err.Error())
 	}
 	out := OK()
@@ -88,12 +107,13 @@ func Resize(req ResizeRequest) Result {
 
 // GridRequest cuts one image into a square grid.
 type GridRequest struct {
-	InputPath    string `json:"input_path"`
-	OutputDir    string `json:"output_dir"`
-	GridSize     int    `json:"grid_size"`
-	OutputFormat string `json:"output_format"`
-	Quality      int    `json:"quality"`
-	BaseName     string `json:"base_name"`
+	InputPath    string          `json:"input_path"`
+	OutputDir    string          `json:"output_dir"`
+	GridSize     int             `json:"grid_size"`
+	OutputFormat string          `json:"output_format"`
+	Quality      int             `json:"quality"`
+	BaseName     string          `json:"base_name"`
+	Context      context.Context `json:"-"`
 }
 
 // CutGrid splits one image into gridSize x gridSize cells.
@@ -112,24 +132,32 @@ func CutGrid(req GridRequest) Result {
 	if format == "" {
 		format = "png"
 	}
-	opened, err := codec.Open(req.InputPath)
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
+	opened, err := codec.OpenContext(ctx, req.InputPath)
 	if err != nil {
 		return Fail("READ_FAILED", err.Error())
 	}
 	img := opened.Image
-	return cutCells(img, req.OutputDir, req.BaseName, size, size, format, req.Quality, "grid", req.InputPath)
+	return cutCells(ctx, img, req.OutputDir, req.BaseName, size, size, format, req.Quality, "grid", req.InputPath)
 }
 
 // SplitRequest cuts one image into an arbitrary rows x cols grid.
 type SplitRequest struct {
-	InputPath    string `json:"input_path"`
-	OutputDir    string `json:"output_dir"`
-	Rows         int    `json:"rows"`
-	Cols         int    `json:"cols"`
-	Mode         string `json:"mode"`
-	OutputFormat string `json:"output_format"`
-	Quality      int    `json:"quality"`
-	BaseName     string `json:"base_name"`
+	InputPath    string          `json:"input_path"`
+	OutputDir    string          `json:"output_dir"`
+	Rows         int             `json:"rows"`
+	Cols         int             `json:"cols"`
+	Mode         string          `json:"mode"`
+	OutputFormat string          `json:"output_format"`
+	Quality      int             `json:"quality"`
+	BaseName     string          `json:"base_name"`
+	Context      context.Context `json:"-"`
 }
 
 // Split cuts one image into rows x cols pieces.
@@ -151,7 +179,14 @@ func Split(req SplitRequest) Result {
 	if format == "" {
 		format = "png"
 	}
-	opened, err := codec.Open(req.InputPath)
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
+	opened, err := codec.OpenContext(ctx, req.InputPath)
 	if err != nil {
 		return Fail("READ_FAILED", err.Error())
 	}
@@ -159,7 +194,7 @@ func Split(req SplitRequest) Result {
 	if strings.EqualFold(req.Mode, "square") {
 		img = centerSquare(img)
 	}
-	return cutCells(img, req.OutputDir, req.BaseName, cols, rows, format, req.Quality, "split", req.InputPath)
+	return cutCells(ctx, img, req.OutputDir, req.BaseName, cols, rows, format, req.Quality, "split", req.InputPath)
 }
 
 func centerSquare(img image.Image) image.Image {
@@ -170,7 +205,10 @@ func centerSquare(img image.Image) image.Image {
 	return imaging.Crop(img, image.Rect(x0, y0, x0+side, y0+side))
 }
 
-func cutCells(img image.Image, dir, baseName string, cols, rows int, format string, quality int, kind string, source ...string) Result {
+func cutCells(ctx context.Context, img image.Image, dir, baseName string, cols, rows int, format string, quality int, kind string, source ...string) Result {
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	metadataSource := ""
 	if len(source) > 0 {
 		metadataSource = source[0]
@@ -231,11 +269,18 @@ func cutCells(img image.Image, dir, baseName string, cols, rows int, format stri
 					mu.Unlock()
 					return
 				}
+				if contextDone(ctx) {
+					if firstErr == nil {
+						firstErr = ctx.Err()
+					}
+					mu.Unlock()
+					return
+				}
 				j := jobs[nextIdx]
 				nextIdx++
 				mu.Unlock()
 				cell := imaging.Crop(img, j.rect)
-				if err := codec.Save(cell, j.target, codec.SaveOptions{Quality: qualityValue, MetadataSource: metadataSource}); err != nil {
+				if err := codec.SaveContext(ctx, cell, j.target, codec.SaveOptions{Quality: qualityValue, MetadataSource: metadataSource}); err != nil {
 					mu.Lock()
 					if firstErr == nil {
 						firstErr = err
@@ -247,6 +292,9 @@ func cutCells(img image.Image, dir, baseName string, cols, rows int, format stri
 		}()
 	}
 	wg.Wait()
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if firstErr != nil {
 		return Fail("WRITE_FAILED", firstErr.Error())
 	}

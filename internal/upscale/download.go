@@ -2,6 +2,7 @@ package upscale
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 
 	"github.com/lllll081926i/imageflow-go/internal/netdl"
@@ -28,6 +29,16 @@ func downloadClient(options DownloadOptions) (*http.Client, error) {
 
 func DownloadableModels() []Model {
 	return UpscaylModels()
+}
+
+// ProbeURL resolves one pinned model resource address for the configured
+// download source, so connection tests exercise the same URL shape as downloads.
+func ProbeURL(options DownloadOptions) (string, error) {
+	models := UpscaylModels()
+	if len(models) == 0 {
+		return "", fmt.Errorf("没有可用的模型资源")
+	}
+	return resourceURL("models/"+models[0].ParamFile, options)
 }
 
 func DownloadModel(ctx context.Context, root, name string, options DownloadOptions, progress func(int64, int64)) (Model, error) {

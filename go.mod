@@ -7,8 +7,8 @@ tool github.com/egoist/mygo/cmd/mygo
 require (
 	github.com/boolean-maybe/go-resvg v0.0.2
 	github.com/disintegration/imaging v1.6.2
-	github.com/ebitengine/purego v0.11.1
-	github.com/egoist/mygo v1.0.0-beta.11
+	github.com/ebitengine/purego v0.11.3
+	github.com/egoist/mygo v1.0.0-beta.14
 	github.com/gen2brain/avif v0.6.0
 	github.com/gen2brain/demux v0.1.2
 	github.com/gen2brain/h264 v0.1.3
@@ -16,7 +16,6 @@ require (
 	github.com/gen2brain/jpegli v0.4.2
 	github.com/gen2brain/webp v0.6.4
 	github.com/kettek/apng v0.0.0-20250827064933-2bb5f5fcf253
-	github.com/lobehub/lobe-mygo v0.0.0-20261108200421-40d9ea87a3c0
 	github.com/pdfcpu/pdfcpu v0.16.4
 	github.com/rwcarlsen/goexif v0.0.0-20190401172101-9e8deecbddbd
 	github.com/sergeymakinen/go-ico v1.0.0

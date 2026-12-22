@@ -6,7 +6,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 
 	"github.com/lllll081926i/imageflow-go/internal/engine"
 	"github.com/lllll081926i/imageflow-go/internal/history"
@@ -176,14 +176,14 @@ func (t *CollageStudioTool) PreviewPanel(a *App) {
 
 	box.Children(func() {
 		myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-			myui.Icon(lucide.Layers()).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(st.TextDim))
+			icons.View(icons.Layers()).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(st.TextDim))
 			myui.Text("画布").Style(s.FontSize(11), s.FontWeight(500), s.TextColor(st.TextSub), s.NoWrap(true))
 			myui.Spacer().Style(s.Grow(1))
 			myui.Dynamic(func() {
 				_ = t.canvas.histRev.Get()
 				_ = a.panelRev()
 				if t.canvas.steps != nil && t.canvas.steps.CanUndo() {
-					previewToolChip(st, "撤销", lucide.Undo2(), false, "撤销 (Ctrl+Z)", func() {
+					previewToolChip(st, "撤销", icons.Undo2(), false, "撤销 (Ctrl+Z)", func() {
 						if prev, ok := t.canvas.steps.Undo(); ok {
 							t.applyStudioSnapshot(prev)
 							a.syncPanelControls()
@@ -193,7 +193,7 @@ func (t *CollageStudioTool) PreviewPanel(a *App) {
 					})
 				}
 				if t.canvas.steps != nil && t.canvas.steps.CanRedo() {
-					previewToolChip(st, "重做", lucide.Redo2(), false, "重做 (Ctrl+Shift+Z)", func() {
+					previewToolChip(st, "重做", icons.Redo2(), false, "重做 (Ctrl+Shift+Z)", func() {
 						if next, ok := t.canvas.steps.Redo(); ok {
 							t.applyStudioSnapshot(next)
 							a.syncPanelControls()
@@ -204,7 +204,7 @@ func (t *CollageStudioTool) PreviewPanel(a *App) {
 				}
 				cb := myui.Current().Clipboard()
 				if t.preview != nil {
-					previewToolChip(st, "复制", lucide.ClipboardCopy(), false, "复制画布 (Ctrl+C)", func() {
+					previewToolChip(st, "复制", icons.ClipboardCopy(), false, "复制画布 (Ctrl+C)", func() {
 						a.copyImageToClipboard(t.preview, cb)
 					})
 				}

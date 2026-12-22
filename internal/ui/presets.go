@@ -9,7 +9,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 
 	"github.com/lllll081926i/imageflow-go/internal/engine"
 	"github.com/lllll081926i/imageflow-go/internal/settings"
@@ -227,7 +227,7 @@ func (st *toolStateStore) renderHeaderActions(a *App, theme style, tool Tool, op
 		openSig.Set(!openSig.Peek())
 	})
 	presetBtn.Children(func() {
-		myui.Icon(lucide.Bookmark()).Style(
+		icons.View(icons.Bookmark()).Style(
 			s.Width(13), s.Height(13),
 			s.TextColor(func() s.Color {
 				if openSig.Get() {
@@ -251,7 +251,7 @@ func (st *toolStateStore) renderHeaderActions(a *App, theme style, tool Tool, op
 		a.SetStatus("已恢复默认参数")
 	})
 	resetBtn.Children(func() {
-		myui.Icon(lucide.RotateCcw()).Style(
+		icons.View(icons.RotateCcw()).Style(
 			s.Width(13), s.Height(13), s.TextColor(theme.TextSub),
 			motionAttr(s.Of(
 				myui.Animate(&myui.Transition{Animation: elasticSpring, Pose: true}),
@@ -280,7 +280,7 @@ func (st *toolStateStore) renderPresetBar(a *App, theme style, tool Tool, openSi
 					myui.TextInput(nameSig).Placeholder("输入预设名…").Label("预设名称").
 						Style(s.Grow(1), s.MinWidth(0), s.Height(30), s.Padding(0, 8, 0, 8), s.Radius(theme.RadiusPill), s.FontSize(12), fieldStyleAttr(theme, false)).
 						FocusRing(false)
-					compactGhostButton(theme, "保存", lucide.Bookmark(), func() {
+					compactGhostButton(theme, "保存", icons.Bookmark(), func() {
 						if st.savePreset(a, tool, nameSig.Peek()) {
 							nameSig.Set("")
 						}
@@ -331,7 +331,7 @@ func (st *toolStateStore) renderPresetBar(a *App, theme style, tool Tool, openSi
 									st.deletePreset(a, tool.ID(), entry.Name)
 								})
 								delBtn.Children(func() {
-									myui.Icon(lucide.X()).Style(s.Width(10), s.Height(10), s.TextColor(theme.TextDim))
+									icons.View(icons.X()).Style(s.Width(10), s.Height(10), s.TextColor(theme.TextDim))
 								})
 							})
 						}

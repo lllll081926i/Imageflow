@@ -16,7 +16,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 
 	"github.com/lllll081926i/imageflow-go/internal/batch"
 	"github.com/lllll081926i/imageflow-go/internal/cutout"
@@ -91,9 +91,9 @@ type cutoutPreviewResult struct {
 	height   int
 }
 
-func (t *CutoutTool) ID() string      { return ToolCutout }
-func (t *CutoutTool) Name() string    { return "智能抠图" }
-func (t *CutoutTool) Icon() *myui.SVG { return lucide.Scissors() }
+func (t *CutoutTool) ID() string         { return ToolCutout }
+func (t *CutoutTool) Name() string       { return "智能抠图" }
+func (t *CutoutTool) Icon() *icons.Glyph { return icons.Scissors() }
 
 func (t *CutoutTool) ensure() {
 	if t.model == "" {
@@ -366,7 +366,7 @@ func (t *CutoutTool) statusCard(a *App, st style, spec cutout.Spec) {
 	}
 
 	myui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-		a.ghostButton(st, "一键下载", lucide.Download(), func() { t.download("", a, spec) })
+		a.ghostButton(st, "一键下载", icons.Download(), func() { t.download("", a, spec) })
 	})
 }
 

@@ -4,7 +4,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -19,17 +21,21 @@ import (
 )
 
 type report struct {
-	Tool    string          `json:"tool"`
-	Results []engine.Result `json:"results"`
-	OK      int             `json:"ok"`
-	Failed  int             `json:"failed"`
+	Tool    string               `json:"tool"`
+	Results []engine.Result      `json:"results"`
+	Dedupe  *engine.DedupeReport `json:"dedupe,omitempty"`
+	OK      int                  `json:"ok"`
+	Failed  int                  `json:"failed"`
 }
 
 var toolNames = []string{
 	"convert", "resize", "grid", "layout", "stitch",
 	"watermark", "palette", "pdf", "gif", "richtext",
-	"compress", "collage",
+	"compress", "collage", "pipeline", "metadata", "dedupe",
 }
+
+// errSkipConflict signals that a target exists and the conflict strategy is skip.
+var errSkipConflict = errors.New("目标文件已存在，已按设置跳过")
 
 func validTool(name string) bool {
 	for _, n := range toolNames {
@@ -41,30 +47,56 @@ func validTool(name string) bool {
 }
 
 func main() {
-	tool := flag.String("tool", "convert", "convert|compress|resize|grid|layout|collage|stitch|watermark|palette|pdf|gif|richtext")
+	tool := flag.String("tool", "convert", "convert|compress|resize|grid|layout|collage|stitch|watermark|palette|pdf|gif|richtext|pipeline|metadata|dedupe")
 	outDir := flag.String("out", "", "output directory (default: a temp dir)")
 	format := flag.String("format", "png", "output format for convert/resize/grid/layout/collage")
 	quality := flag.Int("quality", 90, "quality for lossy formats")
 	lossless := flag.Bool("lossless", false, "无损压缩（仅 PNG / WebP 输出）")
+	targetKB := flag.Int("target-kb", 0, "目标体积上限（KB，0 不限；压缩工具使用）")
+	conflict := flag.String("conflict", "rename", "同名冲突策略：rename|skip|overwrite")
+	concurrency := flag.Int("concurrency", min(max(runtime.NumCPU(), 1), 64), "并发任务数（1-64）")
 	grid := flag.Int("grid", 3, "grid size for the grid cutter")
 	rows := flag.Int("rows", 2, "rows for the layout tool")
-	cols := flag.Int("cols", 2, "cols for the layout tool")
+	cols := flag.Int("cols", 2, "columns for the layout tool")
 	preset := flag.String("preset", "", "collage template id (3-t1b2); empty takes the first one matching the input count")
 	aspect := flag.String("aspect", "1:1", "collage canvas ratio, e.g. 16:9 or 210:297")
 	longEdge := flag.Int("long-edge", 1600, "collage canvas long edge in pixels")
-	gap := flag.Int("gap", 0, "collage gap between cells in pixels (0 = seamless)")
-	margin := flag.Int("margin", 0, "collage margin around the canvas in pixels")
+	gap := flag.Int("gap", 0, "collage/stitch gap in pixels (0 = seamless)")
+	margin := flag.Int("margin", 0, "collage or PDF margin in pixels/points")
 	radius := flag.Int("radius", 0, "collage cell corner radius in pixels (0 = seamless)")
 	seam := flag.Bool("seam", false, "collage with a visible seam: sets -gap 10 and -radius 8 unless given")
-	background := flag.String("background", "#FFFFFF", "collage background colour")
+	background := flag.String("background", "#FFFFFF", "collage/stitch/PDF background colour")
 	watermark := flag.String("watermark", "", "collage tiled watermark text")
 	text := flag.String("text", "ImageFlow", "watermark or rich-text heading")
 	theme := flag.String("theme", "", "rich-text theme: \"\", dark, sepia or ocean")
 	image := flag.String("image", "", "rich-text image block path")
-	action := flag.String("action", "probe", "GIF action: probe|reverse|change_speed|compress|resize|export_frames")
+	action := flag.String("action", "probe", "GIF action: probe|reverse|boomerang|change_speed|compress|resize|video|export_frames")
 	speed := flag.Float64("speed", 1.5, "speed factor for the change_speed GIF action")
 	frameStart := flag.Int("frame-start", 0, "first frame to export (0-based)")
 	frameEnd := flag.Int("frame-end", 0, "frame to stop exporting at (0 = all)")
+	sourceFPS := flag.Int("source-fps", 12, "fps sampled from video for the video GIF action")
+	videoMaxSide := flag.Int("video-max-side", 360, "longest side of the video GIF output in pixels")
+	startSec := flag.Float64("start-sec", 0, "clip start in seconds for the video GIF action")
+	endSec := flag.Float64("end-sec", 0, "clip end in seconds for the video GIF action (0 = end)")
+	resizeMode := flag.String("resize-mode", "long_edge", "resize mode: percent|long_edge|short_edge|width|height")
+	resizeValue := flag.Float64("resize-value", 640, "resize value for percent/long_edge/short_edge")
+	width := flag.Int("width", 0, "target width for resize width mode (overrides -resize-value)")
+	height := flag.Int("height", 0, "target height for resize height mode (overrides -resize-value)")
+	noUpscale := flag.Bool("no-upscale", false, "resize: never upscale")
+	resample := flag.String("resample", "lanczos", "resize filter: lanczos|catmullrom|linear|nearest")
+	layoutMode := flag.String("layout-mode", "cover", "layout mode: cover|square")
+	stitchDirection := flag.String("stitch-direction", "vertical", "stitch direction: vertical|horizontal")
+	smartOverlap := flag.Bool("smart-overlap", false, "stitch: remove overlapping content automatically")
+	trimHeader := flag.Int("trim-header", 0, "stitch: remove fixed header pixels from the top")
+	trimFooter := flag.Int("trim-footer", 0, "stitch: remove fixed footer pixels from the bottom")
+	pdfLayout := flag.String("pdf-layout", "2x2", "PDF layout: single|2|2x2|3x3|4x4|custom")
+	pageSize := flag.String("page-size", "A4", "PDF page size: A4|A3|A5|Letter|Legal|B5|B4|Tabloid|自适应")
+	landscape := flag.Bool("landscape", false, "PDF landscape orientation")
+	author := flag.String("author", "", "PDF author")
+	password := flag.String("password", "", "PDF open password")
+	pageNumbers := flag.Bool("page-numbers", false, "PDF page numbers")
+	recipe := flag.String("recipe", "ecommerce", "pipeline recipe: ecommerce|blog|social_shot|privacy_share")
+	dedupeThreshold := flag.Int("threshold", 6, "dedupe max dHash hamming distance (0-20)")
 	jsonOut := flag.Bool("json", false, "print the report as JSON")
 	flag.Parse()
 	if *tool == "compress" {
@@ -128,20 +160,55 @@ func main() {
 	}
 
 	rep := report{Tool: *tool}
+	if *concurrency < 1 || *concurrency > 64 {
+		fmt.Fprintln(os.Stderr, "-concurrency 必须在 1–64 之间")
+		os.Exit(2)
+	}
+	strategy := strings.ToLower(strings.TrimSpace(*conflict))
+	switch strategy {
+	case "rename", "skip", "overwrite":
+	default:
+		fmt.Fprintln(os.Stderr, "-conflict 只能是 rename、skip 或 overwrite")
+		os.Exit(2)
+	}
 	var reservations paths.OutputReservations
 	reserve := func(name string) (string, error) {
-		resolved, _, err := reservations.Reserve(filepath.Join(dir, name), "rename")
-		return resolved, err
+		base := filepath.Join(dir, name)
+		resolved, exists, err := reservations.Reserve(base, strategy)
+		if err != nil {
+			return "", err
+		}
+		if strategy == "skip" && exists {
+			return "", errSkipConflict
+		}
+		return resolved, nil
 	}
 
-	// Stitch, PDF and collage consume the whole list in one pass, so they run once
-	// and the per-file loop must not repeat them.
-	wholeList := *tool == "stitch" || *tool == "pdf" || *tool == "collage"
+	// Stitch, PDF, collage, dedupe and pipeline? Pipeline runs per file; the
+	// whole-list tools consume every input in one pass, so they run once and the
+	// per-file loop must not repeat them.
+	wholeList := *tool == "stitch" || *tool == "pdf" || *tool == "collage" || *tool == "dedupe"
 	if wholeList {
 		var res engine.Result
+		if *tool == "dedupe" {
+			report, err := engine.FindDuplicates(context.Background(), files, *dedupeThreshold)
+			if err != nil {
+				res = engine.Fail("DEDUPE_FAILED", err.Error())
+			} else {
+				rep.Dedupe = &report
+				res = engine.OK()
+				res.Count = report.Duplicates
+				res.Message = fmt.Sprintf("扫描 %d 张，%d 组重复，冗余 %d 张，可回收 %s",
+					report.TotalScanned, len(report.Groups), report.Duplicates, engine.FormatBytes(report.ReclaimBytes))
+			}
+		}
 		switch *tool {
 		case "stitch":
 			target, err := reserve("stitched." + staticExtension(*format))
+			if errors.Is(err, errSkipConflict) {
+				res = engine.Skip(err.Error())
+				break
+			}
 			if err != nil {
 				res = engine.Fail("OUTPUT_PATH", err.Error())
 				break
@@ -149,13 +216,21 @@ func main() {
 			res = engine.Stitch(engine.StitchRequest{
 				InputPaths:   files,
 				OutputPath:   target,
-				Direction:    "vertical",
-				Background:   "#FFFFFF",
+				Direction:    *stitchDirection,
+				Gap:          *gap,
+				Background:   *background,
 				OutputFormat: *format,
 				Quality:      *quality,
+				SmartOverlap: *smartOverlap,
+				TrimHeaderPx: *trimHeader,
+				TrimFooterPx: *trimFooter,
 			})
 		case "pdf":
 			target, err := reserve("document.pdf")
+			if errors.Is(err, errSkipConflict) {
+				res = engine.Skip(err.Error())
+				break
+			}
 			if err != nil {
 				res = engine.Fail("OUTPUT_PATH", err.Error())
 				break
@@ -163,12 +238,23 @@ func main() {
 			res = engine.GeneratePDF(engine.PDFRequest{
 				ImagePaths: files,
 				OutputPath: target,
-				Layout:     "2x2",
-				PageSize:   "A4",
-				Landscape:  false,
+				Layout:     *pdfLayout,
+				CustomRows: int(*rows),
+				CustomCols: int(*cols),
+				PageSize:   *pageSize,
+				Landscape:  *landscape,
 				FitMode:    "contain",
-				Margin:     36,
-				Title:      *text,
+				Margin: func() float64 {
+					if *margin == 0 {
+						return 36
+					}
+					return float64(*margin)
+				}(),
+				Title:       *text,
+				Author:      *author,
+				UserPasswd:  *password,
+				PageNumbers: *pageNumbers,
+				Quality:     *quality,
 			})
 		case "collage":
 			if *seam {
@@ -199,6 +285,24 @@ func main() {
 		for i, in := range files {
 			base := strings.TrimSuffix(filepath.Base(in), filepath.Ext(in))
 			candidate, gifFormat := batchDestination(*tool, *format, *action, in, base)
+			if *tool == "pipeline" {
+				if cfg, ok := pipelineRecipe(*recipe); ok {
+					ext := engine.CompressionFormat(in, cfg.OutputFormat)
+					if ext == "" || ext == "smallest" {
+						ext = "webp"
+					}
+					candidate = base + "_flow." + ext
+				} else {
+					candidate = base + "_flow.png"
+				}
+			}
+			if *tool == "metadata" {
+				ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(in)), ".")
+				if ext == "" {
+					ext = "png"
+				}
+				candidate = base + "_clean." + ext
+			}
 			var target string
 			var reserveErr error
 			if candidate != "" {
@@ -206,6 +310,10 @@ func main() {
 			}
 			idx, inputPath := i, in
 			jobs[i] = func(_ *batch.Cancel) error {
+				if errors.Is(reserveErr, errSkipConflict) {
+					perFileResults[idx] = engine.Skip(reserveErr.Error())
+					return nil
+				}
 				if reserveErr != nil {
 					perFileResults[idx] = engine.Fail("OUTPUT_PATH", reserveErr.Error())
 					return reserveErr
@@ -220,6 +328,7 @@ func main() {
 					res = engine.Compress(engine.CompressRequest{
 						InputPath: inputPath, OutputPath: target,
 						Format: *format, Quality: *quality, Lossless: *lossless,
+						TargetKB: *targetKB, ConflictStrategy: strategy,
 					})
 				case "convert":
 					if engine.OutputExtension(*format) == "" {
@@ -231,11 +340,18 @@ func main() {
 						Format: *format, Quality: *quality,
 					})
 				case "resize":
-					res = engine.Resize(engine.ResizeRequest{
+					req := engine.ResizeRequest{
 						InputPath: inputPath, OutputPath: target,
-						Mode: "long_edge", Value: 640,
+						Mode: *resizeMode, Value: *resizeValue,
 						OutputFormat: *format, Quality: *quality,
-					})
+						NoUpscale: *noUpscale, Filter: *resample,
+					}
+					if *resizeMode == "width" && *width > 0 {
+						req.Value = float64(*width)
+					} else if *resizeMode == "height" && *height > 0 {
+						req.Value = float64(*height)
+					}
+					res = engine.Resize(req)
 				case "grid":
 					res = engine.CutGrid(engine.GridRequest{
 						InputPath: inputPath, OutputDir: target, GridSize: *grid,
@@ -244,7 +360,7 @@ func main() {
 				case "layout":
 					res = engine.Split(engine.SplitRequest{
 						InputPath: inputPath, OutputDir: target, Rows: *rows, Cols: *cols,
-						Mode: "cover", OutputFormat: *format, Quality: *quality, BaseName: base,
+						Mode: *layoutMode, OutputFormat: *format, Quality: *quality, BaseName: base,
 					})
 				case "watermark":
 					res = engine.Watermark(engine.WatermarkRequest{
@@ -263,13 +379,18 @@ func main() {
 					request := engine.GIFRequest{
 						Action: *action, InputPath: inputPath, SpeedFactor: *speed,
 						Quality: *quality, FrameStart: *frameStart, FrameEnd: *frameEnd,
+						SourceFPS: *sourceFPS, Width: *videoMaxSide, Height: *videoMaxSide, MaintainAR: true,
+						StartSec: *startSec, EndSec: *endSec,
 					}
 					if *action == "export_frames" {
 						request.OutputDir = target
 						request.OutputFormat = "png"
-					} else if *action != "probe" {
+					} else if *action != "probe" && *action != "get_frame_count" {
 						request.OutputPath = target
 						request.OutputFormat = gifFormat
+					}
+					if *action != "video" {
+						request.Width, request.Height, request.MaintainAR = 0, 0, false
 					}
 					res = engine.RunGIF(request)
 				case "richtext":
@@ -287,6 +408,18 @@ func main() {
 						Blocks: blocks, OutputPath: target, Width: 800, Padding: 48,
 						FontSize: 18, LineHeight: 1.6, Theme: *theme,
 					})
+				case "pipeline":
+					cfg, ok := pipelineRecipe(*recipe)
+					if !ok {
+						res = engine.Fail("BAD_INPUT", "未知的 pipeline 配方："+*recipe)
+						break
+					}
+					if *targetKB > 0 {
+						cfg.TargetKB = *targetKB
+					}
+					res = engine.RunPipeline(context.Background(), inputPath, target, cfg, idx+1, strategy)
+				case "metadata":
+					res = engine.StripMetadataLosslessContext(context.Background(), inputPath, target)
 				default:
 					fmt.Fprintf(os.Stderr, "tool %q has no per-file job\n", *tool)
 					os.Exit(2)
@@ -295,12 +428,15 @@ func main() {
 				return nil
 			}
 		}
-		batch.Run(jobs, runtime.NumCPU(), nil, nil)
+		batch.Run(jobs, *concurrency, nil, nil)
 		for _, res := range perFileResults {
 			rep.Results = append(rep.Results, res)
-			if res.Success {
+			switch {
+			case res.Success && res.Skipped:
 				rep.OK++
-			} else {
+			case res.Success:
+				rep.OK++
+			default:
 				rep.Failed++
 			}
 		}
@@ -351,6 +487,9 @@ func collageFromFlags(files []string, reserve func(string) (string, error), form
 		}
 	}
 	target, err := reserve("collage_" + id + "." + staticExtension(format))
+	if errors.Is(err, errSkipConflict) {
+		return engine.Skip(err.Error())
+	}
 	if err != nil {
 		return engine.Fail("OUTPUT_PATH", err.Error())
 	}
@@ -402,6 +541,15 @@ func collageSkeleton(count int, presetID string) ([]collage.Rect, string) {
 		}
 	}
 	return best.Cells, best.ID
+}
+
+func pipelineRecipe(name string) (engine.PipelineConfig, bool) {
+	for _, recipe := range engine.BuiltinPipelineRecipes {
+		if recipe.Key == name {
+			return recipe.Config, true
+		}
+	}
+	return engine.PipelineConfig{}, false
 }
 
 func describe(r engine.Result) string {

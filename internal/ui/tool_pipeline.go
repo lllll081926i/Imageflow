@@ -8,7 +8,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 
 	"github.com/lllll081926i/imageflow-go/internal/batch"
 	"github.com/lllll081926i/imageflow-go/internal/engine"
@@ -64,9 +64,9 @@ var (
 	pipelineWinKeys = []string{"", "macos", "macos_dark"}
 )
 
-func (t *PipelineTool) ID() string      { return ToolPipeline }
-func (t *PipelineTool) Name() string    { return "批量工作流" }
-func (t *PipelineTool) Icon() *myui.SVG { return lucide.Workflow() }
+func (t *PipelineTool) ID() string         { return ToolPipeline }
+func (t *PipelineTool) Name() string       { return "批量工作流" }
+func (t *PipelineTool) Icon() *icons.Glyph { return icons.Workflow() }
 
 func (t *PipelineTool) ensure() {
 	if t.initialised {

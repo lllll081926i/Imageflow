@@ -172,6 +172,12 @@ func fitImage(src image.Image, w, h int, mode string, bg color.NRGBA, filter ima
 	return canvas
 }
 
+// cancelResult is the standard cancelled outcome shared by engine entry points.
+func cancelResult() Result { return Fail("CANCELLED", "已取消") }
+
+// contextDone reports whether ctx has been canceled or timed out.
+func contextDone(ctx context.Context) bool { return ctx != nil && ctx.Err() != nil }
+
 func saveResult(ctx context.Context, img image.Image, target string, opts codec.SaveOptions, inPath string) Result {
 	if err := output.CheckImage(img); err != nil {
 		return Fail("OUTPUT_TOO_LARGE", err.Error())

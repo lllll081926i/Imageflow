@@ -151,19 +151,31 @@ func TestPreviewPublishesOnlyCurrentResult(t *testing.T) {
 		}
 	}
 	tool.startPreview(app, request, publish)
-	old := receive()
+	first := receive()
 	if !tool.previewBusy || tool.previewBitmap != nil {
 		t.Fatal("后台直接修改了预览状态")
 	}
-	tool.startPreview(app, request, publish)
-	current := receive()
-	old()
+	// 合成期间的请求排队等待，而不是并发再起一个任务：拖动每一帧都重算会浪费
+	// CPU 并制造内存抖动。排队只保留最新请求。
+	newest := request
+	newest.LongEdge = 64
+	tool.startPreview(app, newest, publish)
+	select {
+	case <-queue:
+		t.Fatal("前一次合成未结束时不应发布第二个预览")
+	default:
+	}
+	first()
 	if !tool.previewBusy || tool.previewBitmap != nil {
 		t.Fatal("旧预览覆盖了新请求")
 	}
+	current := receive()
 	current()
 	if tool.previewBusy || tool.previewBitmap == nil {
 		t.Fatal("当前预览未在提交时显示")
+	}
+	if w, h := tool.previewBitmap.Size(); max(w, h) != 64 {
+		t.Fatalf("旧请求的结果覆盖了最新请求：%dx%d，want 长边 64", w, h)
 	}
 	tool.startPreview(app, request, publish)
 	closed := receive()

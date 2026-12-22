@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"image/color"
@@ -56,16 +57,29 @@ func ExtractColorsFromImage(src image.Image, count int) PaletteResult {
 }
 
 func ExtractPalette(req PaletteRequest) (Result, PaletteResult) {
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return cancelResult(), PaletteResult{}
+	}
 	size := swatchCount(req.Colors)
 	res := OK()
 	if strings.TrimSpace(req.InputPath) == "" {
 		res = Fail("BAD_INPUT", "缺少输入路径")
 		return res, PaletteResult{}
 	}
-	opened, err := codec.OpenSRGB(req.InputPath)
+	opened, err := codec.OpenSRGBContext(ctx, req.InputPath)
 	if err != nil {
+		if contextDone(ctx) {
+			return cancelResult(), PaletteResult{}
+		}
 		res = Fail("READ_FAILED", err.Error())
 		return res, PaletteResult{}
+	}
+	if contextDone(ctx) {
+		return cancelResult(), PaletteResult{}
 	}
 	pr := ExtractColorsFromImage(opened.Image, size)
 	if pr.ThemeColor == "" {
@@ -112,8 +126,14 @@ func ExtractPalette(req PaletteRequest) (Result, PaletteResult) {
 			}
 		}
 	}
+	if contextDone(ctx) {
+		return cancelResult(), pr
+	}
 	target, _ := resolveTarget(req.OutputPath, req.OutputFormat, "png")
-	if err := codec.Save(canvas, target, codec.SaveOptions{Quality: 95, SRGB: true}); err != nil {
+	if err := codec.SaveContext(ctx, canvas, target, codec.SaveOptions{Quality: 95, SRGB: true}); err != nil {
+		if contextDone(ctx) {
+			return cancelResult(), pr
+		}
 		res = Fail("WRITE_FAILED", err.Error())
 		return res, pr
 	}

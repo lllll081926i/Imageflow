@@ -6,7 +6,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 
 	"github.com/lllll081926i/imageflow-go/internal/engine"
 )
@@ -313,14 +313,14 @@ func (t *CropTool) PreviewPanel(a *App) {
 
 	box.Children(func() {
 		myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-			myui.Icon(lucide.Crop()).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(st.TextDim))
+			icons.View(icons.Crop()).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(st.TextDim))
 			myui.Text("裁剪").Style(s.FontSize(11), s.FontWeight(500), s.TextColor(st.TextSub), s.NoWrap(true))
 			myui.Spacer().Style(s.Grow(1))
 			myui.Dynamic(func() {
 				_ = t.canvas.toolbarRev.Get()
 				_ = a.panelRev()
 				_ = a.previewRevSig.Get()
-				previewToolChip(st, "自由", lucide.Maximize2(), t.canvas.freeform, "自由比例拖动裁剪框", func() {
+				previewToolChip(st, "自由", icons.Maximize2(), t.canvas.freeform, "自由比例拖动裁剪框", func() {
 					t.canvas.freeform = !t.canvas.freeform
 					if !t.canvas.freeform {
 						if src := a.SourcePreview(); src != nil {
@@ -330,11 +330,11 @@ func (t *CropTool) PreviewPanel(a *App) {
 					}
 					bumpToolbar()
 				})
-				previewToolChip(st, "网格", lucide.Grid3x3(), t.canvas.showGrid, "显示三分参考线", func() {
+				previewToolChip(st, "网格", icons.Grid3x3(), t.canvas.showGrid, "显示三分参考线", func() {
 					t.canvas.showGrid = !t.canvas.showGrid
 					bumpToolbar()
 				})
-				previewToolChip(st, "复位", lucide.RotateCcw(), false, "重置裁剪框", func() {
+				previewToolChip(st, "复位", icons.RotateCcw(), false, "重置裁剪框", func() {
 					t.canvas.useRect = false
 					if src := a.SourcePreview(); src != nil {
 						r := t.ratioValue()
@@ -347,7 +347,7 @@ func (t *CropTool) PreviewPanel(a *App) {
 					cw := max(1, int(t.canvas.rectW*float64(sb.Dx())+0.5))
 					ch := max(1, int(t.canvas.rectH*float64(sb.Dy())+0.5))
 					cb := myui.Current().Clipboard()
-					previewToolChip(st, "复制", lucide.ClipboardCopy(), false, "复制裁剪结果 (Ctrl+C)", func() {
+					previewToolChip(st, "复制", icons.ClipboardCopy(), false, "复制裁剪结果 (Ctrl+C)", func() {
 						if out, err := engine.RenderCropImage(src, t.request()); err == nil && out != nil {
 							a.copyImageToClipboard(out, cb)
 						}
@@ -388,6 +388,7 @@ func (t *CropTool) PreviewPanel(a *App) {
 			}
 			if t.canvas.applyDrag(ev, imgRect, sb.Dx(), sb.Dy(), lockedAspect) {
 				if ev.Kind == myui.PointerRelease {
+					t.RecordHistory()
 					bumpToolbar()
 				} else {
 					t.canvas.handle.Repaint()

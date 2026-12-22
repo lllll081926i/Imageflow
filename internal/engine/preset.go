@@ -10,6 +10,7 @@ package engine
 // without cropping the subject.
 
 import (
+	"context"
 	"fmt"
 	"image/color"
 	"os"
@@ -38,14 +39,15 @@ func (p PresetSize) String() string {
 
 // PresetRequest asks for one copy per size.
 type PresetRequest struct {
-	InputPath    string       `json:"input_path"`
-	OutputDir    string       `json:"output_dir"`
-	BaseName     string       `json:"base_name"`
-	Sizes        []PresetSize `json:"sizes"`
-	Mode         string       `json:"mode"` // contain | cover | stretch
-	Background   string       `json:"background"`
-	OutputFormat string       `json:"output_format"`
-	Quality      int          `json:"quality"`
+	InputPath    string          `json:"input_path"`
+	OutputDir    string          `json:"output_dir"`
+	BaseName     string          `json:"base_name"`
+	Sizes        []PresetSize    `json:"sizes"`
+	Mode         string          `json:"mode"` // contain | cover | stretch
+	Background   string          `json:"background"`
+	OutputFormat string          `json:"output_format"`
+	Quality      int             `json:"quality"`
+	Context      context.Context `json:"-"`
 }
 
 // ParsePresetSizes reads a list of boxes written as "1024x512, 256x128, 64x16".
@@ -99,6 +101,13 @@ func ParsePresetSizes(text string) []PresetSize {
 
 // ResizeToPresets writes one copy of the input per requested size.
 func ResizeToPresets(req PresetRequest) Result {
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if strings.TrimSpace(req.InputPath) == "" || strings.TrimSpace(req.OutputDir) == "" {
 		return Fail("BAD_INPUT", "缺少输入路径或输出目录")
 	}
@@ -113,9 +122,15 @@ func ResizeToPresets(req PresetRequest) Result {
 	if format == "" {
 		format = "png"
 	}
-	opened, err := codec.Open(req.InputPath)
+	opened, err := codec.OpenContext(ctx, req.InputPath)
 	if err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("READ_FAILED", err.Error())
+	}
+	if contextDone(ctx) {
+		return cancelResult()
 	}
 	if err := os.MkdirAll(req.OutputDir, 0o755); err != nil {
 		return Fail("WRITE_FAILED", err.Error())
@@ -173,11 +188,18 @@ func ResizeToPresets(req PresetRequest) Result {
 					mu.Unlock()
 					return
 				}
+				if contextDone(ctx) {
+					if firstErr == nil {
+						firstErr = ctx.Err()
+					}
+					mu.Unlock()
+					return
+				}
 				j := jobs[nextIdx]
 				nextIdx++
 				mu.Unlock()
 				canvas := fitImage(src, j.size.Width, j.size.Height, mode, bg, imaging.Lanczos)
-				if err := codec.Save(canvas, j.target, codec.SaveOptions{Quality: quality, MetadataSource: req.InputPath}); err != nil {
+				if err := codec.SaveContext(ctx, canvas, j.target, codec.SaveOptions{Quality: quality, MetadataSource: req.InputPath}); err != nil {
 					mu.Lock()
 					if firstErr == nil {
 						firstErr = err
@@ -189,6 +211,9 @@ func ResizeToPresets(req PresetRequest) Result {
 		}()
 	}
 	wg.Wait()
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if firstErr != nil {
 		return Fail("WRITE_FAILED", firstErr.Error())
 	}

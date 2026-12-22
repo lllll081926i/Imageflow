@@ -1,0 +1,96 @@
+name: 持续集成
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: 测试与静态检查（${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+          - os: ubuntu-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - name: 获取源码
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 安装 Linux 测试依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y oxipng fonts-dejavu-core
+
+      - name: 运行测试
+        run: |
+          go test ./... -timeout 10m
+          if ($LASTEXITCODE -ne 0) { throw '测试失败' }
+
+      - name: Go 静态检查
+        run: |
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { throw 'Go 静态检查失败' }
+
+      - name: MyGo 静态检查
+        if: runner.os == 'Windows'
+        run: |
+          go tool mygo vet .
+          if ($LASTEXITCODE -ne 0) { throw 'MyGo 静态检查失败' }
+
+  race:
+    name: 竞态检测
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: '1'
+    steps:
+      - name: 获取源码
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 安装 Linux 测试依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y oxipng fonts-dejavu-core
+
+      - name: 运行竞态检测
+        run: >
+          go test -race -timeout 15m
+          ./internal/batch/
+          ./internal/netdl/
+          ./internal/paths/
+          ./internal/output/
+          ./internal/engine/
+          ./internal/thumbs/
+          ./internal/appcache/
+          ./internal/ui/

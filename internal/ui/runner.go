@@ -17,7 +17,7 @@ import (
 // runOne handles a single row and returns the engine envelope; the wrapper
 // resolves the row status, keeps the counters and repaints the window.
 func (a *App) runBatch(verb string, runOne func(index int, item batch.Item) engine.Result) {
-	a.runBatchContext(verb, func(_ context.Context, index int, item batch.Item) engine.Result { return runOne(index, item) })
+	a.runBatchContext(verb, func(ctx context.Context, index int, item batch.Item) engine.Result { return runOne(index, item) })
 }
 
 func (a *App) runBatchContext(verb string, runOne func(context.Context, int, batch.Item) engine.Result) {
@@ -36,14 +36,24 @@ func (a *App) runOutputBatchWithConcurrency(verb string, concurrency int, plan f
 		notify = tool.notifyComplete
 	}
 	window := a.Window
-	a.resetRowResults()
-	a.resetPlan()
-	cancel := &batch.Cancel{}
-	rows := a.Session.Snapshot()
 	a.mu.Lock()
 	singlePath := a.singleItemPath
 	a.singleItemPath = ""
+	onlyFailed := a.retryFailedOnly
+	a.retryFailedOnly = false
 	a.mu.Unlock()
+	if onlyFailed {
+		a.mu.Lock()
+		if tool := a.ActiveTool(); tool != nil {
+			a.rowResultTool = tool.ID()
+		}
+		a.mu.Unlock()
+		a.resetPlan()
+	} else {
+		a.resetRowResults()
+		a.resetPlan()
+	}
+	rows := a.Session.Snapshot()
 	if singlePath != "" {
 		for _, r := range rows {
 			if r.Path == singlePath {
@@ -51,10 +61,25 @@ func (a *App) runOutputBatchWithConcurrency(verb string, concurrency int, plan f
 				break
 			}
 		}
+	} else if onlyFailed {
+		filtered := make([]batch.Item, 0, len(rows))
+		for _, r := range rows {
+			if r.Status == "failed" || r.Status == "cancelled" {
+				filtered = append(filtered, r)
+			}
+		}
+		rows = filtered
 	}
+	if len(rows) == 0 && onlyFailed {
+		a.finishRun()
+		a.SetStatus("没有需要重试的失败项")
+		return
+	}
+	cancel := &batch.Cancel{}
 	a.Session.Mu.Lock()
 	a.Session.Cancel = cancel
 	a.Session.Mu.Unlock()
+	concurrency = effectiveConcurrency(concurrency, rows)
 	go func() {
 		defer a.finishRun()
 		jobs := make([]batch.Job, len(rows))
@@ -213,6 +238,37 @@ func (a *App) endWholeList(cancel *batch.Cancel, rows []batch.Item, result ...en
 	a.SetProgress(0, "")
 	a.Invalidate()
 	return true
+}
+
+// batchPixelBudget bounds the approximate total pixels decoded at once. The
+// user's MaxConcurrency can reach 32 while one 64 MP image needs about 256 MB as
+// NRGBA before any working copy, so large inputs lower the worker count instead
+// of multiplying that peak. Unknown dimensions keep the requested concurrency.
+const batchPixelBudget = 32_000_000
+
+func effectiveConcurrency(requested int, rows []batch.Item) int {
+	if requested < 1 {
+		requested = 1
+	}
+	maxPixels := 0
+	for _, row := range rows {
+		if row.Width > 0 && row.Height > 0 {
+			if pixels := row.Width * row.Height; pixels > maxPixels {
+				maxPixels = pixels
+			}
+		}
+	}
+	if maxPixels <= 0 {
+		return requested
+	}
+	limit := batchPixelBudget / maxPixels
+	if limit < 1 {
+		limit = 1
+	}
+	if limit < requested {
+		return limit
+	}
+	return requested
 }
 
 // outputPathFor builds the destination for one row under the current settings,

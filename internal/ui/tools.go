@@ -11,11 +11,12 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 
 	"github.com/lllll081926i/imageflow-go/internal/batch"
 	"github.com/lllll081926i/imageflow-go/internal/capabilities"
 	"github.com/lllll081926i/imageflow-go/internal/engine"
+	"github.com/lllll081926i/imageflow-go/internal/history"
 )
 
 // ConvertTool is the format-conversion page.
@@ -37,9 +38,9 @@ type ConvertTool struct {
 	initialised bool
 }
 
-func (t *ConvertTool) ID() string      { return ToolConvert }
-func (t *ConvertTool) Name() string    { return "格式转换" }
-func (t *ConvertTool) Icon() *myui.SVG { return lucide.RefreshCw() }
+func (t *ConvertTool) ID() string         { return ToolConvert }
+func (t *ConvertTool) Name() string       { return "格式转换" }
+func (t *ConvertTool) Icon() *icons.Glyph { return icons.RefreshCw() }
 
 func (t *ConvertTool) ensure() {
 	if t.format == "" {
@@ -166,7 +167,7 @@ func (t *ConvertTool) Run(a *App) {
 	resize, percent, width, height, longEdge := t.resize, t.percent, t.width, t.height, t.longEdge
 	bgHex := t.bgHex
 	icoSizes := t.icoSizes
-	a.runFileBatch("转换", "convert", extOf(format), func(_ context.Context, _ int, item batch.Item, out string) engine.Result {
+	a.runFileBatch("转换", "convert", extOf(format), func(ctx context.Context, _ int, item batch.Item, out string) engine.Result {
 		spec := engine.ConvertRequest{
 			InputPath:    item.Path,
 			OutputPath:   out,
@@ -177,6 +178,7 @@ func (t *ConvertTool) Run(a *App) {
 			MaintainAR:   maintain,
 			KeepMetadata: keepMeta,
 			Background:   bgHex,
+			Context:      ctx,
 		}
 		switch resize {
 		case 1:
@@ -240,9 +242,9 @@ type ResizeTool struct {
 	presetHex string
 }
 
-func (t *ResizeTool) ID() string      { return ToolResize }
-func (t *ResizeTool) Name() string    { return "尺寸调整" }
-func (t *ResizeTool) Icon() *myui.SVG { return lucide.Scaling() }
+func (t *ResizeTool) ID() string         { return ToolResize }
+func (t *ResizeTool) Name() string       { return "尺寸调整" }
+func (t *ResizeTool) Icon() *icons.Glyph { return icons.Scaling() }
 
 func (t *ResizeTool) ensure() {
 	if t.percent == 0 {
@@ -409,8 +411,9 @@ func (t *ResizeTool) Run(a *App) {
 			format = "png"
 		}
 		presetHex, quality := t.presetHex, t.quality
-		a.runDirBatch("多尺寸", "_sizes", func(_ context.Context, _ int, item batch.Item, dir string) engine.Result {
+		a.runDirBatch("多尺寸", "_sizes", func(ctx context.Context, _ int, item batch.Item, dir string) engine.Result {
 			return engine.ResizeToPresets(engine.PresetRequest{
+				Context:      ctx,
 				InputPath:    item.Path,
 				OutputDir:    dir,
 				BaseName:     baseNameOf(item.Path),
@@ -441,7 +444,7 @@ func (t *ResizeTool) Run(a *App) {
 			return "", engine.Skip("目标已存在")
 		}
 		return out, engine.OK()
-	}, func(_ context.Context, index int, item batch.Item, out string) engine.Result {
+	}, func(ctx context.Context, index int, item batch.Item, out string) engine.Result {
 		mode := "percent"
 		value := percent
 		switch modeVal {
@@ -459,6 +462,7 @@ func (t *ResizeTool) Run(a *App) {
 			value = edge
 		}
 		return engine.Resize(engine.ResizeRequest{
+			Context:      ctx,
 			InputPath:    item.Path,
 			OutputPath:   out,
 			Mode:         mode,
@@ -478,9 +482,9 @@ type GridTool struct {
 	quality float64
 }
 
-func (t *GridTool) ID() string      { return ToolGrid }
-func (t *GridTool) Name() string    { return "宫格切图" }
-func (t *GridTool) Icon() *myui.SVG { return lucide.Grid3X3() }
+func (t *GridTool) ID() string         { return ToolGrid }
+func (t *GridTool) Name() string       { return "宫格切图" }
+func (t *GridTool) Icon() *icons.Glyph { return icons.Grid3X3() }
 
 func (t *GridTool) ensure() {
 	if t.grid == 0 {
@@ -527,8 +531,9 @@ func (t *GridTool) PreviewCaption(a *App) string {
 func (t *GridTool) Run(a *App) {
 	t.ensure()
 	grid, format, quality := t.grid, t.format, t.quality
-	a.runDirBatch("切图", "_grid", func(_ context.Context, _ int, item batch.Item, dir string) engine.Result {
+	a.runDirBatch("切图", "_grid", func(ctx context.Context, _ int, item batch.Item, dir string) engine.Result {
 		return engine.CutGrid(engine.GridRequest{
+			Context:      ctx,
 			InputPath:    item.Path,
 			OutputDir:    dir,
 			GridSize:     grid,
@@ -548,9 +553,9 @@ type LayoutTool struct {
 	quality float64
 }
 
-func (t *LayoutTool) ID() string      { return ToolLayoutPage }
-func (t *LayoutTool) Name() string    { return "图片布局" }
-func (t *LayoutTool) Icon() *myui.SVG { return lucide.LayoutGrid() }
+func (t *LayoutTool) ID() string         { return ToolLayoutPage }
+func (t *LayoutTool) Name() string       { return "图片布局" }
+func (t *LayoutTool) Icon() *icons.Glyph { return icons.LayoutGrid() }
 
 func (t *LayoutTool) ensure() {
 	if t.rows == 0 {
@@ -614,12 +619,13 @@ func (t *LayoutTool) PreviewCaption(a *App) string {
 func (t *LayoutTool) Run(a *App) {
 	t.ensure()
 	square, rows, cols, format, quality := t.square, t.rows, t.cols, t.format, t.quality
-	a.runDirBatch("布局", "_layout", func(_ context.Context, _ int, item batch.Item, dir string) engine.Result {
+	a.runDirBatch("布局", "_layout", func(ctx context.Context, _ int, item batch.Item, dir string) engine.Result {
 		mode := "cover"
 		if square {
 			mode = "square"
 		}
 		return engine.Split(engine.SplitRequest{
+			Context:      ctx,
 			InputPath:    item.Path,
 			OutputDir:    dir,
 			Rows:         rows,
@@ -649,9 +655,9 @@ type StitchTool struct {
 	initialised  bool
 }
 
-func (t *StitchTool) ID() string      { return ToolStitch }
-func (t *StitchTool) Name() string    { return "长图拼接" }
-func (t *StitchTool) Icon() *myui.SVG { return lucide.Rows3() }
+func (t *StitchTool) ID() string         { return ToolStitch }
+func (t *StitchTool) Name() string       { return "长图拼接" }
+func (t *StitchTool) Icon() *icons.Glyph { return icons.Rows3() }
 
 func (t *StitchTool) ensure() {
 	if t.format == "" {
@@ -859,9 +865,9 @@ type WatermarkTool struct {
 	initialised bool
 }
 
-func (t *WatermarkTool) ID() string      { return ToolWatermark }
-func (t *WatermarkTool) Name() string    { return "批量水印" }
-func (t *WatermarkTool) Icon() *myui.SVG { return lucide.Stamp() }
+func (t *WatermarkTool) ID() string         { return ToolWatermark }
+func (t *WatermarkTool) Name() string       { return "批量水印" }
+func (t *WatermarkTool) Icon() *icons.Glyph { return icons.Stamp() }
 
 func (t *WatermarkTool) ensure() {
 	if !t.initialised && t.text == "" {
@@ -924,7 +930,7 @@ func (t *WatermarkTool) Panel(a *App) {
 					myui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 						textField(&t.logoPath, "选择 Logo 图片")
 					})
-					a.ghostButton(st, "选择", lucide.FolderOpen(), func() {
+					a.ghostButton(st, "选择", icons.FolderOpen(), func() {
 						a.pickImageInto(&t.logoPath, func() { a.syncPanelControls(); a.bumpPanel() })
 					})
 				})
@@ -1128,10 +1134,11 @@ func (t *WatermarkTool) Run(a *App) {
 			return "", engine.Skip("目标已存在")
 		}
 		return out, engine.OK()
-	}, func(_ context.Context, index int, item batch.Item, out string) engine.Result {
+	}, func(ctx context.Context, index int, item batch.Item, out string) engine.Result {
 		req := request
 		req.InputPath, req.OutputPath = item.Path, out
 		req.BatchIndex = index + 1
+		req.Context = ctx
 		return engine.Watermark(req)
 	})
 }
@@ -1170,9 +1177,9 @@ type PaletteTool struct {
 	liveJob      studioJob[engine.PaletteResult]
 }
 
-func (t *PaletteTool) ID() string      { return ToolPalette }
-func (t *PaletteTool) Name() string    { return "色彩提取" }
-func (t *PaletteTool) Icon() *myui.SVG { return lucide.Pipette() }
+func (t *PaletteTool) ID() string         { return ToolPalette }
+func (t *PaletteTool) Name() string       { return "色彩提取" }
+func (t *PaletteTool) Icon() *icons.Glyph { return icons.Pipette() }
 
 func (t *PaletteTool) ensure() {
 	if t.swatchHeight == 0 {
@@ -1249,11 +1256,11 @@ func (t *PaletteTool) Panel(a *App) {
 				}
 			})
 			myui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-				compactGhostButton(st, "复制 HEX", lucide.ClipboardCopy(), func() {
+				compactGhostButton(st, "复制 HEX", icons.ClipboardCopy(), func() {
 					cb.SetText(strings.Join(all, ", "))
 					a.SetStatus("已复制全部 HEX 色值")
 				})
-				compactGhostButton(st, "复制 CSS", lucide.Code(), func() {
+				compactGhostButton(st, "复制 CSS", icons.Code(), func() {
 					var sb strings.Builder
 					sb.WriteString(":root {\n")
 					for i, h := range all {
@@ -1293,8 +1300,9 @@ func (t *PaletteTool) Run(a *App) {
 			return "", engine.Skip("目标已存在")
 		}
 		return out, engine.OK()
-	}, func(_ context.Context, index int, item batch.Item, out string) engine.Result {
+	}, func(ctx context.Context, index int, item batch.Item, out string) engine.Result {
 		res, palette := engine.ExtractPalette(engine.PaletteRequest{
+			Context:      ctx,
 			InputPath:    item.Path,
 			OutputPath:   out,
 			SwatchHeight: int(swatchHeight),
@@ -1334,9 +1342,9 @@ type PDFTool struct {
 
 var paperOptions = []string{"A4", "自适应", "A3", "A5", "Letter", "Legal", "B5", "B4", "Tabloid"}
 
-func (t *PDFTool) ID() string      { return ToolPDF }
-func (t *PDFTool) Name() string    { return "转 PDF" }
-func (t *PDFTool) Icon() *myui.SVG { return lucide.FileText() }
+func (t *PDFTool) ID() string         { return ToolPDF }
+func (t *PDFTool) Name() string       { return "转 PDF" }
+func (t *PDFTool) Icon() *icons.Glyph { return icons.FileText() }
 
 func (t *PDFTool) ensure() {
 	if t.layout == "" {
@@ -1375,7 +1383,7 @@ func (t *PDFTool) Panel(a *App) {
 				myui.Dynamic(func() {
 					_ = a.panelRev()
 					fileRowActions(st, "来源文件", pathLabel(t.extractPDF, "未选择"), []rowAction{
-						{Label: "选择", Icon: lucide.FolderOpen(), OnClick: func() {
+						{Label: "选择", Icon: icons.FolderOpen(), OnClick: func() {
 							a.pickPDFInto(&t.extractPDF, func() { a.syncPanelControls(); a.bumpPanel() })
 						}},
 					})
@@ -1768,8 +1776,8 @@ func isVideoPath(path string) bool {
 	}
 	return false
 }
-func (t *GIFTool) Name() string    { return "GIF 工具" }
-func (t *GIFTool) Icon() *myui.SVG { return lucide.Film() }
+func (t *GIFTool) Name() string       { return "GIF 工具" }
+func (t *GIFTool) Icon() *icons.Glyph { return icons.Film() }
 
 var gifActions = []string{"视频转 GIF", "倒放", "往返", "变速", "压缩", "缩放", "多图合成", "导出帧"}
 var gifActionKeys = []string{"video", "reverse", "boomerang", "change_speed", "compress", "resize", "create", "export_frames"}
@@ -2010,12 +2018,13 @@ func (t *GIFTool) Run(a *App) {
 				return "", engine.Skip("目标目录已存在")
 			}
 			return dir, engine.OK()
-		}, func(_ context.Context, index int, item batch.Item, dir string) engine.Result {
+		}, func(ctx context.Context, index int, item batch.Item, dir string) engine.Result {
 			return engine.RunGIF(engine.GIFRequest{
 				Action:       "export_frames",
 				InputPath:    item.Path,
 				OutputDir:    dir,
 				OutputFormat: "png",
+				Context:      ctx,
 				Quality:      95,
 				SourceFPS:    int(t.sourceFPS),
 				FrameStart:   int(frameStart),
@@ -2036,7 +2045,7 @@ func (t *GIFTool) Run(a *App) {
 			return "", engine.Skip("目标已存在")
 		}
 		return out, engine.OK()
-	}, func(_ context.Context, index int, item batch.Item, out string) engine.Result {
+	}, func(ctx context.Context, index int, item batch.Item, out string) engine.Result {
 		w, h, keepAR := width, height, maintain
 		if isVideoPath(item.Path) {
 			w, h, keepAR = t.videoDimensions(item.Path, a)
@@ -2053,6 +2062,7 @@ func (t *GIFTool) Run(a *App) {
 			MaintainAR:   keepAR,
 			SourceFPS:    sourceFPS,
 			StartSec:     startSec,
+			Context:      ctx,
 			EndSec:       endSec,
 			FrameStart:   frameStart,
 			FrameEnd:     frameEnd,
@@ -2087,11 +2097,12 @@ type RichTextTool struct {
 	listItems   string
 	imagePath   string
 	imagePct    float64
+	steps       *history.Stack[richTextParams]
 }
 
-func (t *RichTextTool) ID() string      { return ToolRichText }
-func (t *RichTextTool) Name() string    { return "富文本制图" }
-func (t *RichTextTool) Icon() *myui.SVG { return lucide.Type() }
+func (t *RichTextTool) ID() string         { return ToolRichText }
+func (t *RichTextTool) Name() string       { return "富文本制图" }
+func (t *RichTextTool) Icon() *icons.Glyph { return icons.Type() }
 
 func (t *RichTextTool) ensure() {
 	if t.initialised {
@@ -2199,7 +2210,7 @@ func (t *RichTextTool) Panel(a *App) {
 				myui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 					textField(&t.imagePath, "可选")
 				})
-				a.ghostButton(st, "选择", lucide.Image(), func() {
+				a.ghostButton(st, "选择", icons.Image(), func() {
 					a.pickImageInto(&t.imagePath, nil)
 				})
 			})
@@ -2390,9 +2401,9 @@ type CompressTool struct {
 
 var compressionFormats = []string{"auto", "jpg", "png", "webp", "avif", "smallest"}
 
-func (t *CompressTool) ID() string      { return ToolCompress }
-func (t *CompressTool) Name() string    { return "图片压缩" }
-func (t *CompressTool) Icon() *myui.SVG { return lucide.Minimize2() }
+func (t *CompressTool) ID() string         { return ToolCompress }
+func (t *CompressTool) Name() string       { return "图片压缩" }
+func (t *CompressTool) Icon() *icons.Glyph { return icons.Minimize2() }
 func (t *CompressTool) ensure() {
 	if t.quality == 0 {
 		t.quality = 80
@@ -2566,12 +2577,13 @@ func (t *CompressTool) Run(a *App) {
 			return "", engine.Skip("目标已存在")
 		}
 		return out, engine.OK()
-	}, func(_ context.Context, _ int, item batch.Item, out string) engine.Result {
+	}, func(ctx context.Context, _ int, item batch.Item, out string) engine.Result {
 		effectiveTargetKB := targetKB
 		if format == "auto" && engine.CompressionFormat(item.Path, "auto") == "png" && !lossyPNG {
 			effectiveTargetKB = 0
 		}
 		return engine.Compress(engine.CompressRequest{
+			Context:   ctx,
 			InputPath: item.Path, OutputPath: out, Format: format, Quality: quality,
 			Lossless: lossless, LossyPNG: lossyPNG, TargetKB: effectiveTargetKB,
 			ConflictStrategy: conflict,

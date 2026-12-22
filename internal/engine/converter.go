@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -36,10 +37,19 @@ type ConvertRequest struct {
 	Background string `json:"background,omitempty"`
 	// SVGScale rasterizes SVG vectors directly at 1x/2x/3x/4x before saving (crisp vectors).
 	SVGScale float64 `json:"svg_scale,omitempty"`
+	// Context cancels a job in flight; nil means no cancellation.
+	Context context.Context `json:"-"`
 }
 
 // Convert reads one image, applies the requested geometry and writes it out.
 func Convert(req ConvertRequest) Result {
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if strings.TrimSpace(req.InputPath) == "" || strings.TrimSpace(req.OutputPath) == "" {
 		return Fail("BAD_INPUT", "缺少输入或输出路径")
 	}
@@ -100,11 +110,17 @@ func Convert(req ConvertRequest) Result {
 		}
 		img = rendered
 	} else {
-		opened, err := codec.Open(req.InputPath)
+		opened, err := codec.OpenContext(ctx, req.InputPath)
 		if err != nil {
+			if contextDone(ctx) {
+				return cancelResult()
+			}
 			return Fail("READ_FAILED", err.Error())
 		}
 		img = opened.Image
+	}
+	if contextDone(ctx) {
+		return cancelResult()
 	}
 
 	if !codec.IsSVG(req.InputPath) {
@@ -127,6 +143,9 @@ func Convert(req ConvertRequest) Result {
 	if err := output.CheckImage(img); err != nil {
 		return Fail("OUTPUT_TOO_LARGE", err.Error())
 	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if (format == "jpg" || format == "jpeg" || format == "bmp") && strings.TrimSpace(req.Background) != "" && !imageIsOpaque(img) {
 		img = compositeOnto(img, colorOrDefault(req.Background, color.NRGBA{R: 255, G: 255, B: 255, A: 255}))
 	}
@@ -135,13 +154,16 @@ func Convert(req ConvertRequest) Result {
 	if quality <= 0 {
 		quality = 95
 	}
-	if err := codec.Save(img, target, codec.SaveOptions{
+	if err := codec.SaveContext(ctx, img, target, codec.SaveOptions{
 		Quality:        quality,
 		Lossless:       req.Lossless && format == "webp",
 		IcoSizes:       req.IcoSizes,
 		KeepMetadata:   req.KeepMetadata,
 		MetadataSource: req.InputPath,
 	}); err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("WRITE_FAILED", err.Error())
 	}
 	out := OK()

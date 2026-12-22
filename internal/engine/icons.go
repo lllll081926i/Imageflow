@@ -9,6 +9,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -50,17 +51,18 @@ type IconRequest struct {
 	OutputDir string `json:"output_dir"`
 	// Background fills the margin left when the source is not square. Empty
 	// keeps it transparent, which is what a dock icon wants.
-	Background  string `json:"background"`
-	Padding     int    `json:"padding"`
-	Radius      int    `json:"radius"`
-	Sizes       []int  `json:"sizes"`
-	WithICO      bool   `json:"with_ico"`
-	WithFavicon  bool   `json:"with_favicon"`
-	WithSVG      bool   `json:"with_svg"`
-	WithICNS     bool   `json:"with_icns,omitempty"`
-	WithManifest bool   `json:"with_manifest,omitempty"`
-	FitMode      string `json:"fit_mode,omitempty"` // "cover" (default) or "contain"
-	AppName      string `json:"app_name,omitempty"`
+	Background   string          `json:"background"`
+	Padding      int             `json:"padding"`
+	Radius       int             `json:"radius"`
+	Sizes        []int           `json:"sizes"`
+	WithICO      bool            `json:"with_ico"`
+	WithFavicon  bool            `json:"with_favicon"`
+	WithSVG      bool            `json:"with_svg"`
+	WithICNS     bool            `json:"with_icns,omitempty"`
+	WithManifest bool            `json:"with_manifest,omitempty"`
+	FitMode      string          `json:"fit_mode,omitempty"` // "cover" (default) or "contain"
+	AppName      string          `json:"app_name,omitempty"`
+	Context      context.Context `json:"-"`
 }
 
 // RenderIconPreview renders the prepared square icon for live UI preview.
@@ -73,12 +75,25 @@ func RenderIconPreview(src image.Image, req IconRequest) (image.Image, error) {
 
 // BuildIconSet writes every requested file into OutputDir.
 func BuildIconSet(req IconRequest) Result {
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if strings.TrimSpace(req.InputPath) == "" || strings.TrimSpace(req.OutputDir) == "" {
 		return Fail("BAD_INPUT", "缺少输入路径或输出目录")
 	}
-	opened, err := codec.OpenSRGB(req.InputPath)
+	opened, err := codec.OpenSRGBContext(ctx, req.InputPath)
 	if err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("READ_FAILED", err.Error())
+	}
+	if contextDone(ctx) {
+		return cancelResult()
 	}
 	b := opened.Image.Bounds()
 	if b.Dx()*b.Dy() > iconMaxPixels {
@@ -168,12 +183,16 @@ func BuildIconSet(req IconRequest) Result {
 					mu.Unlock()
 					return
 				}
+				if contextDone(ctx) {
+					mu.Unlock()
+					return
+				}
 				idx := nextIdx
 				nextIdx++
 				mu.Unlock()
 				size := sizes[idx]
 				target := filepath.Join(req.OutputDir, fmt.Sprintf("icon-%dx%d.png", size, size))
-				if err := codec.Save(resized[size], target, codec.SaveOptions{SRGB: true}); err != nil {
+				if err := codec.SaveContext(ctx, resized[size], target, codec.SaveOptions{SRGB: true}); err != nil {
 					mu.Lock()
 					if firstErr == nil {
 						firstErr = err
@@ -186,6 +205,9 @@ func BuildIconSet(req IconRequest) Result {
 		}()
 	}
 	wg.Wait()
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if firstErr != nil {
 		return Fail("WRITE_FAILED", firstErr.Error())
 	}

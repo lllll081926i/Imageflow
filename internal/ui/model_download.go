@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"sync/atomic"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
+	"github.com/lllll081926i/imageflow-go/internal/netdl"
 	"github.com/lllll081926i/imageflow-go/internal/settings"
 	"github.com/lllll081926i/imageflow-go/internal/upscale"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
 )
 
 type modelDownloadProgress struct {
@@ -19,7 +21,7 @@ type modelDownloadProgress struct {
 }
 
 func (a *App) modelDownloadSettings(st style, configuration *settings.Settings) {
-	settingsSection(st, lucide.Download(), "AI 模型下载", func() {
+	settingsSection(st, icons.Download(), "AI 模型下载", func() {
 		myui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 			label("默认下载源")
 			sources := []string{"github", "mirror"}
@@ -44,7 +46,56 @@ func (a *App) modelDownloadSettings(st style, configuration *settings.Settings) 
 			label("代理地址（默认端口 7890）")
 			textField(&configuration.AIModelProxyURL, upscale.DefaultModelProxy)
 		})
+		myui.Dynamic(func() {
+			_ = a.sourceTestJob.changed()
+			_ = a.panelRev()
+			result, busy, err := a.sourceTestJob.snapshot()
+			if busy {
+				myui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+					loadingIcon(12, st.Brand)
+					myui.Text("正在测试下载源与代理…").Style(s.FontSize(11), s.TextColor(st.TextSub))
+				})
+			} else if err != nil {
+				warnAlert("下载源连接失败：" + err.Error())
+			} else if result != "" {
+				stateAlert(result, st.Success, icons.CircleCheck())
+			}
+			a.ghostButtonState(st, "测试下载源", icons.ScanEye(), busy, busy, func() {
+				opts := upscale.DownloadOptions{
+					Source: configuration.AIModelSource, Mirror: configuration.AIModelMirror,
+					ProxyMode: configuration.AIModelProxyMode, ProxyURL: configuration.AIModelProxyURL,
+				}
+				a.sourceTestSeq++
+				key := fmt.Sprintf("source-test-%d", a.sourceTestSeq)
+				a.sourceTestJob.request(a, key, func(ctx context.Context) (string, error) {
+					return testDownloadSource(ctx, opts)
+				})
+				a.bumpPanel()
+			})
+		})
 	})
+}
+
+// testDownloadSource checks the configured download source through the configured
+// proxy. Any 2xx/3xx answer counts as reachable.
+func testDownloadSource(ctx context.Context, opts upscale.DownloadOptions) (string, error) {
+	address, err := upscale.ProbeURL(opts)
+	if err != nil {
+		return "", err
+	}
+	client, err := netdl.NewClient(netdl.ProxyOptions{
+		ProxyMode: opts.ProxyMode, ProxyURL: opts.ProxyURL, DefaultProxy: upscale.DefaultModelProxy,
+	})
+	if err != nil {
+		return "", err
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	status, err := netdl.Probe(probeCtx, client, address)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("连接成功（HTTP %d）", status), nil
 }
 
 func modelLabel(name string) string {
@@ -137,10 +188,10 @@ func (t *UpscaleTool) downloadPanel(a *App, st style) {
 			status := t.selectedModelStatus()
 			disabled := downloading || importing || a.IsRunning() || !canDownload || status.Installed && status.HashOK && t.env.Available
 			myui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
-				a.ghostButtonState(st, "一键下载", lucide.Download(), disabled, false, func() { t.startModelDownload(a, a.Settings.AIModelSource) })
+				a.ghostButtonState(st, "一键下载", icons.Download(), disabled, false, func() { t.startModelDownload(a, a.Settings.AIModelSource) })
 				myui.Text(state).Style(s.FontSize(11), s.TextColor(st.TextSub))
 				if downloading {
-					a.ghostButtonState(st, "取消下载", lucide.X(), errors.Is(downloadErr, context.Canceled), false, func() {
+					a.ghostButtonState(st, "取消下载", icons.X(), errors.Is(downloadErr, context.Canceled), false, func() {
 						t.modelDownload.cancelRequest()
 						t.modelDownload.bump(a)
 					})

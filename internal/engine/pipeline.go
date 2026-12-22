@@ -223,8 +223,11 @@ func RunPipeline(ctx context.Context, inputPath, outputPath string, cfg Pipeline
 	if strings.TrimSpace(inputPath) == "" || strings.TrimSpace(outputPath) == "" {
 		return Fail("BAD_INPUT", "缺少输入或输出路径")
 	}
-	opened, err := codec.OpenSRGB(inputPath)
+	opened, err := codec.OpenSRGBContext(ctx, inputPath)
 	if err != nil {
+		if ctx.Err() != nil {
+			return Fail("CANCELLED", "已取消")
+		}
 		return Fail("READ_FAILED", err.Error())
 	}
 	processed, err := RenderPipeline(ctx, opened.Image, cfg, inputPath, batchIndex)
@@ -269,6 +272,9 @@ func RunPipeline(ctx context.Context, inputPath, outputPath string, cfg Pipeline
 			return Skip("目标已存在")
 		}
 		target = resolved
+	}
+	if ctx.Err() != nil {
+		return Fail("CANCELLED", "已取消")
 	}
 	inAbs, _ := filepath.Abs(inputPath)
 	outAbs, _ := filepath.Abs(target)

@@ -1,6 +1,6 @@
-// Package ui is the Lobe MyGo native interface of ImageFlow.
+// Package ui implements the MyGo native interface of ImageFlow.
 //
-// settings.go keeps the original Lobe grouping in a scrolling, responsive form:
+// settings.go keeps the tool grouping in a scrolling, responsive form:
 // two independent columns on wide windows, one column on narrow windows, with
 // the save action pinned at the bottom.
 package ui
@@ -13,16 +13,17 @@ import (
 	"github.com/egoist/mygo"
 	mygostyle "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 
 	"github.com/lllll081926i/imageflow-go/internal/batch"
+	"github.com/lllll081926i/imageflow-go/internal/engine"
 	"github.com/lllll081926i/imageflow-go/internal/paths"
 	"github.com/lllll081926i/imageflow-go/internal/settings"
 )
 
 // settingsSection is one grouped block. The icon plate and title stay on their
 // own row, so controls scan as a form rather than as an undifferentiated list.
-func settingsSection(st style, icon *myui.SVG, title string, body func()) myui.Element {
+func settingsSection(st style, icon *icons.Glyph, title string, body func()) myui.Element {
 	card := myui.Column().Style(
 		mygostyle.Width(mygostyle.Fill),
 		mygostyle.Gap(9),
@@ -48,7 +49,7 @@ func settingsSection(st style, icon *myui.SVG, title string, body func()) myui.E
 					mygostyle.GroupHover(mygostyle.Scale(1.08)),
 				)),
 			).Children(func() {
-				myui.Icon(icon).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(st.Brand))
+				icons.View(icon).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(st.Brand))
 			})
 			myui.Text(title).Style(mygostyle.FontSize(13.5), mygostyle.FontWeight(600), mygostyle.TextColor(st.Text))
 		})
@@ -102,7 +103,7 @@ func (a *App) settingsPage(st style) {
 			mygostyle.Align(mygostyle.Center),
 		).Children(func() {
 			myui.Row().Style(mygostyle.Width(32), mygostyle.Height(32), mygostyle.Radius(st.RadiusControl), mygostyle.Justify(mygostyle.Center), mygostyle.Align(mygostyle.Center), mygostyle.Background(st.BrandSoft)).Children(func() {
-				myui.Icon(lucide.Settings()).Style(mygostyle.Width(16), mygostyle.Height(16), mygostyle.TextColor(st.Brand))
+				icons.View(icons.Settings()).Style(mygostyle.Width(16), mygostyle.Height(16), mygostyle.TextColor(st.Brand))
 			})
 			myui.Column().Style(mygostyle.Gap(1)).Children(func() {
 				myui.Text("全局设置").Style(mygostyle.FontSize(15.5), mygostyle.FontWeight(600), mygostyle.TextColor(st.Text))
@@ -111,7 +112,7 @@ func (a *App) settingsPage(st style) {
 		})
 		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(1), mygostyle.Background(st.DividerTop))
 
-		myui.ScrollView().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1)).Children(func() {
+		myui.ScrollView().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1)).TrackScroll(a.scrollState("settings")).Children(func() {
 			content := myui.Column().Style(
 				mygostyle.Width(mygostyle.Fill),
 				mygostyle.Dynamic(func() mygostyle.Attr {
@@ -140,6 +141,7 @@ func (a *App) settingsPage(st style) {
 							myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.Gap(10)).Label("输出设置").Children(func() {
 								a.settingsNaming(st, s)
 								a.settingsOutput(st, s)
+								a.settingsFonts(st, s)
 								a.cacheSection(st)
 								a.aboutSection(st).Style(mygostyle.Grow(1))
 							})
@@ -154,6 +156,7 @@ func (a *App) settingsPage(st style) {
 					myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(10)).Label("设置单列").Children(func() {
 						a.settingsNaming(st, s)
 						a.settingsOutput(st, s)
+						a.settingsFonts(st, s)
 						a.cacheSection(st)
 						a.aboutSection(st)
 						a.settingsBehaviour(st, s)
@@ -170,7 +173,7 @@ func (a *App) settingsPage(st style) {
 }
 
 func (a *App) settingsNaming(st style, s *settings.Settings) {
-	settingsSection(st, lucide.FileText(), "输出命名", func() {
+	settingsSection(st, icons.FileText(), "输出命名", func() {
 		grid2(func() {
 			myui.Column().Style(mygostyle.Gap(5)).Children(func() {
 				label("文件名前缀")
@@ -184,7 +187,7 @@ func (a *App) settingsNaming(st style, s *settings.Settings) {
 	})
 }
 func (a *App) settingsOutput(st style, s *settings.Settings) {
-	settingsSection(st, lucide.FolderOpen(), "输出位置", func() {
+	settingsSection(st, icons.FolderOpen(), "输出位置", func() {
 		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
 			myui.Row().Style(
 				mygostyle.Grow(1),
@@ -214,13 +217,13 @@ func (a *App) settingsOutput(st style, s *settings.Settings) {
 					return "与源文件同目录"
 				}).Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.FontSize(12.5), mygostyle.TextColor(st.TextSub), mygostyle.SingleLine(true))
 			})
-			a.ghostButton(st, "浏览", lucide.FolderOpen(), a.pickOutputDirectory)
+			a.ghostButton(st, "浏览", icons.FolderOpen(), a.pickOutputDirectory)
 			myui.Show(func() bool {
 				_ = a.panelRev()
 				_ = a.settingsRevSig.Get()
 				return s.DefaultOutputDir != ""
 			}, func() {
-				a.ghostButton(st, "还原", lucide.RotateCcw(), func() {
+				a.ghostButton(st, "还原", icons.RotateCcw(), func() {
 					s.DefaultOutputDir = ""
 					a.persistSettings()
 				})
@@ -244,7 +247,7 @@ func (a *App) settingsOutput(st style, s *settings.Settings) {
 }
 
 func (a *App) settingsBehaviour(st style, s *settings.Settings) {
-	settingsSection(st, lucide.SlidersHorizontal(), "并发与行为", func() {
+	settingsSection(st, icons.SlidersHorizontal(), "并发与行为", func() {
 		concurrency := float64(s.MaxConcurrency)
 		sliderRow("并发任务数", &concurrency, 1, 32, 1, "%.0f 个")
 		myui.Watch(func() int { return a.panelRev() }, func(_, _ int) {
@@ -260,7 +263,7 @@ func (a *App) settingsBehaviour(st style, s *settings.Settings) {
 }
 
 func (a *App) updatesSection(st style) myui.Element {
-	return settingsSection(st, lucide.Download(), "更新", func() {
+	return settingsSection(st, icons.Download(), "更新", func() {
 		myui.Dynamic(func() {
 			_ = a.updateSig.Get()
 			state := a.UpdateState()
@@ -277,14 +280,14 @@ func (a *App) updatesSection(st style) myui.Element {
 				})
 			case state.Err != "":
 				tint := st.TextSub
-				icon := lucide.Info()
+				icon := icons.Info()
 				if state.Failed {
 					tint = st.Danger
-					icon = lucide.CircleX()
+					icon = icons.CircleX()
 				}
 				myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(10)).Children(func() {
 					stateAlert(state.Err, tint, icon)
-					a.ghostButton(st, "重新检查", lucide.RefreshCw(), func() {
+					a.ghostButton(st, "重新检查", icons.RefreshCw(), func() {
 						go a.CheckUpdates(true)
 					}).Style(mygostyle.AlignSelf(mygostyle.End))
 				})
@@ -302,23 +305,23 @@ func (a *App) updatesSection(st style) myui.Element {
 								Tooltip(state.Notes)
 						}
 					})
-					a.ghostButton(st, "立即更新", lucide.Download(), a.InstallUpdate)
+					a.ghostButton(st, "立即更新", icons.Download(), a.InstallUpdate)
 				})
 			default:
 				text := "尚未检查更新"
 				tint := st.TextDim
-				icon := lucide.Info()
+				icon := icons.Info()
 				if state.Checked {
 					text = "已是最新版本"
 					tint = st.Success
-					icon = lucide.CircleCheck()
+					icon = icons.CircleCheck()
 				}
 				myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(10), mygostyle.Align(mygostyle.Center)).Children(func() {
 					myui.Row().Style(mygostyle.Grow(1), mygostyle.Gap(7), mygostyle.Align(mygostyle.Center)).Children(func() {
-						myui.Icon(icon).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(tint))
+						icons.View(icon).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(tint))
 						myui.Text(text).Style(mygostyle.FontSize(12), mygostyle.TextColor(st.TextSub))
 					})
-					a.ghostButton(st, "检查更新", lucide.RefreshCw(), func() {
+					a.ghostButton(st, "检查更新", icons.RefreshCw(), func() {
 						go a.CheckUpdates(true)
 					})
 				})
@@ -328,7 +331,7 @@ func (a *App) updatesSection(st style) myui.Element {
 }
 
 func (a *App) aboutSection(st style) myui.Element {
-	return settingsSection(st, lucide.CircleHelp(), "关于", func() {
+	return settingsSection(st, icons.CircleHelp(), "关于", func() {
 		// The whole block is the action: a version line that happens to be
 		// clickable is not discoverable, so the row shows the repo in words and
 		// carries the pointer cursor and focus ring of a button.
@@ -350,11 +353,11 @@ func (a *App) aboutSection(st style) myui.Element {
 			myui.Column().Style(mygostyle.Grow(1), mygostyle.Gap(3)).Children(func() {
 				myui.Text(appVersionLabel()).Style(mygostyle.FontSize(13), mygostyle.FontWeight(600), mygostyle.TextColor(st.Text))
 				myui.Row().Style(mygostyle.Gap(5), mygostyle.Align(mygostyle.Center)).Children(func() {
-					myui.Icon(lucide.GitFork()).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(st.TextDim))
+					icons.View(icons.GitFork()).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(st.TextDim))
 					myui.Text(projectRepoLabel).Style(mygostyle.FontSize(11.5), mygostyle.TextColor(st.TextDim), mygostyle.SingleLine(true))
 				})
 			})
-			myui.Icon(lucide.ExternalLink()).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(st.TextDim))
+			icons.View(icons.ExternalLink()).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(st.TextDim))
 		})
 		row.OnClick(func() {
 			a.openProjectHome()
@@ -412,10 +415,10 @@ func (a *App) settingsSaveBar(st style, compactMemo *myui.Memo[bool], onRestore 
 					return
 				}
 				tint := st.Success
-				icon := lucide.CircleCheck()
+				icon := icons.CircleCheck()
 				if strings.Contains(saved, "失败") {
 					tint = st.Danger
-					icon = lucide.CircleX()
+					icon = icons.CircleX()
 				}
 				myui.Row().Style(
 					mygostyle.Width(mygostyle.Fill),
@@ -425,7 +428,7 @@ func (a *App) settingsSaveBar(st style, compactMemo *myui.Memo[bool], onRestore 
 					motionAttr(springSoftAttr),
 				).Key("settings-saved-flash").
 					Role(myui.RoleStatus).Label(saved).Tooltip(saved).Children(func() {
-					myui.Icon(icon).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.NoShrink(true), mygostyle.TextColor(tint))
+					icons.View(icon).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.NoShrink(true), mygostyle.TextColor(tint))
 					myui.Text(saved).Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.FontSize(11.5), mygostyle.TextColor(tint), mygostyle.SingleLine(true))
 				})
 			})
@@ -436,14 +439,14 @@ func (a *App) settingsSaveBar(st style, compactMemo *myui.Memo[bool], onRestore 
 				attrs = append(attrs, mygostyle.Width(mygostyle.Fill))
 			}
 			myui.Row().Style(attrs...).Children(func() {
-				restore := a.ghostButton(st, "还原默认值", lucide.RotateCcw(), func() {
+				restore := a.ghostButton(st, "还原默认值", icons.RotateCcw(), func() {
 					a.Settings = settings.Default()
 					a.persistSettings()
 					if onRestore != nil {
 						onRestore()
 					}
 				})
-				save := primaryButton(st, "保存设置", lucide.Check(), false, false, a.persistSettings)
+				save := primaryButton(st, "保存设置", icons.Check(), false, false, a.persistSettings)
 				if compact {
 					restore.Style(mygostyle.Grow(1))
 					save.Style(mygostyle.Grow(1))
@@ -483,11 +486,69 @@ func (a *App) persistSettings() {
 	} else {
 		a.Settings = a.Session.SettingsSnapshot()
 		a.settingsBase = a.Settings
+		engine.SetExtraFontFiles(a.Settings.CustomFonts)
 		a.SetStatus("设置已保存")
 		a.flashSettingsSaved("设置已保存")
 	}
 	a.Sync()
 	a.Invalidate()
+}
+
+func (a *App) settingsFonts(st style, s *settings.Settings) {
+	settingsSection(st, icons.Type(), "自定义字体", func() {
+		myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(6)).Children(func() {
+			myui.Dynamic(func() {
+				_ = a.panelRev()
+				if len(s.CustomFonts) == 0 {
+					myui.Text("仅使用系统字体；可添加 TTF / OTF / TTC 字体文件").Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim))
+					return
+				}
+				for i, path := range s.CustomFonts {
+					idx, p := i, path
+					myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
+						myui.Text(filepath.Base(p)).Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.FontSize(12), mygostyle.TextColor(st.Text), mygostyle.SingleLine(true)).Tooltip(p)
+						a.ghostButton(st, "移除", icons.X(), func() {
+							if idx >= 0 && idx < len(s.CustomFonts) {
+								s.CustomFonts = append(append([]string(nil), s.CustomFonts[:idx]...), s.CustomFonts[idx+1:]...)
+							}
+							a.bumpPanel()
+						})
+					})
+				}
+			})
+			a.ghostButton(st, "添加字体文件", icons.Plus(), func() {
+				a.pickFontFile(func(path string) {
+					for _, existing := range s.CustomFonts {
+						if existing == path {
+							return
+						}
+					}
+					s.CustomFonts = append(s.CustomFonts, path)
+					a.bumpPanel()
+				})
+			})
+		})
+	})
+}
+
+// pickFontFile opens the native file dialog and runs done with the selected font
+// on the UI thread once the path has been applied.
+func (a *App) pickFontFile(done func(string)) {
+	if a.Window == nil {
+		return
+	}
+	var chosen string
+	a.pickInto(&chosen, func() {
+		if chosen != "" {
+			done(chosen)
+		}
+	}, mygo.OpenDialogOptions{
+		Title: "选择字体文件",
+		Filters: []mygo.FileFilter{{
+			Name:       "字体文件",
+			Extensions: []string{"ttf", "otf", "ttc", "otc"},
+		}},
+	})
 }
 
 func outputDirFor(s settings.Settings, item batch.Item, suffix string) string {

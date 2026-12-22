@@ -11,6 +11,7 @@ package engine
 // redaction, and the engine records which kind each mark is.
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"image/color"
@@ -80,6 +81,8 @@ type AnnotateRequest struct {
 	OutputPath string         `json:"output_path"`
 	Marks      []AnnotateMark `json:"marks"`
 	Quality    int            `json:"quality"`
+	// Context cancels a job in flight; nil means no cancellation.
+	Context context.Context `json:"-"`
 	// StripMetadata clears EXIF/XMP: a redacted screenshot must not carry the
 	// original's metadata back.
 	StripMetadata bool `json:"strip_metadata"`
@@ -94,18 +97,33 @@ func IsIrreversible(kind string) bool { return SafeKinds[kind] }
 // AnnotateImage draws the marks onto a copy of img and returns the flattened
 // result. It never mutates img.
 func AnnotateImage(img image.Image, marks []AnnotateMark) (image.Image, error) {
+	return AnnotateImageContext(context.Background(), img, marks)
+}
+
+// AnnotateImageContext draws all marks on a copy of img, stopping between marks
+// when ctx is canceled.
+func AnnotateImageContext(ctx context.Context, img image.Image, marks []AnnotateMark) (image.Image, error) {
 	if img == nil {
 		return nil, fmt.Errorf("缺少输入图像")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	b := img.Bounds()
 	out := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
 	draw.Draw(out, out.Bounds(), img, b.Min, draw.Src)
 	for i, m := range marks {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if err := drawMark(out, m); err != nil {
 			return nil, fmt.Errorf("第 %d 个标注：%w", i+1, err)
 		}
 	}
-	return out, nil
+	return out, ctx.Err()
 }
 
 // drawMark paints one mark, dispatching on its kind.
@@ -334,18 +352,31 @@ func blurRegion(canvas *image.NRGBA, x1, y1, x2, y2 float64, radius int) error {
 
 // Annotate renders the marks and writes the file.
 func Annotate(req AnnotateRequest) Result {
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if strings.TrimSpace(req.InputPath) == "" || strings.TrimSpace(req.OutputPath) == "" {
 		return Fail("BAD_INPUT", "缺少输入或输出路径")
 	}
-	opened, err := codec.OpenSRGB(req.InputPath)
+	opened, err := codec.OpenSRGBContext(ctx, req.InputPath)
 	if err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("READ_FAILED", err.Error())
 	}
 	if err := output.CheckImage(opened.Image); err != nil {
 		return Fail("OUTPUT_TOO_LARGE", err.Error())
 	}
-	out, err := AnnotateImage(opened.Image, req.Marks)
+	out, err := AnnotateImageContext(ctx, opened.Image, req.Marks)
 	if err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("ANNOTATE_FAILED", err.Error())
 	}
 	quality := req.Quality
@@ -358,7 +389,10 @@ func Annotate(req AnnotateRequest) Result {
 	} else {
 		opts.MetadataSource = req.InputPath
 	}
-	if err := codec.Save(out, req.OutputPath, opts); err != nil {
+	if err := codec.SaveContext(ctx, out, req.OutputPath, opts); err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("WRITE_FAILED", err.Error())
 	}
 	res := OK()
@@ -406,12 +440,17 @@ type ScreenshotRequest struct {
 	WindowTitle string `json:"window_title,omitempty"`
 
 	Quality int `json:"quality"`
+	// Context cancels a job in flight; nil means no cancellation.
+	Context context.Context `json:"-"`
 }
 
 // RenderScreenshot builds the decorated canvas in memory.
 func RenderScreenshot(img image.Image, req ScreenshotRequest) (image.Image, error) {
 	if img == nil {
 		return nil, fmt.Errorf("缺少输入图像")
+	}
+	if contextDone(req.Context) {
+		return nil, req.Context.Err()
 	}
 	b := img.Bounds()
 	if err := output.CheckSize(b.Dx(), b.Dy()); err != nil {
@@ -692,22 +731,45 @@ func roundCanvas(canvas *image.NRGBA, radius int) {
 
 // Screenshot renders and writes the decorated screenshot.
 func Screenshot(req ScreenshotRequest) Result {
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if strings.TrimSpace(req.InputPath) == "" || strings.TrimSpace(req.OutputPath) == "" {
 		return Fail("BAD_INPUT", "缺少输入或输出路径")
 	}
-	opened, err := codec.OpenSRGB(req.InputPath)
+	opened, err := codec.OpenSRGBContext(ctx, req.InputPath)
 	if err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("READ_FAILED", err.Error())
 	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
+	req.Context = ctx
 	out, err := RenderScreenshot(opened.Image, req)
 	if err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("SCREENSHOT_FAILED", err.Error())
+	}
+	if contextDone(ctx) {
+		return cancelResult()
 	}
 	quality := req.Quality
 	if quality <= 0 {
 		quality = 95
 	}
-	if err := codec.Save(out, req.OutputPath, codec.SaveOptions{Quality: quality, SRGB: true}); err != nil {
+	if err := codec.SaveContext(ctx, out, req.OutputPath, codec.SaveOptions{Quality: quality, SRGB: true}); err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("WRITE_FAILED", err.Error())
 	}
 	res := OK()

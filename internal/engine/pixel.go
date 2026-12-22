@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"image/color"
@@ -46,6 +47,8 @@ type PixelRequest struct {
 	PalettePreset string `json:"palette_preset,omitempty"`
 	// ExportScale applies crisp nearest-neighbor integer upscaling (1, 2, 4, 8) after pixelation.
 	ExportScale int `json:"export_scale,omitempty"`
+	// Context cancels a job in flight; nil means no cancellation.
+	Context context.Context `json:"-"`
 }
 
 // PixelHardwarePalettes maps hardware preset keys to fixed retro/e-ink color palettes.
@@ -71,11 +74,21 @@ type PixelResult struct {
 }
 
 func Pixelate(req PixelRequest) PixelResult {
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return PixelResult{Result: cancelResult()}
+	}
 	if strings.TrimSpace(req.InputPath) == "" || strings.TrimSpace(req.OutputPath) == "" {
 		return PixelResult{Result: Fail("BAD_INPUT", "缺少输入或输出路径")}
 	}
-	opened, err := codec.OpenSRGB(req.InputPath)
+	opened, err := codec.OpenSRGBContext(ctx, req.InputPath)
 	if err != nil {
+		if contextDone(ctx) {
+			return PixelResult{Result: cancelResult()}
+		}
 		return PixelResult{Result: Fail("READ_FAILED", err.Error())}
 	}
 	if req.TrueBitDepth && req.StrictBlackWhite {
@@ -85,7 +98,13 @@ func Pixelate(req PixelRequest) PixelResult {
 	}
 	img, colors, depth, err := RenderPixelArt(opened.Image, req)
 	if err != nil {
+		if contextDone(ctx) {
+			return PixelResult{Result: cancelResult()}
+		}
 		return PixelResult{Result: Fail("PIXEL_FAILED", err.Error())}
+	}
+	if contextDone(ctx) {
+		return PixelResult{Result: cancelResult()}
 	}
 	target := req.OutputPath
 	format := normalizeFormat(strings.TrimPrefix(filepath.Ext(target), "."))
@@ -97,7 +116,10 @@ func Pixelate(req PixelRequest) PixelResult {
 			return PixelResult{Result: Fail("WRITE_FAILED", err.Error())}
 		}
 	} else {
-		if err := codec.Save(img, target, codec.SaveOptions{Quality: defaultQuality(req.Quality, 95), SRGB: true}); err != nil {
+		if err := codec.SaveContext(ctx, img, target, codec.SaveOptions{Quality: defaultQuality(req.Quality, 95), SRGB: true}); err != nil {
+			if contextDone(ctx) {
+				return PixelResult{Result: cancelResult()}
+			}
 			return PixelResult{Result: Fail("WRITE_FAILED", err.Error())}
 		}
 	}
@@ -109,6 +131,9 @@ func Pixelate(req PixelRequest) PixelResult {
 }
 
 func RenderPixelArt(src image.Image, req PixelRequest) (image.Image, int, int, error) {
+	if contextDone(req.Context) {
+		return nil, 0, 0, req.Context.Err()
+	}
 	if src == nil {
 		return nil, 0, 0, fmt.Errorf("缺少输入图像")
 	}

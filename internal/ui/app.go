@@ -1,4 +1,4 @@
-// Package ui is the Lobe MyGo native interface of ImageFlow.
+// Package ui is the MyGo native interface of ImageFlow.
 package ui
 
 import (
@@ -14,7 +14,7 @@ import (
 	"github.com/egoist/mygo"
 	mygostyle "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 
 	"github.com/lllll081926i/imageflow-go/internal/appcache"
 	"github.com/lllll081926i/imageflow-go/internal/batch"
@@ -34,7 +34,7 @@ type Tool interface {
 	// Name is the label in the side navigation and the page title.
 	Name() string
 	// Icon is the nav glyph.
-	Icon() *myui.SVG
+	Icon() *icons.Glyph
 	// Panel builds the tool's parameters.
 	Panel(a *App)
 	// PreviewCaption describes what the preview will hold, shown in the preview
@@ -61,6 +61,8 @@ type previewWidget interface {
 type App struct {
 	clipboardCache appcache.Session
 	cacheJob       studioJob[appcache.Report]
+	sourceTestJob  studioJob[string]
+	sourceTestSeq  int
 	cacheVersion   uint64
 	cacheNextScan  time.Time
 	cacheCleaning  atomic.Bool
@@ -114,6 +116,13 @@ type App struct {
 	pageEnterY          float32
 	fileLayout          int
 	fileSelection       int
+	fileFilter          int
+	fileFilterSig       *myui.Signal[int]
+	retryFailedOnly     bool
+	// scrollStates remembers each page's scroll container position so switching
+	// tools or opening settings and returning restores where the reader was.
+	// Created and read on the UI thread only, like the rest of the view state.
+	scrollStates        map[string]*myui.ScrollState
 	studioPreview       studioJob[image.Image]
 	studioOutput        image.Image
 	studioSourceVersion uint64
@@ -218,32 +227,36 @@ type App struct {
 	railSuppressClick bool
 
 	// Reactive signals driving MyGo 1.0 views. Lazily initialized by ensureSignals.
-	sigOnce             sync.Once
-	activeSig           *myui.Signal[int]
-	showSettingsSig     *myui.Signal[bool]
-	showHomeSig         *myui.Signal[bool]
-	searchQuerySig      *myui.Signal[string]
-	railCollapsedSig    *myui.Signal[bool]
-	fileLayoutSig       *myui.Signal[int]
-	railOrderRev        *myui.Signal[int]
-	railDragRev         *myui.Signal[int]
-	panelRevSig         *myui.Signal[int]
-	settingsRevSig      *myui.Signal[int]
-	itemsRevSig         *myui.Signal[uint64]
-	previewPathSig      *myui.Signal[string]
-	previewRevSig       *myui.Signal[uint64]
-	statusSig           *myui.Signal[string]
-	savedFlashSig       *myui.Signal[string]
-	runningSig          *myui.Signal[bool]
-	importingSig        *myui.Signal[bool]
-	progressSig         *myui.Signal[float32]
-	progressLabelSig    *myui.Signal[string]
-	updateSig           *myui.Signal[uint64]
-	railRevealSig       *myui.Signal[int]
-	reducedMotionSig    *myui.Signal[bool]
-	lastPillY           float32
-	hasLastPillY        bool
-	postUI              func(func())
+	sigOnce          sync.Once
+	activeSig        *myui.Signal[int]
+	showSettingsSig  *myui.Signal[bool]
+	showHomeSig      *myui.Signal[bool]
+	searchQuerySig   *myui.Signal[string]
+	railCollapsedSig *myui.Signal[bool]
+	fileLayoutSig    *myui.Signal[int]
+	railOrderRev     *myui.Signal[int]
+	railDragRev      *myui.Signal[int]
+	panelRevSig      *myui.Signal[int]
+	settingsRevSig   *myui.Signal[int]
+	itemsRevSig      *myui.Signal[uint64]
+	previewPathSig   *myui.Signal[string]
+	previewRevSig    *myui.Signal[uint64]
+	statusSig        *myui.Signal[string]
+	savedFlashSig    *myui.Signal[string]
+	runningSig       *myui.Signal[bool]
+	importingSig     *myui.Signal[bool]
+	progressSig      *myui.Signal[float32]
+	progressLabelSig *myui.Signal[string]
+	updateSig        *myui.Signal[uint64]
+	railRevealSig    *myui.Signal[int]
+	reducedMotionSig *myui.Signal[bool]
+	lastPillY        float32
+	hasLastPillY     bool
+	postUI           func(func())
+	// postMu guards posted and postUI: posts may come from background
+	// goroutines while the view mounts or a test swaps windows.
+	postMu              sync.Mutex
+	posted              []func()
 	railLongPressCancel func()
 	activePanelScope    *controlScope
 }
@@ -365,6 +378,12 @@ func (a *App) SaveCollage(c settings.Collage) {
 }
 
 // flushCollage writes the pending collage parameters, if any.
+//
+// It may run from the debounce timer's goroutine, so it only writes Session
+// (which owns its own lock). App.Settings and settingsBase are UI-thread state:
+// writing them here raced with Sync/SaveSettings. persistSettings merges by
+// comparing fields against settingsBase, so a collage left untouched on the
+// settings page never overwrites what this function stored.
 func (a *App) flushCollage() {
 	a.collageMu.Lock()
 	pending := a.collagePending
@@ -382,10 +401,6 @@ func (a *App) flushCollage() {
 		a.Invalidate()
 		return
 	}
-	a.collageMu.Lock()
-	a.settingsBase.Collage = value
-	a.Settings.Collage = value
-	a.collageMu.Unlock()
 }
 
 // FlushCollage writes the pending collage parameters now, for shutdown.
@@ -551,6 +566,7 @@ func (a *App) setStudioPreview(toolID string, img image.Image) {
 
 // NewApp builds the application shell with every tool registered.
 func NewApp(s settings.Settings) *App {
+	engine.SetExtraFontFiles(s.CustomFonts)
 	a := &App{
 		Session:      batch.NewSession(s),
 		Thumbs:       thumbs.New(),
@@ -699,6 +715,7 @@ func (a *App) ensureSignals() {
 		a.searchQuerySig = myui.NewSignal(a.searchQuery)
 		a.railCollapsedSig = myui.NewSignal(a.railCollapsed)
 		a.fileLayoutSig = myui.NewSignal(a.fileLayout)
+		a.fileFilterSig = myui.NewSignal(a.fileFilter)
 		a.railOrderRev = myui.NewSignal(0)
 		a.railDragRev = myui.NewSignal(0)
 		a.panelRevSig = myui.NewSignal(0)
@@ -723,15 +740,33 @@ func (a *App) post(fn func()) {
 	if fn == nil {
 		return
 	}
-	if a.postUI != nil {
-		a.postUI(fn)
+	// The queue belongs to App, not to whichever view mounted last: a post sent
+	// while the previous target is being replaced must still run on the next
+	// frame instead of being stranded in a queue nobody drains again.
+	a.postMu.Lock()
+	a.posted = append(a.posted, fn)
+	ui, window := a.postUI, a.Window
+	a.postMu.Unlock()
+	if ui != nil {
+		ui(a.drainPosted)
 		return
 	}
-	if a.Window != nil {
-		a.Window.Update(fn)
+	if window != nil {
+		window.Update(a.drainPosted)
 		return
 	}
-	fn()
+	a.drainPosted()
+}
+
+// drainPosted runs every queued post on the UI thread, in order.
+func (a *App) drainPosted() {
+	a.postMu.Lock()
+	list := a.posted
+	a.posted = nil
+	a.postMu.Unlock()
+	for _, fn := range list {
+		fn()
+	}
 }
 
 func (a *App) panelRev() int {
@@ -772,6 +807,18 @@ func (a *App) syncPanelControls() {
 	a.bumpPanel()
 }
 
+func (a *App) scrollState(key string) *myui.ScrollState {
+	if a.scrollStates == nil {
+		a.scrollStates = make(map[string]*myui.ScrollState)
+	}
+	state := a.scrollStates[key]
+	if state == nil {
+		state = myui.NewScrollState()
+		a.scrollStates[key] = state
+	}
+	return state
+}
+
 // Sync pushes current plain Go state into reactive signals on the UI thread.
 func (a *App) Sync() {
 	a.ensureSignals()
@@ -805,6 +852,9 @@ func (a *App) Sync() {
 	}
 	if a.fileLayout != a.fileLayoutSig.Peek() {
 		a.fileLayoutSig.Set(a.fileLayout)
+	}
+	if a.fileFilter != a.fileFilterSig.Peek() {
+		a.fileFilterSig.Set(a.fileFilter)
 	}
 	if a.Settings.UIReducedMotion != a.reducedMotionSig.Peek() {
 		a.reducedMotionSig.Set(a.Settings.UIReducedMotion)
@@ -851,10 +901,34 @@ func (a *App) View() {
 	// Seed root signals from current fields at mount time so mutations made before
 	// opening a window or Tester (e.g. ShowSettings/Active after AddPaths) are never stale.
 	a.sigOnce = sync.Once{}
+	// Scroll memories belong to the mounted view like its signals do: a new
+	// mount (or a test swapping testers) starts fresh instead of sharing live
+	// ScrollState objects with the previous window.
+	a.scrollStates = nil
 	a.ensureSignals()
 	c := myui.Current()
+	a.postMu.Lock()
 	a.postUI = c.Post
+	a.postMu.Unlock()
+	a.drainPosted()
 	c.SetThemes(brandTheme(false), brandTheme(true))
+	// Let the engine's own transitions (hover states, scroll glides, Enter/Exit)
+	// follow the app's 减弱动效 switch and the desktop's reduced-motion preference.
+	// Without this, engine-level motion only followed the desktop and the app's
+	// setting had to be re-implemented at every call site.
+	applyMotionSetting := func(reduced bool) {
+		if reduced {
+			c.SetMotion(myui.MotionReduced)
+		} else {
+			c.SetMotion(myui.MotionSystem)
+		}
+	}
+	applyMotionSetting(a.Settings.UIReducedMotion)
+	myui.Watch(func() bool { return a.reducedMotionSig.Get() }, func(reduced, previous bool) {
+		if reduced != previous {
+			applyMotionSetting(reduced)
+		}
+	})
 	myui.Shortcut(myui.Cmd, myui.KeyK, func() {
 		if !a.ShowHome {
 			a.ShowHome = true
@@ -1101,7 +1175,7 @@ var railWidthSpring = myui.Animation{
 //
 // Every built-in widget (switch, slider, checkbox, focus ring, text selection)
 // reads these tokens, so one assignment here is what keeps the whole window on
-// the single brand blue instead of Lobe's near-black default.
+// the single brand blue instead of a near-black default.
 func brandTheme(dark bool) *myui.Theme {
 	st := newStyle(dark)
 	base := myui.LightTheme()
@@ -1132,7 +1206,7 @@ func brandTheme(dark bool) *myui.Theme {
 	base.Success = st.Success
 	base.Warning = st.Warning
 	base.Danger = st.Danger
-	// Lobe's default control radius (8) is tighter than this system's 12, which
+	// A control radius of 8 is tighter than this system's 12, which
 	// made inputs and switches read as a different app's widgets.
 	base.Radius = st.RadiusControl
 	return base
@@ -1205,7 +1279,7 @@ func (a *App) rail(st style, widthFn func() float32) {
 		myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(2), mygostyle.Padding(2, 0, 6, 0)).Children(func() {
 			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(1), mygostyle.Background(st.DividerTop), mygostyle.Margin(0, 4, 6, 4))
 			a.homeEntry(st, labelAlphaFn)
-			a.railFooterItem(st, "rail-settings", lucide.Settings(), "全局设置", func() bool {
+			a.railFooterItem(st, "rail-settings", icons.Settings(), "全局设置", func() bool {
 				return a.showSettingsSig.Get()
 			}, labelAlphaFn, func() {
 				a.ShowSettings = !a.ShowSettings
@@ -1213,10 +1287,10 @@ func (a *App) rail(st style, widthFn func() float32) {
 				a.Sync()
 			})
 			myui.DynamicOn(a.railCollapsedSig.Get, func(collapsed bool) {
-				icon := lucide.PanelLeft()
+				icon := icons.PanelLeft()
 				label := "收起侧栏"
 				if collapsed {
-					icon = lucide.PanelLeftOpen()
+					icon = icons.PanelLeftOpen()
 					label = "展开侧栏"
 				}
 				a.railFooterItem(st, "rail-collapse", icon, label, nil, labelAlphaFn, func() {
@@ -1391,14 +1465,14 @@ func (a *App) railGroupHeader(st style, key string, labelAlphaFn func() float32)
 			myui.LiveOpacity(labelAlphaFn),
 		).Label(group.Label).Expanded(open).FocusRingColor(st.Brand).FocusRingOffset(1)
 		row.Children(func() {
-			myui.Icon(group.Icon()).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.TextColor(st.TextDim))
+			icons.View(group.Icon()).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.TextColor(st.TextDim))
 			myui.Text(group.Label).Style(mygostyle.FontSize(11), mygostyle.FontWeight(600), mygostyle.LetterSpacing(0.2), mygostyle.TextColor(st.TextDim), mygostyle.NoWrap(true))
 			myui.Spacer().Style(mygostyle.Grow(1))
-			icon := lucide.ChevronDown()
+			icon := icons.ChevronDown()
 			if !open {
-				icon = lucide.ChevronRight()
+				icon = icons.ChevronRight()
 			}
-			chev := myui.Icon(icon).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.TextColor(st.TextDim))
+			chev := icons.View(icon).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.TextColor(st.TextDim))
 			if !motionReduced {
 				chev.ContentTransition(fadeMotion)
 			}
@@ -1520,7 +1594,7 @@ func (a *App) railItem(st style, row railRow, tool Tool, labelAlphaFn, selectAlp
 			)),
 		).Children(func() {
 			if icon := tool.Icon(); icon != nil {
-				myui.Icon(icon).Style(
+				icons.View(icon).Style(
 					mygostyle.Width(17),
 					mygostyle.Height(17),
 					mygostyle.TextColor(func() mygostyle.Color {
@@ -1547,7 +1621,7 @@ func (a *App) railItem(st style, row railRow, tool Tool, labelAlphaFn, selectAlp
 	a.railRowGesture(item, toolIndex)
 	myui.Watch(func() int { return a.railRevealSig.Get() }, func(v, _ int) {
 		if v == toolIndex {
-			item.ScrollIntoView(myui.ScrollIntoViewOptions{})
+			item.ScrollIntoView(myui.ScrollIntoViewOptions{Animation: &myui.Smooth})
 			a.railRevealTool = -1
 		}
 	})
@@ -1616,7 +1690,7 @@ func (a *App) railRowGesture(item myui.Element, toolIndex int) {
 	})
 }
 
-func (a *App) railFooterItem(st style, key string, icon *myui.SVG, text string, activeFn func() bool, labelAlphaFn func() float32, onClick func()) {
+func (a *App) railFooterItem(st style, key string, icon *icons.Glyph, text string, activeFn func() bool, labelAlphaFn func() float32, onClick func()) {
 	var highlightFn func() float32
 	if activeFn == nil {
 		highlightFn = func() float32 { return 0 }
@@ -1689,7 +1763,7 @@ func (a *App) railFooterItem(st style, key string, icon *myui.SVG, text string, 
 			mygostyle.Justify(mygostyle.Center),
 			mygostyle.Align(mygostyle.Center),
 		).Children(func() {
-			myui.Icon(icon).Style(
+			icons.View(icon).Style(
 				mygostyle.Width(19),
 				mygostyle.Height(19),
 				mygostyle.TextColor(func() mygostyle.Color {
@@ -1940,8 +2014,8 @@ func (a *App) dropAreaCompact(st style) {
 				defer beginControlScope(scope)()
 				segmentedSwitchCompact(&a.fileLayout, []string{"列表", "网格", "紧凑"})
 			})
-			compactGhostButton(st, "添加更多", lucide.Plus(), a.pickFiles)
-			compactGhostButton(st, "选择文件夹", lucide.FolderOpen(), a.pickDirectory)
+			compactGhostButton(st, "添加更多", icons.Plus(), a.pickFiles)
+			compactGhostButton(st, "选择文件夹", icons.FolderOpen(), a.pickDirectory)
 		})
 		a.fileBrowser(st, nil)
 	})
@@ -1981,7 +2055,7 @@ func (a *App) inputHeader(st style) {
 					return "默认输出到源文件同目录"
 				}
 				myui.Row().Style(mygostyle.Height(26), mygostyle.Padding(0, 9, 0, 9), mygostyle.Radius(999), mygostyle.Align(mygostyle.Center), mygostyle.Gap(5), mygostyle.Background(st.Recessed), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.DividerTop)).Tooltip(outTip).Children(func() {
-					myui.Icon(lucide.Folder()).Style(mygostyle.Width(11), mygostyle.Height(11), mygostyle.TextColor(st.TextDim))
+					icons.View(icons.Folder()).Style(mygostyle.Width(11), mygostyle.Height(11), mygostyle.TextColor(st.TextDim))
 					myui.Text(func() string {
 						_ = a.settingsRevSig.Get()
 						if dir := a.outputFolder(); dir != "" {
@@ -1991,33 +2065,33 @@ func (a *App) inputHeader(st style) {
 					}).Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextSub), mygostyle.NoWrap(true))
 				})
 			})
-			a.ghostButtonState(st, "选择输出位置", lucide.FolderOpen(), false, false, a.pickOutputDirectory).
+			a.ghostButtonState(st, "选择输出位置", icons.FolderOpen(), false, false, a.pickOutputDirectory).
 				Disabled(func() bool { return a.runningSig.Get() })
 			if upscaleTool, ok := tool.(*UpscaleTool); ok {
-				a.ghostButtonState(st, "粘贴图片", lucide.ClipboardPaste(), false, false, func() { upscaleTool.pasteClipboard(a, cb) }).
+				a.ghostButtonState(st, "粘贴图片", icons.ClipboardPaste(), false, false, func() { upscaleTool.pasteClipboard(a, cb) }).
 					Disabled(func() bool { return a.runningSig.Get() })
 			} else {
 				myui.Show(func() bool { w := sizeReader.Get().Width; return w == 0 || w >= 1200 }, func() {
-					a.ghostButtonState(st, "粘贴", lucide.ClipboardPaste(), false, false, func() { a.pasteClipboardImage(cb) }).
+					a.ghostButtonState(st, "粘贴", icons.ClipboardPaste(), false, false, func() { a.pasteClipboardImage(cb) }).
 						Disabled(func() bool { return a.runningSig.Get() }).Tooltip("从剪贴板导入图片 (Ctrl+V)")
 				})
 			}
 			myui.Show(func() bool { _ = a.itemsRevSig.Get(); return a.Session.Len() > 0 }, func() {
-				a.ghostButtonState(st, "清空", lucide.Trash2(), false, false, a.clearInputs).
+				a.ghostButtonState(st, "清空", icons.Trash2(), false, false, a.clearInputs).
 					Disabled(func() bool { return a.runningSig.Get() })
 			})
 		})
 }
 
-func ghostButtonOf(st style, text string, icon *myui.SVG, onClick func()) myui.Element {
+func ghostButtonOf(st style, text string, icon *icons.Glyph, onClick func()) myui.Element {
 	return ghostButtonOfState(st, text, icon, false, false, onClick)
 }
 
-func (a *App) ghostButton(st style, text string, icon *myui.SVG, onClick func()) myui.Element {
+func (a *App) ghostButton(st style, text string, icon *icons.Glyph, onClick func()) myui.Element {
 	return ghostButtonOfState(st, text, icon, false, false, onClick)
 }
 
-func (a *App) ghostButtonState(st style, text string, icon *myui.SVG, disabled, loading bool, onClick func()) myui.Element {
+func (a *App) ghostButtonState(st style, text string, icon *icons.Glyph, disabled, loading bool, onClick func()) myui.Element {
 	return ghostButtonOfState(st, text, icon, disabled, loading, onClick)
 }
 
@@ -2101,7 +2175,7 @@ func (a *App) dropArea(st style) {
 					}),
 					motionAttr(myui.Animate(&myui.Transition{Animation: hoverPose, Pose: true})),
 				).Children(func() {
-					myui.Icon(lucide.Upload()).Style(mygostyle.Width(26), mygostyle.Height(26), mygostyle.TextColor(st.Brand))
+					icons.View(icons.Upload()).Style(mygostyle.Width(26), mygostyle.Height(26), mygostyle.TextColor(st.Brand))
 				})
 				myui.Text(func() string {
 					if dragging.Get() {
@@ -2110,8 +2184,8 @@ func (a *App) dropArea(st style) {
 					return workflowFor(a.ActiveTool()).input
 				}).Style(mygostyle.FontSize(13.5), mygostyle.FontWeight(500), mygostyle.TextColor(st.TextSub))
 				myui.Row().Style(mygostyle.Gap(8), mygostyle.Padding(2, 0, 2, 0)).Children(func() {
-					a.ghostButton(st, "添加文件", lucide.Plus(), a.pickFiles)
-					a.ghostButton(st, "添加文件夹", lucide.FolderOpen(), a.pickDirectory)
+					a.ghostButton(st, "添加文件", icons.Plus(), a.pickFiles)
+					a.ghostButton(st, "添加文件夹", icons.FolderOpen(), a.pickDirectory)
 				})
 				myui.Text("JPG · PNG · WebP · AVIF · HEIC · GIF").
 					Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim))
@@ -2122,23 +2196,29 @@ func (a *App) dropArea(st style) {
 				cntText := myui.Text(func() string {
 					_ = a.itemsRevSig.Get()
 					_ = a.activeSig.Get()
-					return fmt.Sprintf("%d 个文件", len(a.visibleInputRows()))
+					_ = a.fileFilterSig.Get()
+					total := len(a.visibleInputRows())
+					shown := len(a.browserInputRows())
+					if shown != total {
+						return fmt.Sprintf("%d / %d 个文件", shown, total)
+					}
+					return fmt.Sprintf("%d 个文件", total)
 				}).Style(mygostyle.FontSize(11), mygostyle.FontWeight(500), mygostyle.TextColor(st.TextDim))
 				if !motionReduced {
 					cntText.ContentTransition(numericMotion)
 				}
 				myui.Spacer().Style(mygostyle.Grow(1))
-				compactGhostButton(st, "按名", lucide.ArrowDown(), func() {
+				compactGhostButton(st, "按名", icons.ArrowDown(), func() {
 					a.Session.Sort("name")
 					a.syncItems()
 					a.SetStatus("已按名称排序")
 				}).Disabled(func() bool { return a.runningSig.Get() || a.importingSig.Get() })
-				compactGhostButton(st, "按体积", lucide.ArrowDown(), func() {
+				compactGhostButton(st, "按体积", icons.ArrowDown(), func() {
 					a.Session.Sort("size")
 					a.syncItems()
 					a.SetStatus("已按体积排序")
 				}).Disabled(func() bool { return a.runningSig.Get() || a.importingSig.Get() })
-				compactGhostButton(st, "倒序", lucide.ArrowLeftRight(), func() {
+				compactGhostButton(st, "倒序", icons.ArrowLeftRight(), func() {
 					a.Session.Sort("reverse")
 					a.syncItems()
 					a.SetStatus("已翻转顺序")
@@ -2148,7 +2228,17 @@ func (a *App) dropArea(st style) {
 					defer beginControlScope(scope)()
 					segmentedSwitchCompact(&a.fileLayout, []string{"列表", "网格", "紧凑"})
 				})
-				compactGhostButton(st, "添加更多", lucide.Plus(), a.pickFiles)
+				myui.Box().Style(mygostyle.Width(196)).Key("file-filter").Children(func() {
+					scope := &controlScope{onChange: func() { a.fileFilterSig.Set(a.fileFilter) }}
+					defer beginControlScope(scope)()
+					segmentedSwitchCompact(&a.fileFilter, []string{"全部", "失败", "完成", "待处理"})
+				})
+				if failed := a.failedInputCount(); failed > 0 {
+					compactGhostButton(st, fmt.Sprintf("重试失败(%d)", failed), icons.RefreshCw(), a.retryFailed).Disabled(func() bool {
+						return a.runningSig.Get() || a.importingSig.Get()
+					})
+				}
+				compactGhostButton(st, "添加更多", icons.Plus(), a.pickFiles)
 			})
 			a.fileBrowser(st, nil)
 		})
@@ -2277,12 +2367,28 @@ func (a *App) settingsCard(st style, tool Tool) {
 			}
 		})
 	}
+	if ht, ok := tool.(historyTool); ok {
+		myui.Shortcut(myui.Cmd, myui.KeyZ, func() {
+			if ht.CanUndo() {
+				ht.Undo(a)
+				a.syncPanelControls()
+				a.Invalidate()
+			}
+		})
+		myui.Shortcut(myui.Cmd|myui.Shift, myui.KeyZ, func() {
+			if ht.CanRedo() {
+				ht.Redo(a)
+				a.syncPanelControls()
+				a.Invalidate()
+			}
+		})
+	}
 	presetBarOpen := myui.NewSignal(false)
 	card.Children(func() {
 		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.MinHeight(52), headerPadAttr, mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
 			myui.Row().Style(mygostyle.Width(28), mygostyle.Height(28), mygostyle.Radius(st.RadiusPill), mygostyle.NoShrink(true), mygostyle.Justify(mygostyle.Center), mygostyle.Align(mygostyle.Center), mygostyle.Background(featureTintPlate(a.Active, st))).Children(func() {
 				if icon := tool.Icon(); icon != nil {
-					myui.Icon(icon).Style(mygostyle.Width(15), mygostyle.Height(15), mygostyle.TextColor(featureTint(a.Active, st)))
+					icons.View(icon).Style(mygostyle.Width(15), mygostyle.Height(15), mygostyle.TextColor(featureTint(a.Active, st)))
 				}
 			})
 			myui.Text(tool.Name()).Style(mygostyle.FontSize(14), mygostyle.FontWeight(600), mygostyle.TextColor(st.Text), mygostyle.NoWrap(true))
@@ -2295,19 +2401,24 @@ func (a *App) settingsCard(st style, tool Tool) {
 					return
 				}
 				if caption := strings.TrimSpace(tool.PreviewCaption(a)); caption != "" {
-					myui.Row().Style(mygostyle.NoShrink(true), mygostyle.Padding(3, 8, 3, 8), mygostyle.Radius(999), mygostyle.Background(st.Recessed), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.DividerTop)).Tooltip(caption).Children(func() {
+					myui.Row().Style(mygostyle.NoShrink(true), mygostyle.Padding(3, 8, 3, 8), mygostyle.Radius(999), mygostyle.Background(st.Recessed), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.DividerTop)).Tooltip(caption).TooltipFollowsPointer().Children(func() {
 						myui.Text(truncate(caption, 20)).Style(mygostyle.FontSize(10.5), mygostyle.FontWeight(500), mygostyle.TextColor(st.TextSub), mygostyle.NoWrap(true))
 					})
 				}
 			})
 			a.toolState.renderHeaderActions(a, st, tool, presetBarOpen)
+			a.renderHistoryActions(st, tool)
 		})
 		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(1), mygostyle.Background(st.DividerTop))
 		a.toolState.renderPresetBar(a, st, tool, presetBarOpen)
 		myui.ScrollView().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), motionAttr(springSoftAttr)).
+			TrackScroll(a.scrollState("panel-" + tool.ID())).
 			Key(fmt.Sprintf("panel-%d", a.Active)).Children(func() {
 			myui.Column().Style(mygostyle.Width(mygostyle.Fill), bodyPadAttr, mygostyle.Gap(12)).Children(func() {
 				scope := &controlScope{onChange: func() {
+					if h, ok := tool.(historyTool); ok {
+						h.RecordHistory()
+					}
 					a.bumpPanel()
 					a.toolState.scheduleSave(a, tool)
 				}}
@@ -2322,6 +2433,9 @@ func (a *App) settingsCard(st style, tool Tool) {
 					defer beginControlScope(scope)()
 					tool.Panel(a)
 				}()
+				if h, ok := tool.(historyTool); ok {
+					h.RecordHistory()
+				}
 			})
 		})
 		a.actionBar(st)
@@ -2335,26 +2449,26 @@ func (a *App) operationFeedback(st style) {
 			return
 		}
 		tint := st.TextSub
-		icon := lucide.Info()
+		icon := icons.Info()
 		kind := "info"
 		busy := strings.Contains(text, "正在")
 		switch {
 		case strings.Contains(text, "失败"):
 			tint = st.Danger
-			icon = lucide.CircleX()
+			icon = icons.CircleX()
 			kind = "error"
 		case busy:
 			tint = st.Brand
 			kind = "busy"
 		case strings.Contains(text, "没有找到") || strings.Contains(text, "先添加") || strings.Contains(text, "为空"):
 			tint = st.Warning
-			icon = lucide.TriangleAlert()
+			icon = icons.TriangleAlert()
 			kind = "warn"
 		case strings.Contains(text, "完成") || strings.Contains(text, "已保存") ||
 			strings.Contains(text, "已更新") || strings.Contains(text, "已生成") ||
 			strings.Contains(text, "已添加") || strings.Contains(text, "已清空"):
 			tint = st.Success
-			icon = lucide.CircleCheck()
+			icon = icons.CircleCheck()
 			kind = "ok"
 		}
 		bg := st.Section
@@ -2379,7 +2493,7 @@ func (a *App) operationFeedback(st style) {
 			if busy {
 				loadingIcon(13, tint)
 			} else {
-				myui.Icon(icon).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.NoShrink(true), mygostyle.TextColor(tint))
+				icons.View(icon).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.NoShrink(true), mygostyle.TextColor(tint))
 			}
 			myui.Text(text).Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.FontSize(11.5), mygostyle.TextColor(tint), mygostyle.SingleLine(true))
 		})
@@ -2451,7 +2565,7 @@ func (a *App) actionBar(st style) {
 						motionAttr(springTapAttr),
 					).Label(cancelLabel)
 					run.Children(func() {
-						myui.Icon(lucide.X()).Style(mygostyle.Width(16), mygostyle.Height(16), mygostyle.TextColor(st.Danger))
+						icons.View(icons.X()).Style(mygostyle.Width(16), mygostyle.Height(16), mygostyle.TextColor(st.Danger))
 						myui.Text(cancelLabel).Style(mygostyle.FontSize(14), mygostyle.FontWeight(600), mygostyle.TextColor(st.Text))
 					})
 					run.OnClick(func() {
@@ -2478,14 +2592,14 @@ func (a *App) actionBar(st style) {
 						a.StartSingle()
 					})
 					singleBtn.Children(func() {
-						myui.Icon(lucide.FileOutput()).Style(mygostyle.Width(17), mygostyle.Height(17), mygostyle.TextColor(st.TextSub))
+						icons.View(icons.FileOutput()).Style(mygostyle.Width(17), mygostyle.Height(17), mygostyle.TextColor(st.TextSub))
 					})
 				}
 				if a.completedOutputPath() != "" {
 					if len(a.queueableOutputs()) > 0 {
-						a.ghostButton(st, "送入队列", lucide.ArrowUpRight(), a.sendOutputsToQueue).Tooltip("将结果图载入输入队列，切到下一工具继续处理")
+						a.ghostButton(st, "送入队列", icons.ArrowUpRight(), a.sendOutputsToQueue).Tooltip("将结果图载入输入队列，切到下一工具继续处理")
 					}
-					a.ghostButton(st, "查看结果", lucide.FolderOpen(), a.openCompletedOutput)
+					a.ghostButton(st, "查看结果", icons.FolderOpen(), a.openCompletedOutput)
 				}
 			})
 		})
@@ -2502,16 +2616,12 @@ func (a *App) ActiveTool() Tool {
 
 // Invalidate asks the window for a new frame and synchronizes 1.0 signals on the UI thread.
 func (a *App) Invalidate() {
-	if a.postUI != nil || a.Window != nil {
-		a.post(func() {
-			a.Sync()
-			if a.Window != nil {
-				a.Window.Invalidate()
-			}
-		})
-		return
-	}
-	a.Sync()
+	a.post(func() {
+		a.Sync()
+		if a.Window != nil {
+			a.Window.Invalidate()
+		}
+	})
 }
 
 // hexOf turns a UI colour into the "#RRGGBB" form the engines take.

@@ -297,4 +297,3 @@ func cutoutMessage(coverage float64) string {
 		return ""
 	}
 }
-

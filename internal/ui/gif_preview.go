@@ -10,26 +10,28 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 
 	"github.com/lllll081926i/imageflow-go/internal/engine"
 )
 
 // gifTimelineState isolates GIF/APNG/WebP/MP4 frame scrubbing and playback preview from GIFTool form parameters.
 type gifTimelineState struct {
-	animJob    studioJob[*engine.Animation]
-	mp4Job     studioJob[image.Image]
-	bmp        bitmapSlot
-	handle     myui.Element
-	barHandle  myui.Element
-	frameIdx   int
-	videoSec   float64
-	playing    bool
-	dragging   bool
-	lastPath   string
-	rev        *myui.Signal[uint64]
-	playMu     sync.Mutex
-	playStopCh chan struct{}
+	animJob     studioJob[*engine.Animation]
+	mp4Job      studioJob[image.Image]
+	bmp         bitmapSlot
+	handle      myui.Element
+	barHandle   myui.Element
+	frameIdx    int
+	videoSec    float64
+	playing     bool
+	dragging    bool
+	lastPath    string
+	rev         *myui.Signal[uint64]
+	playMu      sync.Mutex
+	loop        *myui.FrameLoop
+	playDelays  []int
+	playElapsed time.Duration
 }
 
 func (g *gifTimelineState) stopAll() {
@@ -41,23 +43,29 @@ func (g *gifTimelineState) stopAll() {
 
 func (g *gifTimelineState) stopPlayback() {
 	g.playMu.Lock()
-	if g.playStopCh != nil {
-		close(g.playStopCh)
-		g.playStopCh = nil
-	}
 	g.playing = false
+	g.playElapsed = 0
+	loop := g.loop
 	g.playMu.Unlock()
+	if loop != nil {
+		loop.Stop()
+	}
 }
 
+// togglePlayback drives GIF/APNG/WebP playback from the engine's frame loop
+// instead of a timer goroutine: frames are sampled at display cadence from the
+// elapsed time, so 240 Hz displays get responsive controls and playback stays
+// on the animation's real delays whatever the refresh rate.
 func (g *gifTimelineState) togglePlayback(a *App, anim *engine.Animation, bump func()) {
 	g.playMu.Lock()
 	if g.playing {
-		if g.playStopCh != nil {
-			close(g.playStopCh)
-			g.playStopCh = nil
-		}
 		g.playing = false
+		g.playElapsed = 0
+		loop := g.loop
 		g.playMu.Unlock()
+		if loop != nil {
+			loop.Stop()
+		}
 		bump()
 		return
 	}
@@ -65,32 +73,53 @@ func (g *gifTimelineState) togglePlayback(a *App, anim *engine.Animation, bump f
 		g.playMu.Unlock()
 		return
 	}
-	stop := make(chan struct{})
-	g.playStopCh = stop
+	delays := make([]int, len(anim.Frames))
+	for i, frame := range anim.Frames {
+		delays[i] = frame.Delay
+	}
+	g.playDelays = delays
+	g.playElapsed = 0
 	g.playing = true
+	loop := g.loop
 	g.playMu.Unlock()
+	if loop != nil {
+		loop.Start()
+	}
 	bump()
+}
 
-	go func() {
-		for {
-			g.playMu.Lock()
-			idx := g.frameIdx
-			g.playMu.Unlock()
-			delayMS := 80
-			if idx >= 0 && idx < len(anim.Frames) && anim.Frames[idx].Delay > 0 {
-				delayMS = max(20, anim.Frames[idx].Delay)
-			}
-			select {
-			case <-stop:
-				return
-			case <-time.After(time.Duration(delayMS) * time.Millisecond):
-				g.playMu.Lock()
-				g.frameIdx = (g.frameIdx + 1) % len(anim.Frames)
-				g.playMu.Unlock()
-				a.post(bump)
-			}
+// playbackFrame advances playback by the frame delta and reports whether the
+// loop should keep running. It is called by the window's frame loop.
+func (g *gifTimelineState) playbackFrame(delta time.Duration, bump func()) bool {
+	g.playMu.Lock()
+	if !g.playing || len(g.playDelays) == 0 {
+		g.playing = false
+		g.playMu.Unlock()
+		return false
+	}
+	if delta <= 0 {
+		delta = 16 * time.Millisecond
+	}
+	g.playElapsed += delta
+	changed := false
+	for steps := 0; steps < 512; steps++ {
+		idx := g.frameIdx
+		if idx < 0 || idx >= len(g.playDelays) {
+			idx = 0
 		}
-	}()
+		delay := time.Duration(max(20, g.playDelays[idx])) * time.Millisecond
+		if g.playElapsed < delay {
+			break
+		}
+		g.playElapsed -= delay
+		g.frameIdx = (idx + 1) % len(g.playDelays)
+		changed = true
+	}
+	g.playMu.Unlock()
+	if changed {
+		bump()
+	}
+	return true
 }
 
 // PreviewPanel renders an interactive frame/time scrubber for animated GIF/APNG/WebP and MP4 inputs.
@@ -109,6 +138,13 @@ func (t *GIFTool) PreviewPanel(a *App) {
 	myui.OnCleanup(func() {
 		g.stopPlayback()
 	})
+	loop := myui.OnFrame(func(f myui.Frame) bool {
+		return g.playbackFrame(f.Delta, bump)
+	})
+	loop.Stop()
+	g.playMu.Lock()
+	g.loop = loop
+	g.playMu.Unlock()
 
 	box := myui.Column().Style(
 		s.Width(s.Fill),
@@ -179,7 +215,7 @@ func (t *GIFTool) PreviewPanel(a *App) {
 
 			// Header row
 			myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-				myui.Icon(lucide.Film()).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(st.TextDim))
+				icons.View(icons.Film()).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(st.TextDim))
 				if isMP4 {
 					myui.Textf("%.1fs / %.1fs", g.videoSec, mp4Info.Duration).Style(s.FontSize(11), s.FontWeight(500), s.TextColor(st.TextSub), s.NoWrap(true))
 				} else if anim != nil && len(anim.Frames) > 0 {
@@ -210,10 +246,10 @@ func (t *GIFTool) PreviewPanel(a *App) {
 						a.bumpPanel()
 					})
 				} else if anim != nil && len(anim.Frames) >= 2 {
-					playIcon := lucide.Play()
+					playIcon := icons.Play()
 					playLabel := "播放"
 					if g.playing {
-						playIcon = lucide.Square()
+						playIcon = icons.Square()
 						playLabel = "暂停"
 					}
 					previewToolChip(st, playLabel, playIcon, g.playing, "", func() {

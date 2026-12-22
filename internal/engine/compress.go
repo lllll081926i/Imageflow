@@ -35,6 +35,8 @@ type CompressRequest struct {
 	PNGColors int `json:"png_colors,omitempty"`
 	// ConflictStrategy 可选，在 Format="smallest" 动态确定最终扩展名后应用同名冲突策略。
 	ConflictStrategy string `json:"conflict_strategy,omitempty"`
+	// Context cancels a job in flight; nil means no cancellation.
+	Context context.Context `json:"-"`
 }
 
 // CompressionFormat 返回压缩工具支持的输出格式。
@@ -55,6 +57,13 @@ func CompressionFormat(input, format string) string {
 
 // Compress 保持像素尺寸，通过比较实际编码大小避免同格式输出膨胀。
 func Compress(req CompressRequest) Result {
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contextDone(ctx) {
+		return cancelResult()
+	}
 	if strings.TrimSpace(req.InputPath) == "" || strings.TrimSpace(req.OutputPath) == "" {
 		return Fail("BAD_INPUT", "缺少输入或输出路径")
 	}
@@ -68,6 +77,12 @@ func Compress(req CompressRequest) Result {
 	}
 	if req.Lossless && format != "png" && format != "webp" {
 		return Fail("BAD_INPUT", "无损压缩仅支持 PNG 和 WebP 输出")
+	}
+	if req.TargetKB < 0 {
+		return Fail("BAD_INPUT", "体积上限不能为负数")
+	}
+	if req.TargetKB > 0 && req.Lossless {
+		return Fail("BAD_INPUT", "无损压缩不支持体积上限，请关闭体积上限或改用有损格式")
 	}
 	target := ensureExtension(req.OutputPath, format)
 	inAbs, err := filepath.Abs(req.InputPath)
@@ -113,14 +128,23 @@ func Compress(req CompressRequest) Result {
 	if source == "png" && format == "png" && !req.LossyPNG && req.TargetKB == 0 {
 		data, err = pngopt.OptimizeFile(inAbs)
 	} else {
-		opened, openErr := codec.Open(req.InputPath)
+		opened, openErr := codec.OpenContext(ctx, req.InputPath)
 		if openErr != nil {
+			if contextDone(ctx) {
+				return cancelResult()
+			}
 			return Fail("READ_FAILED", openErr.Error())
 		}
-		data, actualFormat, width, height, err = EncodeImage(context.Background(), opened.Image, format, req)
+		data, actualFormat, width, height, err = EncodeImage(ctx, opened.Image, format, req)
 	}
 	if err != nil {
+		if contextDone(ctx) {
+			return cancelResult()
+		}
 		return Fail("ENCODE_FAILED", err.Error())
+	}
+	if contextDone(ctx) {
+		return cancelResult()
 	}
 	if format == "smallest" {
 		target = ensureExtension(req.OutputPath, actualFormat)
@@ -160,9 +184,17 @@ func Compress(req CompressRequest) Result {
 	}
 	r := withSizes(OK(), req.InputPath, target)
 	r.OutputPath, r.Width, r.Height = target, width, height
-	if retained {
+	switch {
+	case retained:
 		r.Message = "未获得更小文件，已保留原始数据"
-	} else {
+	case req.TargetKB > 0 && !req.Lossless:
+		actualKB := (len(data) + 1023) / 1024
+		if len(data) > req.TargetKB*1024 {
+			r.Message = fmt.Sprintf("未达到体积上限：目标 %d KB，实际 %d KB，已输出最小可行结果", req.TargetKB, actualKB)
+		} else {
+			r.Message = fmt.Sprintf("已达到体积上限：%s（%d KB ≤ %d KB）", FormatSizeChange(r.InputSize, r.OutputSize), actualKB, req.TargetKB)
+		}
+	default:
 		r.Message = FormatSizeChange(r.InputSize, r.OutputSize)
 	}
 	return r
@@ -176,6 +208,9 @@ func EncodeImage(ctx context.Context, img image.Image, format string, req Compre
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, "", 0, 0, err
+	}
+	if req.TargetKB > 0 && req.Lossless {
+		return nil, "", 0, 0, fmt.Errorf("无损压缩不支持体积上限，请关闭体积上限或改用有损格式")
 	}
 	quality := req.Quality
 	if quality == 0 {

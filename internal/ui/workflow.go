@@ -1,8 +1,7 @@
 package ui
 
 import (
-	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 )
 
 type pageWorkflow struct {
@@ -96,17 +95,17 @@ func workflowFor(tool Tool) pageWorkflow {
 	return workflow
 }
 
-func (a *App) pageAction(tool Tool) (string, *myui.SVG, bool, func()) {
+func (a *App) pageAction(tool Tool) (string, *icons.Glyph, bool, func()) {
 	label := workflowFor(tool).action
 	switch current := tool.(type) {
 	case *PDFTool:
 		if current.mode == 1 {
 			if current.extractPDF == "" {
-				return "选择 PDF 文档", lucide.FolderOpen(), false, func() {
+				return "选择 PDF 文档", icons.FolderOpen(), false, func() {
 					a.pickPDFInto(&current.extractPDF, func() { a.syncPanelControls(); a.bumpPanel() })
 				}
 			}
-			return label, lucide.Download(), false, a.Start
+			return label, icons.Download(), false, a.Start
 		}
 	case *CompareTool:
 		choose := func(path *string) func() {
@@ -114,29 +113,29 @@ func (a *App) pageAction(tool Tool) (string, *myui.SVG, bool, func()) {
 		}
 		switch {
 		case current.reference == "":
-			return label, lucide.FolderOpen(), false, choose(&current.reference)
+			return label, icons.FolderOpen(), false, choose(&current.reference)
 		case current.result == "":
-			return label, lucide.FolderOpen(), false, choose(&current.result)
+			return label, icons.FolderOpen(), false, choose(&current.result)
 		case current.busy:
-			return label, lucide.Activity(), true, a.Start
+			return label, icons.Activity(), true, a.Start
 		case !current.metrics.Computable:
-			return label, lucide.Activity(), false, func() { current.recompute(a) }
+			return label, icons.Activity(), false, func() { current.recompute(a) }
 		}
 	case *UpscaleTool:
 		return current.primaryAction(a)
 	case *DedupeTool:
 		if _, busy, _ := current.scanJob.snapshot(); busy {
-			return "正在查重…", lucide.Layers(), true, a.Start
+			return "正在查重…", icons.Layers(), true, a.Start
 		}
 	case *AnalysisTool:
 		if current.busy {
-			return "正在分析…", lucide.Activity(), true, a.Start
+			return "正在分析…", icons.Activity(), true, a.Start
 		}
 		if current.path == "" && a.selectedPreviewPath() == "" {
-			return "选择要分析的图片", lucide.FolderOpen(), false, func() {
+			return "选择要分析的图片", icons.FolderOpen(), false, func() {
 				a.pickImageInto(&current.path, func() { current.analyse(a, current.path) })
 			}
 		}
 	}
-	return label, lucide.Play(), a.Session.Len() == 0 && !toolRunsWithoutList(tool), a.Start
+	return label, icons.Play(), a.Session.Len() == 0 && !toolRunsWithoutList(tool), a.Start
 }

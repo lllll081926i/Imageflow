@@ -23,7 +23,7 @@ import (
 
 	mygostyle "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 
 	"github.com/lllll081926i/imageflow-go/internal/batch"
 	"github.com/lllll081926i/imageflow-go/internal/codec"
@@ -91,9 +91,9 @@ type EditTool struct {
 	initialised bool
 }
 
-func (t *EditTool) ID() string      { return ToolEdit }
-func (t *EditTool) Name() string    { return "基础编辑" }
-func (t *EditTool) Icon() *myui.SVG { return lucide.SlidersHorizontal() }
+func (t *EditTool) ID() string         { return ToolEdit }
+func (t *EditTool) Name() string       { return "基础编辑" }
+func (t *EditTool) Icon() *icons.Glyph { return icons.SlidersHorizontal() }
 
 func (t *EditTool) ensure() {
 	// The defaults come first: the history's baseline entry is the page's opening
@@ -171,7 +171,7 @@ func (t *EditTool) Panel(a *App) {
 				}
 				myui.Text(labelText).Style(mygostyle.FontSize(12), mygostyle.TextColor(st.TextSub))
 				myui.Spacer().Style(mygostyle.Grow(1))
-				a.ghostButtonState(st, "撤销", lucide.Undo2(), !t.steps.CanUndo(), false, func() {
+				a.ghostButtonState(st, "撤销", icons.Undo2(), !t.steps.CanUndo(), false, func() {
 					if prev, ok := t.steps.Undo(); ok {
 						t.apply(prev)
 						a.syncPanelControls()
@@ -179,7 +179,7 @@ func (t *EditTool) Panel(a *App) {
 						a.Invalidate()
 					}
 				})
-				a.ghostButtonState(st, "重做", lucide.Redo2(), !t.steps.CanRedo(), false, func() {
+				a.ghostButtonState(st, "重做", icons.Redo2(), !t.steps.CanRedo(), false, func() {
 					if next, ok := t.steps.Redo(); ok {
 						t.apply(next)
 						a.syncPanelControls()
@@ -187,7 +187,7 @@ func (t *EditTool) Panel(a *App) {
 						a.Invalidate()
 					}
 				})
-				a.ghostButton(st, "复位", lucide.RotateCcw(), func() {
+				a.ghostButton(st, "复位", icons.RotateCcw(), func() {
 					t.apply(editSnapshot{Opacity: 100, BgHex: "#FFFFFF", BorderHex: "#E5E7EB"})
 					t.record()
 					a.syncPanelControls()
@@ -311,9 +311,10 @@ func (t *EditTool) Run(a *App) {
 			return "", engine.Skip("目标已存在")
 		}
 		return out, engine.OK()
-	}, func(_ context.Context, index int, item batch.Item, out string) engine.Result {
+	}, func(ctx context.Context, index int, item batch.Item, out string) engine.Result {
 		one := req
 		one.InputPath, one.OutputPath = item.Path, out
+		one.Context = ctx
 		return engine.BasicEdit(one)
 	})
 }
@@ -341,9 +342,9 @@ type CollageStudioTool struct {
 	canvas     studioCanvasState
 }
 
-func (t *CollageStudioTool) ID() string      { return ToolStudio }
-func (t *CollageStudioTool) Name() string    { return "自由布局" }
-func (t *CollageStudioTool) Icon() *myui.SVG { return lucide.Layers() }
+func (t *CollageStudioTool) ID() string         { return ToolStudio }
+func (t *CollageStudioTool) Name() string       { return "自由布局" }
+func (t *CollageStudioTool) Icon() *icons.Glyph { return icons.Layers() }
 
 func (t *CollageStudioTool) ensure() {
 	if t.width == 0 {
@@ -422,7 +423,7 @@ func (t *CollageStudioTool) Panel(a *App) {
 		myui.DynamicOn(layersRev.Get, func(int) {
 			if len(t.layers) == 0 {
 				myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Padding(10), mygostyle.Radius(st.RadiusPill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center), mygostyle.Background(st.Recessed), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.DividerTop)).Children(func() {
-					myui.Icon(lucide.Layers()).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(st.TextDim))
+					icons.View(icons.Layers()).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(st.TextDim))
 					myui.Text("暂无图层").Style(mygostyle.FontSize(11.5), mygostyle.TextColor(st.TextSub))
 				})
 			}
@@ -462,13 +463,13 @@ func (t *CollageStudioTool) Panel(a *App) {
 					myui.Dynamic(func() {
 						_ = a.panelRev()
 						fullName := layerLabel(*layer)
-						myui.Icon(layerIcon(*layer)).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.NoShrink(true), mygostyle.TextColor(featureTint(a.Active, st)))
+						icons.View(layerIcon(*layer)).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.NoShrink(true), mygostyle.TextColor(featureTint(a.Active, st)))
 						myui.Text(fullName).Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.FontSize(12), mygostyle.TextColor(st.Text), mygostyle.SingleLine(true)).Tooltip(fullName)
 						if layer.Locked {
-							myui.Icon(lucide.Lock()).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.NoShrink(true), mygostyle.TextColor(st.TextDim))
+							icons.View(icons.Lock()).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.NoShrink(true), mygostyle.TextColor(st.TextDim))
 						}
 						if !layer.Visible {
-							myui.Icon(lucide.EyeOff()).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.NoShrink(true), mygostyle.TextColor(st.TextDim))
+							icons.View(icons.EyeOff()).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.NoShrink(true), mygostyle.TextColor(st.TextDim))
 						}
 					})
 				})
@@ -480,16 +481,16 @@ func (t *CollageStudioTool) Panel(a *App) {
 			}
 		})
 		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Wrap(true), mygostyle.Gap(6)).Children(func() {
-			a.ghostButton(st, "加图片", lucide.ImagePlus(), func() {
+			a.ghostButton(st, "加图片", icons.ImagePlus(), func() {
 				t.addLayer(engine.LayerImage)
 				t.layers[t.selected].Path = a.selectedPreviewPath()
 				bumpLayers()
 			})
-			a.ghostButton(st, "加文字", lucide.Type(), func() {
+			a.ghostButton(st, "加文字", icons.Type(), func() {
 				t.addLayer(engine.LayerText)
 				bumpLayers()
 			})
-			a.ghostButton(st, "加形状", lucide.Square(), func() {
+			a.ghostButton(st, "加形状", icons.Square(), func() {
 				t.addLayer(engine.LayerShape)
 				bumpLayers()
 			})
@@ -566,7 +567,7 @@ func (t *CollageStudioTool) Panel(a *App) {
 						myui.Box().Style(mygostyle.Grow(1), mygostyle.MinWidth(0)).Children(func() {
 							textField(&layer.Path, "选择一张图片")
 						})
-						a.ghostButton(st, "选择", lucide.FolderOpen(), func() {
+						a.ghostButton(st, "选择", icons.FolderOpen(), func() {
 							a.pickImageInto(&layer.Path, func() {
 								t.previewKey = ""
 								a.syncPanelControls()
@@ -626,15 +627,15 @@ func (t *CollageStudioTool) Panel(a *App) {
 				})
 			}
 			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Wrap(true), mygostyle.Gap(6)).Children(func() {
-				a.ghostButtonState(st, "上移一层", lucide.ArrowUp(), t.selected >= len(t.layers)-1, false, func() {
+				a.ghostButtonState(st, "上移一层", icons.ArrowUp(), t.selected >= len(t.layers)-1, false, func() {
 					t.moveLayer(t.selected, 1)
 					bumpLayers()
 				})
-				a.ghostButtonState(st, "下移一层", lucide.ArrowDown(), t.selected <= 0, false, func() {
+				a.ghostButtonState(st, "下移一层", icons.ArrowDown(), t.selected <= 0, false, func() {
 					t.moveLayer(t.selected, -1)
 					bumpLayers()
 				})
-				a.ghostButtonState(st, "删除", lucide.Trash2(), t.selected < 0, false, func() {
+				a.ghostButtonState(st, "删除", icons.Trash2(), t.selected < 0, false, func() {
 					t.removeLayer(t.selected)
 					bumpLayers()
 				})
@@ -735,14 +736,14 @@ func layerLabel(layer engine.CanvasLayer) string {
 	return "图层"
 }
 
-func layerIcon(layer engine.CanvasLayer) *myui.SVG {
+func layerIcon(layer engine.CanvasLayer) *icons.Glyph {
 	switch layer.Kind {
 	case engine.LayerText:
-		return lucide.Type()
+		return icons.Type()
 	case engine.LayerShape:
-		return lucide.Square()
+		return icons.Square()
 	}
-	return lucide.Image()
+	return icons.Image()
 }
 
 func (t *CollageStudioTool) Run(a *App) {
@@ -871,9 +872,9 @@ func (t *AnnotateTool) bumpMarks(a *App) {
 	}
 }
 
-func (t *AnnotateTool) ID() string      { return ToolAnnotate }
-func (t *AnnotateTool) Name() string    { return "图片标注" }
-func (t *AnnotateTool) Icon() *myui.SVG { return lucide.PenTool() }
+func (t *AnnotateTool) ID() string         { return ToolAnnotate }
+func (t *AnnotateTool) Name() string       { return "图片标注" }
+func (t *AnnotateTool) Icon() *icons.Glyph { return icons.PenTool() }
 
 // `annotateTools` is the page's toolbar, in order.
 //
@@ -882,19 +883,19 @@ func (t *AnnotateTool) Icon() *myui.SVG { return lucide.PenTool() }
 var annotateTools = []struct {
 	Key   string
 	Label string
-	Icon  func() *myui.SVG
+	Icon  func() *icons.Glyph
 }{
-	{engine.AnnotateRect, "矩形", lucide.Square},
-	{engine.AnnotateEllipse, "圆形", lucide.Circle},
-	{engine.AnnotateArrow, "箭头", lucide.MoveUpRight},
-	{engine.AnnotateLine, "直线", lucide.Minus},
-	{engine.AnnotateFree, "画笔", lucide.Pencil},
-	{engine.AnnotateText, "文字", lucide.Type},
-	{engine.AnnotateNumber, "编号", lucide.CircleDot},
-	{engine.AnnotateHighlight, "高亮", lucide.Highlighter},
-	{engine.AnnotateMosaic, "马赛克", lucide.Grid3X3},
-	{engine.AnnotateBlur, "模糊", lucide.Droplets},
-	{engine.AnnotateCover, "安全遮盖", lucide.EyeOff},
+	{engine.AnnotateRect, "矩形", icons.Square},
+	{engine.AnnotateEllipse, "圆形", icons.Circle},
+	{engine.AnnotateArrow, "箭头", icons.MoveUpRight},
+	{engine.AnnotateLine, "直线", icons.Minus},
+	{engine.AnnotateFree, "画笔", icons.Pencil},
+	{engine.AnnotateText, "文字", icons.Type},
+	{engine.AnnotateNumber, "编号", icons.CircleDot},
+	{engine.AnnotateHighlight, "高亮", icons.Highlighter},
+	{engine.AnnotateMosaic, "马赛克", icons.Grid3X3},
+	{engine.AnnotateBlur, "模糊", icons.Droplets},
+	{engine.AnnotateCover, "安全遮盖", icons.EyeOff},
 }
 
 func (t *AnnotateTool) ensure() {
@@ -1004,7 +1005,7 @@ func (t *AnnotateTool) Panel(a *App) {
 					)
 				})
 				btn.Children(func() {
-					myui.Icon(entry.Icon()).Style(mygostyle.Width(15), mygostyle.Height(15), textStyle)
+					icons.View(entry.Icon()).Style(mygostyle.Width(15), mygostyle.Height(15), textStyle)
 					myui.Text(entry.Label).Style(mygostyle.FontSize(10), mygostyle.FontWeight(500), mygostyle.NoWrap(true), textStyle)
 				})
 				btn.OnClick(func() {
@@ -1057,7 +1058,7 @@ func (t *AnnotateTool) Panel(a *App) {
 		myui.DynamicOn(marksSig.Get, func(uint64) {
 			if len(t.marks) == 0 {
 				myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Padding(10), mygostyle.Radius(st.RadiusPill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center), mygostyle.Background(st.Recessed), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.DividerTop)).Children(func() {
-					myui.Icon(lucide.PenTool()).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(st.TextDim))
+					icons.View(icons.PenTool()).Style(mygostyle.Width(14), mygostyle.Height(14), mygostyle.TextColor(st.TextDim))
 					myui.Text("暂无标注").Style(mygostyle.FontSize(11.5), mygostyle.TextColor(st.TextSub))
 				})
 			}
@@ -1100,7 +1101,7 @@ func (t *AnnotateTool) Panel(a *App) {
 				})
 			}
 			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Wrap(true), mygostyle.Gap(6)).Children(func() {
-				a.ghostButtonState(st, "删除选中", lucide.Trash2(), t.selected < 0 || t.selected >= len(t.marks), false, func() {
+				a.ghostButtonState(st, "删除选中", icons.Trash2(), t.selected < 0 || t.selected >= len(t.marks), false, func() {
 					if t.selected >= 0 && t.selected < len(t.marks) {
 						t.marks = append(t.marks[:t.selected], t.marks[t.selected+1:]...)
 						t.selected = -1
@@ -1108,20 +1109,20 @@ func (t *AnnotateTool) Panel(a *App) {
 						t.bumpMarks(a)
 					}
 				})
-				a.ghostButtonState(st, "清空", lucide.Eraser(), len(t.marks) == 0, false, func() {
+				a.ghostButtonState(st, "清空", icons.Eraser(), len(t.marks) == 0, false, func() {
 					t.marks = nil
 					t.selected = -1
 					t.record()
 					t.bumpMarks(a)
 				})
-				a.ghostButtonState(st, "撤销", lucide.Undo2(), !t.steps.CanUndo(), false, func() {
+				a.ghostButtonState(st, "撤销", icons.Undo2(), !t.steps.CanUndo(), false, func() {
 					if prev, ok := t.steps.Undo(); ok {
 						t.marks = append([]engine.AnnotateMark(nil), prev...)
 						t.selected = len(t.marks) - 1
 						t.bumpMarks(a)
 					}
 				})
-				a.ghostButtonState(st, "重做", lucide.Redo2(), !t.steps.CanRedo(), false, func() {
+				a.ghostButtonState(st, "重做", icons.Redo2(), !t.steps.CanRedo(), false, func() {
 					if next, ok := t.steps.Redo(); ok {
 						t.marks = append([]engine.AnnotateMark(nil), next...)
 						t.selected = len(t.marks) - 1
@@ -1174,7 +1175,7 @@ func (t *AnnotateTool) PreviewPanel(a *App) {
 		box := myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.Padding(12), mygostyle.Gap(8), mygostyle.Radius(st.RadiusPanel), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip), mygostyle.Background(st.Section), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.DividerTop)).Label("标注预览区")
 		box.Children(func() {
 			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Align(mygostyle.Center), mygostyle.Gap(6)).Children(func() {
-				myui.Icon(lucide.PenTool()).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(st.TextDim))
+				icons.View(icons.PenTool()).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(st.TextDim))
 				myui.Text(func() string {
 					return annotateKindLabel(annotateTools[toolSig.Get()%len(annotateTools)].Key)
 				}).Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextSub))
@@ -1356,7 +1357,7 @@ func (t *AnnotateTool) Run(a *App) {
 			return "", engine.Skip("目标已存在")
 		}
 		return out, engine.OK()
-	}, func(_ context.Context, index int, item batch.Item, out string) engine.Result {
+	}, func(ctx context.Context, index int, item batch.Item, out string) engine.Result {
 		itemW, itemH := item.Width, item.Height
 		if itemW <= 0 || itemH <= 0 {
 			if pw, ph, _, perr := codec.Probe(item.Path); perr == nil {
@@ -1366,6 +1367,7 @@ func (t *AnnotateTool) Run(a *App) {
 		scaled := scaleAnnotateMarks(marks, prevW, prevH, itemW, itemH)
 		return engine.Annotate(engine.AnnotateRequest{
 			InputPath: item.Path, OutputPath: out, Marks: scaled, StripMetadata: true,
+			Context: ctx,
 		})
 	})
 }
@@ -1394,6 +1396,7 @@ type ScreenshotTool struct {
 	windowTitle   string
 	aspect        int
 	format        int
+	steps         *history.Stack[screenshotSnapshot]
 }
 
 var screenshotWindowStyles = []struct {
@@ -1407,9 +1410,9 @@ var screenshotWindowStyles = []struct {
 }
 
 var screenshotGradPresets = []struct {
-	Label     string
-	From, To  string
-	Angle     float64
+	Label    string
+	From, To string
+	Angle    float64
 }{
 	{"霜白", "#F5F5F7", "#E5E7EB", 135},
 	{"日落", "#FF7E5F", "#FEB47B", 135},
@@ -1421,9 +1424,9 @@ var screenshotGradPresets = []struct {
 	{"薄荷", "#34D399", "#3B82F6", 135},
 }
 
-func (t *ScreenshotTool) ID() string      { return ToolScreenshot }
-func (t *ScreenshotTool) Name() string    { return "截图美化" }
-func (t *ScreenshotTool) Icon() *myui.SVG { return lucide.MonitorSmartphone() }
+func (t *ScreenshotTool) ID() string         { return ToolScreenshot }
+func (t *ScreenshotTool) Name() string       { return "截图美化" }
+func (t *ScreenshotTool) Icon() *icons.Glyph { return icons.MonitorSmartphone() }
 
 var screenshotAspects = []struct {
 	Label string
@@ -1590,9 +1593,10 @@ func (t *ScreenshotTool) Run(a *App) {
 			return "", engine.Skip("目标已存在")
 		}
 		return out, engine.OK()
-	}, func(_ context.Context, index int, item batch.Item, out string) engine.Result {
+	}, func(ctx context.Context, index int, item batch.Item, out string) engine.Result {
 		one := req
 		one.InputPath, one.OutputPath = item.Path, out
+		one.Context = ctx
 		return engine.Screenshot(one)
 	})
 }
@@ -1632,9 +1636,9 @@ type GradeTool struct {
 	steps         *history.Stack[engine.GradeParams]
 }
 
-func (t *GradeTool) ID() string      { return ToolGrade }
-func (t *GradeTool) Name() string    { return "专业调色" }
-func (t *GradeTool) Icon() *myui.SVG { return lucide.Wand2() }
+func (t *GradeTool) ID() string         { return ToolGrade }
+func (t *GradeTool) Name() string       { return "专业调色" }
+func (t *GradeTool) Icon() *icons.Glyph { return icons.Wand2() }
 
 func (t *GradeTool) ensure() {
 	if !t.initialised {
@@ -1733,7 +1737,7 @@ func (t *GradeTool) Panel(a *App) {
 			}
 			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
 				myui.Text(lutLabel).Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.FontSize(11.5), mygostyle.TextColor(lutTint), mygostyle.SingleLine(true)).Tooltip(t.lutPath)
-				a.ghostButton(st, "导入 .cube", lucide.Upload(), func() {
+				a.ghostButton(st, "导入 .cube", icons.Upload(), func() {
 					a.pickLUT(&t.lutPath, func() {
 						t.lut = nil
 						t.lutErr = ""
@@ -1743,7 +1747,7 @@ func (t *GradeTool) Panel(a *App) {
 					})
 				})
 				if t.lutPath != "" {
-					a.ghostButton(st, "清除", lucide.Eraser(), func() {
+					a.ghostButton(st, "清除", icons.Eraser(), func() {
 						t.lutPath = ""
 						t.lut = nil
 						t.lutErr = ""
@@ -1784,7 +1788,7 @@ func (t *GradeTool) Panel(a *App) {
 				step, total := t.steps.Position()
 				myui.Textf("第 %d / %d 步", step, total).Style(mygostyle.FontSize(12), mygostyle.TextColor(st.TextSub))
 				myui.Spacer().Style(mygostyle.Grow(1))
-				a.ghostButtonState(st, "撤销", lucide.Undo2(), !t.steps.CanUndo(), false, func() {
+				a.ghostButtonState(st, "撤销", icons.Undo2(), !t.steps.CanUndo(), false, func() {
 					if prev, ok := t.steps.Undo(); ok {
 						t.applyParams(prev)
 						a.syncPanelControls()
@@ -1792,7 +1796,7 @@ func (t *GradeTool) Panel(a *App) {
 						a.Invalidate()
 					}
 				})
-				a.ghostButtonState(st, "重做", lucide.Redo2(), !t.steps.CanRedo(), false, func() {
+				a.ghostButtonState(st, "重做", icons.Redo2(), !t.steps.CanRedo(), false, func() {
 					if next, ok := t.steps.Redo(); ok {
 						t.applyParams(next)
 						a.syncPanelControls()
@@ -1800,7 +1804,7 @@ func (t *GradeTool) Panel(a *App) {
 						a.Invalidate()
 					}
 				})
-				a.ghostButton(st, "自动调色", lucide.Sparkles(), func() {
+				a.ghostButton(st, "自动调色", icons.Sparkles(), func() {
 					if img := a.SourcePreview(); img != nil {
 						t.preset = 0
 						t.appliedPreset = -1
@@ -1810,7 +1814,7 @@ func (t *GradeTool) Panel(a *App) {
 						a.Invalidate()
 					}
 				})
-				a.ghostButton(st, "复位", lucide.RotateCcw(), func() {
+				a.ghostButton(st, "复位", icons.RotateCcw(), func() {
 					t.preset = 0
 					t.appliedPreset = -1
 					t.applyParams(engine.GradeParams{})
@@ -1911,13 +1915,23 @@ func (t *GradeTool) Run(a *App) {
 			return "", engine.Skip("目标已存在")
 		}
 		return out, engine.OK()
-	}, func(_ context.Context, index int, item batch.Item, out string) engine.Result {
-		opened, err := openSRGB(item.Path)
+	}, func(ctx context.Context, index int, item batch.Item, out string) engine.Result {
+		opened, err := openSRGBContext(ctx, item.Path)
 		if err != nil {
+			if ctx.Err() != nil {
+				return engine.Fail("CANCELLED", "已取消")
+			}
 			return engine.Fail("READ_FAILED", err.Error())
 		}
-		img := engine.Grade(opened, params)
-		if err := saveImage(img, out, 95); err != nil {
+		params.Context = ctx
+		img, gradeErr := engine.GradeContext(ctx, opened, params)
+		if gradeErr != nil {
+			return engine.Fail("CANCELLED", "已取消")
+		}
+		if err := saveImageContext(ctx, img, out, 95); err != nil {
+			if ctx.Err() != nil {
+				return engine.Fail("CANCELLED", "已取消")
+			}
 			return engine.Fail("WRITE_FAILED", err.Error())
 		}
 		res := engine.OK()
@@ -1943,11 +1957,12 @@ type FilterTool struct {
 	format   int
 	// initialised guards the strength default, because 0 is a real value.
 	initialised bool
+	steps       *history.Stack[filterParams]
 }
 
-func (t *FilterTool) ID() string      { return ToolFilter }
-func (t *FilterTool) Name() string    { return "滤镜效果" }
-func (t *FilterTool) Icon() *myui.SVG { return lucide.Sparkles() }
+func (t *FilterTool) ID() string         { return ToolFilter }
+func (t *FilterTool) Name() string       { return "滤镜效果" }
+func (t *FilterTool) Icon() *icons.Glyph { return icons.Sparkles() }
 
 func (t *FilterTool) ensure() {
 	if t.kind == "" {
@@ -2104,13 +2119,23 @@ func (t *FilterTool) Run(a *App) {
 			return "", engine.Skip("目标已存在")
 		}
 		return out, engine.OK()
-	}, func(_ context.Context, index int, item batch.Item, out string) engine.Result {
-		opened, err := openSRGB(item.Path)
+	}, func(ctx context.Context, index int, item batch.Item, out string) engine.Result {
+		opened, err := openSRGBContext(ctx, item.Path)
 		if err != nil {
+			if ctx.Err() != nil {
+				return engine.Fail("CANCELLED", "已取消")
+			}
 			return engine.Fail("READ_FAILED", err.Error())
 		}
-		img := engine.ApplyFilter(opened, req)
-		if err := saveImage(img, out, 95); err != nil {
+		req.Context = ctx
+		img := engine.ApplyFilterContext(ctx, opened, req)
+		if img == nil && ctx.Err() != nil {
+			return engine.Fail("CANCELLED", "已取消")
+		}
+		if err := saveImageContext(ctx, img, out, 95); err != nil {
+			if ctx.Err() != nil {
+				return engine.Fail("CANCELLED", "已取消")
+			}
 			return engine.Fail("WRITE_FAILED", err.Error())
 		}
 		res := engine.OK()
@@ -2184,16 +2209,16 @@ func (t *CompareTool) changed() uint64 {
 func (t *CompareTool) bump(a *App) {
 	sig := t.revSignal()
 	update := func() { sig.Set(sig.Peek() + 1) }
-	if a != nil && a.postUI != nil {
-		a.postUI(update)
+	if a != nil {
+		a.post(update)
 		return
 	}
 	update()
 }
 
-func (t *CompareTool) ID() string      { return ToolCompare }
-func (t *CompareTool) Name() string    { return "图片对比" }
-func (t *CompareTool) Icon() *myui.SVG { return lucide.ScanEye() }
+func (t *CompareTool) ID() string         { return ToolCompare }
+func (t *CompareTool) Name() string       { return "图片对比" }
+func (t *CompareTool) Icon() *icons.Glyph { return icons.ScanEye() }
 
 var compareAligns = []engine.AlignMode{engine.AlignNone, engine.AlignStretch, engine.AlignFit}
 
@@ -2226,26 +2251,26 @@ func (t *CompareTool) Panel(a *App) {
 			fileRowActions(st,
 				"参考图", pathLabel(t.reference, "未选择"),
 				[]rowAction{
-					{Label: "用首张", Icon: lucide.Image(), OnClick: func() {
+					{Label: "用首张", Icon: icons.Image(), OnClick: func() {
 						if len(rows) > 0 {
 							t.reference = rows[0].Path
 							t.recompute(a)
 						}
 					}},
-					{Label: "选择", Icon: lucide.FolderOpen(), OnClick: func() {
+					{Label: "选择", Icon: icons.FolderOpen(), OnClick: func() {
 						a.pickImageInto(&t.reference, func() { t.recompute(a) })
 					}},
 				})
 			fileRowActions(st,
 				"结果图", pathLabel(t.result, "未选择"),
 				[]rowAction{
-					{Label: "用第二张", Icon: lucide.Image(), OnClick: func() {
+					{Label: "用第二张", Icon: icons.Image(), OnClick: func() {
 						if len(rows) > 1 {
 							t.result = rows[1].Path
 							t.recompute(a)
 						}
 					}},
-					{Label: "选择", Icon: lucide.FolderOpen(), OnClick: func() {
+					{Label: "选择", Icon: icons.FolderOpen(), OnClick: func() {
 						a.pickImageInto(&t.result, func() { t.recompute(a) })
 					}},
 				})
@@ -2260,11 +2285,11 @@ func (t *CompareTool) Panel(a *App) {
 			_ = t.changed()
 			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(8)).Children(func() {
 				missing := t.reference == "" || t.result == ""
-				a.ghostButtonState(st, "交换两图", lucide.ArrowLeftRight(), missing, false, func() {
+				a.ghostButtonState(st, "交换两图", icons.ArrowLeftRight(), missing, false, func() {
 					t.reference, t.result = t.result, t.reference
 					t.recompute(a)
 				})
-				a.ghostButtonState(st, "计算指标", lucide.Activity(), missing || t.busy, false, func() { t.recompute(a) })
+				a.ghostButtonState(st, "计算指标", icons.Activity(), missing || t.busy, false, func() { t.recompute(a) })
 			})
 		})
 	})
@@ -2298,7 +2323,7 @@ func (t *CompareTool) Panel(a *App) {
 			segmentedOn(&t.viewMode, []string{"结果图", "差异图", "热力图"}, func(v int) {
 				t.showDiff = v == 1
 			})
-			a.ghostButton(st, "导出差异图 PNG", lucide.Download(), func() {
+			a.ghostButton(st, "导出差异图 PNG", icons.Download(), func() {
 				var targetImg image.Image
 				suffix := "compare-diff.png"
 				if t.viewMode == 2 && t.heatmap != nil {
@@ -2344,7 +2369,7 @@ func pathLabel(path, empty string) string {
 // rowAction is one secondary action on a file row.
 type rowAction struct {
 	Label   string
-	Icon    *myui.SVG
+	Icon    *icons.Glyph
 	OnClick func()
 }
 
@@ -2471,7 +2496,7 @@ func (t *CompareTool) PreviewPanel(a *App) {
 	box := myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.Padding(12), mygostyle.Gap(8), mygostyle.Radius(st.RadiusPanel), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip), mygostyle.Background(st.Recessed)).Label("对比区")
 	box.Children(func() {
 		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Align(mygostyle.Center), mygostyle.Gap(6)).Children(func() {
-			myui.Icon(lucide.ScanEye()).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(st.TextDim))
+			icons.View(icons.ScanEye()).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(st.TextDim))
 			myui.Text("左：参考图 · 右：结果图").Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextSub))
 			myui.Spacer().Style(mygostyle.Grow(1))
 			myui.Show(func() bool { _ = t.changed(); return t.busy }, func() {
@@ -2502,7 +2527,7 @@ func (t *CompareTool) showTile(a *App, st style, caption, path string, job *stud
 		myui.Text(caption).Style(mygostyle.FontSize(10.5), mygostyle.FontWeight(500), mygostyle.TextColor(st.TextSub))
 		if path == "" {
 			myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.Justify(mygostyle.Center), mygostyle.Align(mygostyle.Center), mygostyle.Gap(6), mygostyle.Radius(st.RadiusPill), mygostyle.Background(st.Recessed)).Children(func() {
-				myui.Icon(lucide.Image()).Style(mygostyle.Width(22), mygostyle.Height(22), mygostyle.TextColor(st.TextDim))
+				icons.View(icons.Image()).Style(mygostyle.Width(22), mygostyle.Height(22), mygostyle.TextColor(st.TextDim))
 				myui.Text("尚未选择"+caption).Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim))
 			})
 			return
@@ -2605,16 +2630,16 @@ func (t *AnalysisTool) changed() uint64 {
 func (t *AnalysisTool) bump(a *App) {
 	sig := t.revSignal()
 	update := func() { sig.Set(sig.Peek() + 1) }
-	if a != nil && a.postUI != nil {
-		a.postUI(update)
+	if a != nil {
+		a.post(update)
 		return
 	}
 	update()
 }
 
-func (t *AnalysisTool) ID() string      { return ToolAnalysis }
-func (t *AnalysisTool) Name() string    { return "图像分析" }
-func (t *AnalysisTool) Icon() *myui.SVG { return lucide.ChartNoAxesColumn() }
+func (t *AnalysisTool) ID() string         { return ToolAnalysis }
+func (t *AnalysisTool) Name() string       { return "图像分析" }
+func (t *AnalysisTool) Icon() *icons.Glyph { return icons.ChartNoAxesColumn() }
 
 func (t *AnalysisTool) ensure() {
 	if !t.initialised {
@@ -2634,12 +2659,12 @@ func (t *AnalysisTool) Panel(a *App) {
 		myui.Dynamic(func() {
 			_ = t.changed()
 			fileRowActions(st, "图片来源", pathLabel(t.path, "尚未选择图片"), []rowAction{
-				{Label: "分析选中", Icon: lucide.Image(), OnClick: func() {
+				{Label: "分析选中", Icon: icons.Image(), OnClick: func() {
 					if path := a.selectedPreviewPath(); path != "" {
 						t.analyse(a, path)
 					}
 				}},
-				{Label: "选择", Icon: lucide.FolderOpen(), OnClick: func() {
+				{Label: "选择", Icon: icons.FolderOpen(), OnClick: func() {
 					a.pickImageInto(&t.path, func() { t.analyse(a, t.path) })
 				}},
 			})
@@ -2833,6 +2858,47 @@ func (t *AnalysisTool) Panel(a *App) {
 				unique = "100 万+"
 			}
 			metricRow(st, "不同颜色数", unique)
+			myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Wrap(true), mygostyle.Gap(8)).Children(func() {
+				cb := myui.Current().Clipboard()
+				a.ghostButton(st, "复制摘要", icons.ClipboardCopy(), func() {
+					cb.SetText(engine.AnalysisSummary(t.result))
+					a.SetStatus("已复制统计摘要")
+				})
+				a.ghostButton(st, "导出直方图 PNG", icons.Download(), func() {
+					src := t.path
+					if src == "" {
+						src = "analysis.png"
+					}
+					out, skipped := a.outputPathFor(batch.Item{Path: src}, "analysis", "png", 1)
+					if skipped {
+						a.SetStatus("目标文件已存在，已按设置跳过")
+						return
+					}
+					img := engine.HistogramImage(t.result, t.logY, t.channelMask, 1280, 480)
+					if err := codec.Save(img, out, codec.SaveOptions{Quality: 95, SRGB: true}); err != nil {
+						a.SetStatus("导出直方图失败：" + err.Error())
+						return
+					}
+					a.SetStatus("已导出直方图：" + filepath.Base(out))
+				})
+				a.ghostButton(st, "导出 CSV", icons.Download(), func() {
+					src := t.path
+					if src == "" {
+						src = "analysis.png"
+					}
+					out, skipped := a.outputPathFor(batch.Item{Path: src}, "analysis", "csv", 2)
+					if skipped {
+						a.SetStatus("目标文件已存在，已按设置跳过")
+						return
+					}
+					csv := engine.AnalysisCSV(t.result, t.channelMask)
+					if err := output.Atomic(out, func(f *os.File) error { _, err := f.WriteString(csv); return err }); err != nil {
+						a.SetStatus("导出 CSV 失败：" + err.Error())
+						return
+					}
+					a.SetStatus("已导出统计 CSV：" + filepath.Base(out))
+				})
+			})
 		})
 	})
 }
@@ -2944,11 +3010,12 @@ type PixelTool struct {
 	palettePreset int // 0=自适应, 1=Game Boy, 2=PICO-8, 3=三色墨水屏
 	exportScale   int // 0=1x, 1=2x, 2=4x, 3=8x
 	format        int
+	steps         *history.Stack[pixelParams]
 }
 
-func (t *PixelTool) ID() string      { return ToolPixel }
-func (t *PixelTool) Name() string    { return "像素画 / 点阵" }
-func (t *PixelTool) Icon() *myui.SVG { return lucide.Grid2X2() }
+func (t *PixelTool) ID() string         { return ToolPixel }
+func (t *PixelTool) Name() string       { return "像素画 / 点阵" }
+func (t *PixelTool) Icon() *icons.Glyph { return icons.Grid2X2() }
 
 var pixelPresets = []struct {
 	Label string
@@ -3102,8 +3169,8 @@ func (t *PixelTool) request() engine.PixelRequest {
 		Width: int(t.width), Height: int(t.height), FitMode: fitModes[t.fit%3],
 		Colors: t.colors, Gray: t.gray, StrictBlackWhite: t.strict,
 		Black: t.blackHex, White: t.whiteHex, TrueBitDepth: t.trueBit,
-		Dither:        engine.DitherModes[t.dither%len(engine.DitherModes)],
-		Strength:      t.strength, Threshold: int(t.threshold), Invert: t.invert,
+		Dither:   engine.DitherModes[t.dither%len(engine.DitherModes)],
+		Strength: t.strength, Threshold: int(t.threshold), Invert: t.invert,
 		Background:    t.bgHex,
 		PalettePreset: palKeys[t.palettePreset%len(palKeys)],
 		ExportScale:   scales[t.exportScale%len(scales)],
@@ -3119,9 +3186,10 @@ func (t *PixelTool) Run(a *App) {
 			return "", engine.Skip("目标已存在")
 		}
 		return out, engine.OK()
-	}, func(_ context.Context, index int, item batch.Item, out string) engine.Result {
+	}, func(ctx context.Context, index int, item batch.Item, out string) engine.Result {
 		one := req
 		one.InputPath, one.OutputPath = item.Path, out
+		one.Context = ctx
 		res := engine.Pixelate(one)
 		if res.Success && res.BitDepth == 1 {
 			res.Message = "1-bit PNG"
@@ -3136,19 +3204,19 @@ func (t *PixelTool) Run(a *App) {
 
 // EmoteTool is the sticker page.
 type EmoteTool struct {
-	initialised bool
-	template    int
-	top         string
-	bottom      string
-	center      string
-	font        string
-	size        float64
-	color       mygostyle.Color
-	colorHex    string
-	stroke      float64
-	strokeCol   mygostyle.Color
-	strokeHex   string
-	shadow      bool
+	initialised   bool
+	template      int
+	top           string
+	bottom        string
+	center        string
+	font          string
+	size          float64
+	color         mygostyle.Color
+	colorHex      string
+	stroke        float64
+	strokeCol     mygostyle.Color
+	strokeHex     string
+	shadow        bool
 	bubble        mygostyle.Color
 	bubbleHex     string
 	stickerBorder float64
@@ -3160,9 +3228,9 @@ type EmoteTool struct {
 	format        int
 }
 
-func (t *EmoteTool) ID() string      { return ToolEmote }
-func (t *EmoteTool) Name() string    { return "表情包制作" }
-func (t *EmoteTool) Icon() *myui.SVG { return lucide.SmilePlus() }
+func (t *EmoteTool) ID() string         { return ToolEmote }
+func (t *EmoteTool) Name() string       { return "表情包制作" }
+func (t *EmoteTool) Icon() *icons.Glyph { return icons.SmilePlus() }
 
 var emoteTemplates = []struct {
 	Label string
@@ -3402,9 +3470,9 @@ type UpscaleTool struct {
 	busy                                  bool
 }
 
-func (t *UpscaleTool) ID() string      { return ToolUpscale }
-func (t *UpscaleTool) Name() string    { return "AI 高清放大" }
-func (t *UpscaleTool) Icon() *myui.SVG { return lucide.Sparkles() }
+func (t *UpscaleTool) ID() string         { return ToolUpscale }
+func (t *UpscaleTool) Name() string       { return "AI 高清放大" }
+func (t *UpscaleTool) Icon() *icons.Glyph { return icons.Sparkles() }
 
 func (t *UpscaleTool) ensure() {
 	if !t.initialised {

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"image"
 	"math"
 )
@@ -27,6 +28,8 @@ type GradeParams struct {
 	CurveChannel string
 	LUT          *LUT3D
 	LUTStrength  float64
+	// Context cancels grading in flight; nil means no cancellation.
+	Context context.Context `json:"-"`
 }
 
 func (p GradeParams) Identity() bool {
@@ -50,17 +53,26 @@ func (p GradeParams) Identity() bool {
 
 // Grade applies params to src and returns a new NRGBA image.
 func Grade(src image.Image, p GradeParams) image.Image {
+	out, _ := GradeContext(p.Context, src, p)
+	return out
+}
+
+// GradeContext is Grade with cooperative cancellation checked per row.
+func GradeContext(ctx context.Context, src image.Image, p GradeParams) (image.Image, error) {
 	if src == nil {
-		return nil
+		return nil, nil
+	}
+	if contextDone(ctx) {
+		return nil, ctx.Err()
 	}
 	if p.Identity() {
-		return src
+		return src, nil
 	}
 	srcNRGBA := asNRGBA(src)
 	w, h := srcNRGBA.Bounds().Dx(), srcNRGBA.Bounds().Dy()
 	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
 	if w <= 0 || h <= 0 {
-		return dst
+		return dst, nil
 	}
 
 	exposureGain := math.Pow(2, clampF(p.Exposure, -5, 5))
@@ -175,6 +187,9 @@ func Grade(src image.Image, p GradeParams) image.Image {
 		}
 		parallelRows(h, w*h, func(y0, y1 int) {
 			for y := y0; y < y1; y++ {
+				if y&63 == 0 && contextDone(ctx) {
+					return
+				}
 				sRow := srcNRGBA.Pix[y*srcNRGBA.Stride:]
 				dRow := dst.Pix[y*dst.Stride:]
 				for x := 0; x < w; x++ {
@@ -186,7 +201,10 @@ func Grade(src image.Image, p GradeParams) image.Image {
 				}
 			}
 		})
-		return dst
+		if contextDone(ctx) {
+			return nil, ctx.Err()
+		}
+		return dst, nil
 	}
 
 	// Precompute float32 LUTs for fast per-pixel shading when cross-channel ops run.
@@ -212,6 +230,9 @@ func Grade(src image.Image, p GradeParams) image.Image {
 
 	parallelRows(h, w*h, func(y0, y1 int) {
 		for y := y0; y < y1; y++ {
+			if y&63 == 0 && contextDone(ctx) {
+				return
+			}
 			sRow := srcNRGBA.Pix[y*srcNRGBA.Stride:]
 			dRow := dst.Pix[y*dst.Stride:]
 			for x := 0; x < w; x++ {
@@ -320,7 +341,10 @@ func Grade(src image.Image, p GradeParams) image.Image {
 			}
 		}
 	})
-	return dst
+	if contextDone(ctx) {
+		return nil, ctx.Err()
+	}
+	return dst, nil
 }
 
 func pivot(v, amount float64) float64 {

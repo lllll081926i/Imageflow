@@ -59,12 +59,8 @@ func (job *studioJob[Value]) bump(a *App) {
 		return
 	}
 	update := func() { sig.Set(sig.Peek() + 1) }
-	if a != nil && a.postUI != nil {
-		a.postUI(update)
-		return
-	}
-	if a != nil && a.Window != nil {
-		a.Window.Update(update)
+	if a != nil {
+		a.post(update)
 		return
 	}
 	update()
@@ -364,6 +360,7 @@ func (a *App) requestStudioPreview(tool Tool) {
 func (a *App) CancelStudioWork() {
 	a.toolState.flush(a)
 	a.cacheJob.stop()
+	a.sourceTestJob.stop()
 	a.studioPreview.stop()
 	for _, tool := range a.Tools {
 		switch current := tool.(type) {
@@ -386,6 +383,7 @@ func (a *App) CancelStudioWork() {
 			current.modelDownload.stop()
 		case *MetadataTool:
 			current.inspectJob.stop()
+			current.scanJob.stop()
 		case *DedupeTool:
 			current.scanJob.stop()
 		case *PaletteTool:

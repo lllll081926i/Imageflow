@@ -7,12 +7,13 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 )
 
 // previewViewport holds zoom, pan, and before/after split state for the shared preview stage.
 type previewViewport struct {
-	zoom            float64 // 1.0 = fit, up to 8.0
+	zoom            float64 // 1.0 = fit, up to 8.0 (target; wheel and double click move it)
+	viewZoom        float64 // zoom shown on screen; follows zoom with previewZoomSpring
 	centerX         float64
 	centerY         float64
 	split           float64
@@ -26,6 +27,7 @@ type previewViewport struct {
 	sourceBitmap    *myui.Bitmap
 	sourceBitmapSrc image.Image
 	stageHandle     myui.Element
+	zoomAnim        *myui.Animated
 }
 
 func (v *previewViewport) ensure() {
@@ -208,6 +210,13 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 		v.sourceBitmapSrc = nil
 		sourceBmp = nil
 	}
+	// The zoomed picture follows the target through an animated value, so wheel
+	// steps and double clicks glide at display cadence instead of jumping. The
+	// animated value belongs to this mounted stage; a rebuild starts from the
+	// current target.
+	zoomAnim := myui.NewAnimated(float32(v.zoom), previewZoomSpring)
+	v.zoomAnim = zoomAnim
+	v.viewZoom = v.zoom
 	viewRev := myui.NewSignal(0)
 	bumpToolbar := func() {
 		viewRev.Set(viewRev.Peek() + 1)
@@ -216,6 +225,10 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 	repaintStage := func() {
 		v.stageHandle.Repaint()
 	}
+	myui.Watch(zoomAnim.Get, func(z, _ float32) {
+		v.viewZoom = float64(z)
+		repaintStage()
+	})
 
 	var boxHandle myui.Element
 	box := myui.Column().Style(
@@ -236,6 +249,7 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 	box.OnScroll(func(ev myui.ScrollEvent) bool {
 		prevZoom := v.zoom
 		if v.onScroll(ev) {
+			zoomAnim.Set(float32(v.zoom))
 			if (prevZoom > 1.01) != (v.zoom > 1.01) || math.Abs(v.zoom-prevZoom) >= 0.01 {
 				bumpToolbar()
 			} else {
@@ -264,6 +278,7 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 		rect := previewFitRect(myui.Rect{W: sb.W, H: sb.H}, imgW, imgH)
 		if v.onPointer(localEv, rect, canSplit) {
 			if v.zoom != prevZoom {
+				zoomAnim.Set(float32(v.zoom))
 				bumpToolbar()
 			} else {
 				repaintStage()
@@ -273,7 +288,7 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 
 	box.Children(func() {
 		myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-			myui.Icon(lucide.Image()).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(st.TextDim))
+			icons.View(icons.Image()).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(st.TextDim))
 			myui.Text("预览").Style(s.FontSize(11), s.FontWeight(500), s.TextColor(st.TextSub), s.NoWrap(true))
 			a.previewMu.Lock()
 			loading := a.previewLoading
@@ -286,7 +301,7 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 			}
 			if caption != "" {
 				myui.Row().Style(s.Width(1), s.Height(10), s.NoShrink(true), s.Background(st.Divider), s.Margin(0, 2, 0, 2))
-				myui.Text(caption).Style(s.Grow(1), s.MinWidth(0), s.FontSize(11), s.TextColor(st.TextDim), s.SingleLine(true)).Tooltip(caption)
+				myui.Text(caption).Style(s.Grow(1), s.MinWidth(0), s.FontSize(11), s.TextColor(st.TextDim), s.SingleLine(true)).Tooltip(caption).TooltipFollowsPointer()
 			} else {
 				myui.Spacer().Style(s.Grow(1))
 			}
@@ -296,11 +311,12 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 				if v.zoom > 1.01 {
 					previewToolChip(st, fmt.Sprintf("%.0f%%", v.zoom*100), nil, true, "双击或点击复位 100%", func() {
 						v.resetView()
+						zoomAnim.Set(1)
 						bumpToolbar()
 					})
 				}
 				if canSplit {
-					previewToolChip(st, "对比", lucide.Columns2(), v.splitMode, "拖动分屏对比原图与结果", func() {
+					previewToolChip(st, "对比", icons.Columns2(), v.splitMode, "拖动分屏对比原图与结果", func() {
 						v.splitMode = !v.splitMode
 						if v.splitMode {
 							v.showOriginal = false
@@ -309,7 +325,7 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 					})
 				}
 				if canOriginal {
-					previewToolChip(st, "原图", lucide.Eye(), v.showOriginal, "切换查看原图", func() {
+					previewToolChip(st, "原图", icons.Eye(), v.showOriginal, "切换查看原图", func() {
 						v.showOriginal = !v.showOriginal
 						if v.showOriginal {
 							v.splitMode = false
@@ -321,7 +337,7 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 
 			b := img.Bounds()
 			cb := myui.Current().Clipboard()
-			previewToolChip(st, "复制", lucide.ClipboardCopy(), false, "复制 (Ctrl+C)", func() {
+			previewToolChip(st, "复制", icons.ClipboardCopy(), false, "复制 (Ctrl+C)", func() {
 				a.copyImageToClipboard(img, cb)
 			})
 			myui.Row().Style(s.NoShrink(true), s.Padding(2, 7, 2, 7), s.Radius(6), s.Background(st.Card), s.BorderWidth(1), s.BorderColor(st.DividerTop)).Children(func() {
@@ -355,7 +371,11 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 			if resultBmp == nil || imgW <= 0 || imgH <= 0 {
 				return
 			}
-			region := normalizedRegion(v.centerX, v.centerY, v.zoom)
+			displayZoom := v.viewZoom
+			if displayZoom < 1 {
+				displayZoom = v.zoom
+			}
+			region := normalizedRegion(v.centerX, v.centerY, displayZoom)
 			drawBmpIn := func(bmp *myui.Bitmap, target myui.Rect) {
 				if bmp == nil || target.W <= 0 || target.H <= 0 {
 					return
@@ -403,7 +423,7 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 	})
 }
 
-func previewToolChip(st style, text string, icon *myui.SVG, active bool, tip string, onClick func()) {
+func previewToolChip(st style, text string, icon *icons.Glyph, active bool, tip string, onClick func()) {
 	bg := st.Card
 	border := st.DividerTop
 	fg := st.TextSub
@@ -431,7 +451,7 @@ func previewToolChip(st style, text string, icon *myui.SVG, active bool, tip str
 	}
 	btn.Children(func() {
 		if icon != nil {
-			myui.Icon(icon).Style(s.Width(11), s.Height(11), s.NoShrink(true), s.TextColor(fg))
+			icons.View(icon).Style(s.Width(11), s.Height(11), s.NoShrink(true), s.TextColor(fg))
 		}
 		myui.Text(text).Style(s.FontSize(10.5), s.FontWeight(500), s.TextColor(fg), s.NoWrap(true))
 	})

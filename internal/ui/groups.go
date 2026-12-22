@@ -20,8 +20,7 @@ import (
 	"sort"
 	"strings"
 
-	myui "github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 
 	"github.com/lllll081926i/imageflow-go/internal/settings"
 )
@@ -34,7 +33,7 @@ type toolGroup struct {
 	// Hint is the one-line description the landing page shows under the heading.
 	Hint string
 	// Icon is the section glyph.
-	Icon func() *myui.SVG
+	Icon func() *icons.Glyph
 }
 
 // Group keys. They are identifiers, not labels: a heading may be reworded without
@@ -53,17 +52,17 @@ const (
 // they never push a daily tool below the fold.
 var toolGroups = []toolGroup{
 	{Key: GroupCore, Label: "基础处理", Hint: "日常格式与尺寸处理",
-		Icon: lucide.Scaling},
+		Icon: icons.Scaling},
 	{Key: GroupCreator, Label: "创作与排版", Hint: "排版、拼图与视觉标注",
-		Icon: lucide.LayoutTemplate},
+		Icon: icons.LayoutTemplate},
 	{Key: GroupStudio, Label: "专业图像", Hint: "调色、滤镜与画质分析",
-		Icon: lucide.SlidersHorizontal},
+		Icon: icons.SlidersHorizontal},
 	{Key: GroupMedia, Label: "动态与素材", Hint: "动图、图标与素材生成",
-		Icon: lucide.Film},
+		Icon: icons.Film},
 	{Key: GroupAI, Label: "智能增强", Hint: "本地 AI 图像处理",
-		Icon: lucide.Sparkles},
+		Icon: icons.Sparkles},
 	{Key: GroupLegacy, Label: "历史功能", Hint: "文档与兼容工具",
-		Icon: lucide.FileText},
+		Icon: icons.FileText},
 }
 
 // groupByKey resolves a group key.

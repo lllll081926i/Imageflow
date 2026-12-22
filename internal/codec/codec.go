@@ -59,24 +59,64 @@ type OpenResult struct {
 }
 
 func Open(path string) (*OpenResult, error) {
-	return openImage(path, false, 0)
+	return openImageContext(context.Background(), path, false, 0)
+}
+
+// OpenContext decodes an image and stops reading as soon as ctx is canceled.
+func OpenContext(ctx context.Context, path string) (*OpenResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return openImageContext(ctx, path, false, 0)
 }
 
 func OpenSRGB(path string) (*OpenResult, error) {
-	return openImage(path, true, 0)
+	return openImageContext(context.Background(), path, true, 0)
+}
+
+// OpenSRGBContext is OpenSRGB with cooperative cancellation.
+func OpenSRGBContext(ctx context.Context, path string) (*OpenResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return openImageContext(ctx, path, true, 0)
 }
 
 // OpenThumbnail decodes path, orients it, downscales to maxEdge before running
 // color profile conversion, and returns an sRGB thumbnail.
 func OpenThumbnail(path string, maxEdge int) (image.Image, error) {
-	res, err := openImage(path, true, maxEdge)
+	return OpenThumbnailContext(context.Background(), path, maxEdge)
+}
+
+// OpenThumbnailContext is OpenThumbnail with cooperative cancellation.
+func OpenThumbnailContext(ctx context.Context, path string, maxEdge int) (image.Image, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res, err := openImageContext(ctx, path, true, maxEdge)
 	if err != nil {
 		return nil, err
 	}
 	return res.Image, nil
 }
 
-func openImage(path string, forceSRGB bool, maxThumbEdge int) (*OpenResult, error) {
+// ctxReader checks ctx before every Read so a slow decoder can be interrupted.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+func openImageContext(ctx context.Context, path string, forceSRGB bool, maxThumbEdge int) (*OpenResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if IsSVG(path) {
 		img, err := svg.Render(path, 0, 0)
 		if err != nil {
@@ -85,7 +125,7 @@ func openImage(path string, forceSRGB bool, maxThumbEdge int) (*OpenResult, erro
 		if maxThumbEdge > 0 {
 			img = imaging.Fit(img, maxThumbEdge, maxThumbEdge, imaging.Linear)
 		}
-		return &OpenResult{Image: img, Format: "SVG", Width: img.Bounds().Dx(), Height: img.Bounds().Dy()}, nil
+		return &OpenResult{Image: img, Format: "SVG", Width: img.Bounds().Dx(), Height: img.Bounds().Dy()}, ctx.Err()
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -116,30 +156,37 @@ func openImage(path string, forceSRGB bool, maxThumbEdge int) (*OpenResult, erro
 	}
 
 	format := formatName(path, "")
+	decoded := ctxReader{ctx: ctx, r: f}
 	var img image.Image
 	switch strings.TrimPrefix(ext, ".") {
 	case "jpg", "jpeg":
-		img, err = jpeg.Decode(f)
+		img, err = jpeg.Decode(decoded)
 	case "png", "apng":
-		img, err = png.Decode(f)
+		img, err = png.Decode(decoded)
 	case "gif":
-		img, err = gif.Decode(f)
+		img, err = gif.Decode(decoded)
 	case "bmp":
-		img, err = bmp.Decode(f)
+		img, err = bmp.Decode(decoded)
 	case "tif", "tiff":
-		img, err = tiff.Decode(f)
+		img, err = tiff.Decode(decoded)
 	case "webp":
-		img, err = webp.Decode(f, webp.Options{AutoRotate: true})
+		img, err = webp.Decode(decoded, webp.Options{AutoRotate: true})
 	case "avif":
-		img, err = avif.Decode(f, avif.Options{AutoRotate: true})
+		img, err = avif.Decode(decoded, avif.Options{AutoRotate: true})
 	case "heic", "heif":
-		img, err = heic.Decode(f)
+		img, err = heic.Decode(decoded)
 	case "ico":
-		img, err = ico.Decode(f)
+		img, err = ico.Decode(decoded)
 	default:
 		return nil, fmt.Errorf("%w: %s", ErrUnsupported, format)
 	}
 	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 

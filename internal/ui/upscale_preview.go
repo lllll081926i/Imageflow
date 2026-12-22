@@ -17,10 +17,10 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/transfer"
 	myui "github.com/egoist/mygo/ui"
+	"github.com/lllll081926i/imageflow-go/internal/icons"
 	"github.com/lllll081926i/imageflow-go/internal/output"
 	"github.com/lllll081926i/imageflow-go/internal/settings"
 	"github.com/lllll081926i/imageflow-go/internal/upscale"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
 )
 
 type upscaleResult struct {
@@ -95,7 +95,7 @@ func (t *UpscaleTool) PreviewPanel(a *App) {
 			if t.skipPreview {
 				myui.Spacer().Style(s.Grow(1))
 				myui.Text("已跳过结果预览").Style(s.FontSize(12), s.TextColor(st.TextDim))
-				a.ghostButton(st, "恢复预览", lucide.Image(), func() {
+				a.ghostButton(st, "恢复预览", icons.Image(), func() {
 					t.skipPreview = false
 					a.syncPanelControls()
 				})
@@ -431,23 +431,23 @@ func (t *UpscaleTool) componentBlock() string {
 	}
 }
 
-func (t *UpscaleTool) primaryAction(a *App) (string, *myui.SVG, bool, func()) {
+func (t *UpscaleTool) primaryAction(a *App) (string, *icons.Glyph, bool, func()) {
 	if pending := t.pendingComponent(a); pending != "" {
-		return pending, lucide.Activity(), true, a.Start
+		return pending, icons.Activity(), true, a.Start
 	}
 	if t.componentBlock() != "" {
 		status := t.selectedModelStatus()
 		if t.canDownloadModel() && (!status.Installed || (status.HashOK && !t.env.Available)) {
-			return "下载 AI 组件", lucide.Download(), false, func() {
+			return "下载 AI 组件", icons.Download(), false, func() {
 				t.startModelDownload(a, a.Settings.AIModelSource)
 			}
 		}
-		return "重新检测 AI 组件", lucide.RotateCcw(), false, func() { t.detected = false }
+		return "重新检测 AI 组件", icons.RotateCcw(), false, func() { t.detected = false }
 	}
 	if a.Session.Len() == 0 {
-		return "选择要放大的图片", lucide.FolderOpen(), false, a.pickFiles
+		return "选择要放大的图片", icons.FolderOpen(), false, a.pickFiles
 	}
-	return "放大图片", lucide.Sparkles(), false, a.Start
+	return "放大图片", icons.Sparkles(), false, a.Start
 }
 
 func (t *UpscaleTool) pasteClipboard(a *App, cb myui.Clipboard) {
@@ -540,9 +540,9 @@ func (t *UpscaleTool) advancedPanel(a *App, st style) {
 	})
 	myui.Dynamic(func() {
 		_ = a.panelRev()
-		icon := lucide.ChevronDown()
+		icon := icons.ChevronDown()
 		if t.advanced {
-			icon = lucide.ChevronUp()
+			icon = icons.ChevronUp()
 		}
 		a.ghostButton(st, "高级选项", icon, func() {
 			t.advanced = !t.advanced
@@ -570,9 +570,9 @@ func (t *UpscaleTool) advancedPanel(a *App, st style) {
 					_ = a.runningSig.Get()
 					_, importing, importErr := t.modelImport.snapshot()
 					_, downloading, _ := t.modelDownload.snapshot()
-					a.ghostButtonState(st, "导入自定义模型", lucide.FolderOpen(), importing || downloading || a.IsRunning(), false, func() { t.chooseCustomModel(a) })
+					a.ghostButtonState(st, "导入自定义模型", icons.FolderOpen(), importing || downloading || a.IsRunning(), false, func() { t.chooseCustomModel(a) })
 					if importing {
-						a.ghostButton(st, "取消导入", lucide.X(), t.modelImport.cancelRequest)
+						a.ghostButton(st, "取消导入", icons.X(), t.modelImport.cancelRequest)
 					}
 					if importErr != nil {
 						warnAlert(importErr.Error())
@@ -582,7 +582,7 @@ func (t *UpscaleTool) advancedPanel(a *App, st style) {
 			sectionCard("偏好", func() {
 				switchField(&t.skipPreview, "跳过结果预览")
 				switchField(&t.notifyComplete, "完成通知")
-				a.ghostButtonState(st, "重置 AI 参数", lucide.RotateCcw(), false, false, func() {
+				a.ghostButtonState(st, "重置 AI 参数", icons.RotateCcw(), false, false, func() {
 					t.applyPreferences(settings.DefaultUpscale())
 					t.persistPreferences(a)
 					a.syncPanelControls()
