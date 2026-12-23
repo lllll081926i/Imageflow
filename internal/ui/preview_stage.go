@@ -343,16 +343,27 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 		}
 		myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
 			icons.View(icons.Image()).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(st.TextDim))
+			size := myui.Current().Size()
+			narrow := func() bool {
+				w := size.Get().Width
+				return w > 0 && w < 1230
+			}
 			if toolPreviewMode(toolID) == previewCompact && a.expandedPreview != nil {
 				myui.DynamicOn(a.expandedPreview.Get, func(expanded bool) {
 					label := "展开"
 					if expanded {
 						label = "收起"
 					}
-					previewToolChip(st, label, icons.Maximize2(), expanded, "调整预览区域大小", func() { a.expandedPreview.Set(!expanded) })
+					glyph := icons.Maximize2()
+					if expanded {
+						glyph = icons.Minimize2()
+					}
+					previewToolChip(st, label, glyph, expanded, "调整预览区域大小", func() { a.expandedPreview.Set(!expanded) })
 				})
 			} else {
-				myui.Text("预览").Style(s.FontSize(11), s.FontWeight(500), s.TextColor(st.TextSub), s.NoWrap(true))
+				myui.Show(func() bool { return !narrow() || caption == "" }, func() {
+					myui.Text("预览").Style(s.FontSize(11), s.FontWeight(500), s.TextColor(st.TextSub), s.NoWrap(true))
+				})
 			}
 			a.previewMu.Lock()
 			loading := a.previewLoading
@@ -397,8 +408,16 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 
 			b := img.Bounds()
 			cb := myui.Current().Clipboard()
-			previewToolChip(st, "复制预览", icons.ClipboardCopy(), false, "复制当前预览分辨率的图片 (Ctrl+C)", func() {
-				a.copyImageToClipboard(img, cb)
+			myui.DynamicOn(narrow, func(small bool) {
+				if small {
+					myui.ButtonBase().Label("复制预览").Tooltip("复制预览 (Ctrl+C)").Style(s.Width(24), s.Height(21), s.Justify(s.Center), s.Align(s.Center), s.Radius(6), s.Background(st.Card), s.Cursor(s.CursorPointer), s.Hover(s.Background(st.BrandSoft)), motionAttr(springTapAttr), motionPressedScale(.96)).OnClick(func() { a.copyImageToClipboard(img, cb) }).Children(func() {
+						icons.View(icons.ClipboardCopy()).Style(s.Width(12), s.Height(12), s.TextColor(st.TextSub))
+					})
+					return
+				}
+				previewToolChip(st, "复制预览", icons.ClipboardCopy(), false, "复制当前预览分辨率的图片 (Ctrl+C)", func() {
+					a.copyImageToClipboard(img, cb)
+				})
 			})
 			myui.Row().Style(s.NoShrink(true), s.Padding(2, 7, 2, 7), s.Radius(6), s.Background(st.Card), s.BorderWidth(1), s.BorderColor(st.DividerTop)).Children(func() {
 				myui.Textf("%d × %d", b.Dx(), b.Dy()).Style(s.FontSize(10.5), s.FontWeight(500), s.TextColor(st.TextSub), s.NoWrap(true))

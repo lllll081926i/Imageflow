@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image"
 	"log"
+	"math"
 	"sync"
 
 	"github.com/disintegration/imaging"
@@ -296,6 +297,9 @@ func (a *App) requestStudioPreview(tool Tool) {
 		req.BatchIndex = idx
 		if row.Width > 0 && row.Height > 0 {
 			req.Text = engine.WatermarkPreviewText(req, row.Width, row.Height)
+			if source != nil {
+				req = scaledWatermarkPreview(req, row.Width, source.Bounds().Dx())
+			}
 		}
 		params = req
 		render = func(context.Context) (image.Image, error) { return engine.RenderWatermarkImage(source, req) }
@@ -432,6 +436,22 @@ func (a *App) CancelStudioWork() {
 	// CloseShared 内部会等使用中的推理结束，也会在等不到时选择不卸库，
 	// 避免把动态库从正在跑推理的线程脚下抽走。
 	cutout.CloseShared()
+}
+
+// 预览解码会缩小大图。按原图比例换算像素单位，导出参数保持原值。
+func scaledWatermarkPreview(req engine.WatermarkRequest, original, preview int) engine.WatermarkRequest {
+	if preview <= 0 || preview >= original {
+		return req
+	}
+	scaled := func(n int) int { return int(math.Round(float64(n) * float64(preview) / float64(original))) }
+	if req.SizeMode != "percent" {
+		req.FontSize = max(6, scaled(req.FontSize))
+	}
+	req.Margin = scaled(req.Margin)
+	req.StrokeWide = scaled(req.StrokeWide)
+	req.TileGapX = max(1, scaled(req.TileGapX))
+	req.TileGapY = max(1, scaled(req.TileGapY))
+	return req
 }
 
 func (a *App) previewBatchItem(path string) (int, batch.Item) {

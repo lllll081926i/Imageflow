@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1005,12 +1006,45 @@ func (t *WatermarkTool) Panel(a *App) {
 				switchField(&t.bold, "加粗")
 				labeledSegmented("多行对齐", &t.align, []string{"左齐", "中齐", "右齐"})
 				myui.Column().Style(s.Gap(5)).Children(func() {
-					label("字号单位")
-					segmentedOn(&t.sizeMode, []string{"像素", "百分比"}, nil)
-				})
-				myui.Column().Style(s.Gap(5)).Children(func() {
-					label("字号")
-					numberField(&t.fontSize, 6, 512, 1, "32")
+					myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+						label("字号")
+						myui.Spacer().Style(s.Grow(1))
+						myui.Show(func() bool { _ = a.itemsRevSig.Get(); return a.Session.Len() > 0 }, func() {
+							compactGhostButton(st, "适配当前图", icons.Maximize2(), func() {
+								path := a.selectedPreviewPath()
+								idx, row := a.previewBatchItem(path)
+								if row.Width <= 0 || row.Height <= 0 {
+									return
+								}
+								req := t.request()
+								req.InputPath, req.BatchIndex = path, idx
+								text := engine.WatermarkPreviewText(req, row.Width, row.Height)
+								if strings.TrimSpace(text) == "" {
+									a.SetStatus("请先输入水印文字")
+									return
+								}
+								size, margin, ok := fitWatermarkText(req, text, row.Width, row.Height)
+								if !ok {
+									a.SetStatus("文字超出图片，请缩短文字或减小描边")
+									return
+								}
+								t.sizeMode, t.fontSize, t.margin = 0, float64(size), float64(margin)
+								a.syncPanelControls()
+								a.toolState.scheduleSave(a, t)
+								a.SetStatus("已按当前图调整字号和边距，批量导出沿用此设置")
+							})
+						})
+					})
+					grid2(func() {
+						segmented(&t.sizeMode, []string{"像素", "百分比"})
+						myui.DynamicOn(func() int { _ = a.panelRev(); return t.sizeMode }, func(unit int) {
+							if unit == 1 {
+								numberField(&t.fontSize, 1, 100, 1, "宽度百分比")
+							} else {
+								numberField(&t.fontSize, 6, 512, 1, "32")
+							}
+						})
+					})
 				})
 			})
 		})
@@ -1170,6 +1204,37 @@ func anchorSectionRow(st style, selected string, onSelect func(string)) {
 			})
 		})
 	})
+}
+
+// 在图内为旋转、描边和边距留出空间，使用与导出相同的字体度量。
+func fitWatermarkText(req engine.WatermarkRequest, text string, w, h int) (int, int, bool) {
+	margin := min(500, min(w, h)/24)
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	angle := float64(req.Rotation) * math.Pi / 180
+	sn, cs := math.Abs(math.Sin(angle)), math.Abs(math.Cos(angle))
+	fits := func(size int) bool {
+		face, err := engine.FontFace(req.FontName, size, 72, req.Bold)
+		if err != nil {
+			return false
+		}
+		var widest float32
+		for _, line := range lines {
+			widest = max(widest, engine.MeasureText(line, face))
+		}
+		bw := float64(widest) + float64(req.StrokeWide*4+8)
+		bh := float64(engine.MeasureHeight(face))*1.15*float64(len(lines)) + float64(req.StrokeWide*4+8)
+		return bw*cs+bh*sn <= float64(w-2*margin) && bh*cs+bw*sn <= float64(h-2*margin)
+	}
+	lo, hi := 5, max(6, min(512, min(w, h)/10))
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if fits(mid) {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return lo, margin, lo >= 6
 }
 
 func (t *WatermarkTool) PreviewCaption(a *App) string {

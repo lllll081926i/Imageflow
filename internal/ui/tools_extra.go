@@ -280,8 +280,7 @@ func (t *IconTool) Panel(a *App) {
 		})
 	})
 	sectionCard("输出文件", func() {
-		// The ladder wraps four to a row: sixteen pills in one row run off the
-		// panel, which is what the first version did.
+		label("PNG 尺寸（px）")
 		rows := (len(engine.IconLadder) + 3) / 4
 		for r := 0; r < rows; r++ {
 			myui.Row().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
@@ -293,10 +292,16 @@ func (t *IconTool) Panel(a *App) {
 				}
 			})
 		}
-		switchRow(styles(), "icon.ico", &t.withICO)
-		switchRow(styles(), "favicon.ico", &t.withFav)
-		switchRow(styles(), "icon.svg", &t.withSVG)
-		switchRow(styles(), "icon.icns (macOS)", &t.withICNS)
+		label("应用图标")
+		grid2(func() {
+			switchRow(st, "icon.ico", &t.withICO)
+			switchRow(st, "icon.icns (macOS)", &t.withICNS)
+		})
+		label("网站图标")
+		grid2(func() {
+			switchRow(st, "favicon.ico", &t.withFav)
+			switchRow(st, "icon.svg", &t.withSVG)
+		})
 		switchRow(styles(), "site.webmanifest (PWA)", &t.withManifest)
 		myui.Show(func() bool { _ = a.panelRev(); return t.withManifest }, func() {
 			revealBlock("icon-manifest-name", func() {

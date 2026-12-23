@@ -2,6 +2,7 @@ package ui
 
 import (
 	"testing"
+	"time"
 
 	myui "github.com/egoist/mygo/ui"
 )
@@ -12,9 +13,10 @@ func TestHomePostcardInteraction(t *testing.T) {
 		a.ShowHome = true
 		a.Settings.UIReducedMotion = reduced
 		a.Sync()
-		tt := myui.NewTester(a.View, 960, 620)
+		clock := time.Date(2026, 6, 2, 16, 59, 55, 0, time.FixedZone("本地", 8*3600))
+		tt := myui.NewTester(func() { a.homePostcardAt(newStyle(false), func() time.Time { return clock }) }, 960, 620)
 		tt.Frame()
-		r, ok := tt.Find("切换湖畔景色")
+		r, ok := tt.Find("和看板娘打招呼")
 		if !ok || r.H < 180 {
 			t.Fatal("没有显示首页插画")
 		}
@@ -23,13 +25,26 @@ func TestHomePostcardInteraction(t *testing.T) {
 		if !reduced && !tt.FrameRequested() {
 			t.Error("指针移动后没有请求动画帧")
 		}
-		for i := 1; i <= 3; i++ {
-			if err := tt.Click("切换湖畔景色"); err != nil {
+		for range 3 {
+			if err := tt.Click("和看板娘打招呼"); err != nil {
 				t.Fatal(err)
 			}
 			tt.Frame()
-			if a.homeScene != i%3 || !tt.HasText(lakeTitles[i%3]) {
-				t.Fatal("标题与相册状态不一致")
+			if !tt.HasText(lakeTitles[0]) || !tt.HasText("今天也要开心呀！") {
+				t.Fatal("打招呼改变了景色或没有回应")
+			}
+		}
+		tt.Advance(2 * time.Second)
+		if tt.HasText("今天也要开心呀！") || !tt.HasText("打个招呼") {
+			t.Fatal("回应未复位")
+		}
+		for i, hour := range []int{17, 19, 0, 6, 21, 18} {
+			clock = time.Date(2026, 6, 2, hour, 0, 0, 0, clock.Location())
+			tt.Advance(time.Minute)
+			tt.Frame()
+			expected := []int{1, 2, 2, 0, 2, 1}[i]
+			if !tt.HasText(lakeTitles[expected]) {
+				t.Fatalf("本地时间 %d 点景色不符 %v", hour, tt.Texts())
 			}
 		}
 		for range 90 {

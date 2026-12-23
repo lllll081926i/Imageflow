@@ -79,8 +79,6 @@ type App struct {
 	// searchQuery 保存首页工具搜索，不改变侧栏导航。
 	searchQuery string
 	recentTools []string
-	homeScene   int
-	sceneChosen bool
 	// collapsedGroups holds the sidebar groups the user folded away, keyed by
 	// group. A missing key means open.
 	collapsedGroups map[string]bool
@@ -1009,11 +1007,10 @@ func (a *App) View() {
 					mygostyle.Align(mygostyle.Stretch),
 				)
 				pageBox.Children(func() {
-					myui.Dynamic(func() {
-						showSettings := a.showSettingsSig.Get()
-						showHome := a.showHomeSig.Get()
-						activeIdx := a.activeSig.Get()
-						curKey := a.pageKeyOf(showSettings, showHome, activeIdx)
+					// 在切换工具时保留队列的高度动画，连续切页从当前高度接续。
+					queueHeight := a.queueHeightBinding()
+					myui.DynamicOn(func() string { return a.pageKeyOf(a.showSettingsSig.Get(), a.showHomeSig.Get(), a.activeSig.Get()) }, func(curKey string) {
+						showSettings, showHome, activeIdx := a.showSettingsSig.Peek(), a.showHomeSig.Peek(), a.activeSig.Peek()
 						enterAttr := a.nextPageEnterAttr(curKey, showSettings, showHome, activeIdx)
 						page := myui.Row().Style(
 							mygostyle.Width(mygostyle.Fill),
@@ -1036,7 +1033,7 @@ func (a *App) View() {
 							if tool == nil {
 								return
 							}
-							a.inputCard(st)
+							a.inputCardWithQueue(st, queueHeight)
 							a.settingsCard(st, tool)
 						})
 					})
@@ -1063,7 +1060,7 @@ func (a *App) pageKeyOf(showSettings, showHome bool, active int) string {
 }
 
 var pageSwapCurve = myui.Animation{
-	Duration: 180 * time.Millisecond, Ease: myui.EaseOut,
+	Duration: 210 * time.Millisecond, Ease: myui.EaseOut,
 	Oklab: true,
 }
 
@@ -1091,17 +1088,20 @@ func (a *App) computePageEnter(curKey string, active int) mygostyle.Attr {
 		return mygostyle.Attr{}
 	}
 	if curKey == "page-home" || a.lastPageKey == "page-home" {
-		dx := float32(6)
 		if curKey == "page-home" {
-			dx = -dx
+			return mygostyle.Enter(mygostyle.X(-6), mygostyle.Opacity(.94))
 		}
-		return mygostyle.Enter(mygostyle.X(dx), mygostyle.Opacity(0.84))
+		a.pageEnterY = 7
+		return mygostyle.Attr{}
 	}
-	a.pageEnterY = 5
+	a.pageEnterY = 7
 	if a.lastPageKey == "page-settings" || curKey != "page-settings" && a.railToolOrdinal(active) < a.lastPagePos {
-		a.pageEnterY = -5
+		a.pageEnterY = -7
 	}
-	return mygostyle.Enter(mygostyle.Y(float32(a.pageEnterY)), mygostyle.Opacity(0.84))
+	if curKey == "page-settings" {
+		return mygostyle.Enter(mygostyle.Y(a.pageEnterY), mygostyle.Opacity(.94))
+	}
+	return mygostyle.Attr{}
 }
 
 // railCollapsedAuto reports whether a window of the given width renders the rail as
@@ -1810,9 +1810,12 @@ func (a *App) railFooterItem(st style, key string, icon *icons.Glyph, text strin
 }
 
 func (a *App) inputCard(st style) {
+	a.inputCardWithQueue(st, a.queueHeightBinding())
+}
+
+func (a *App) inputCardWithQueue(st style, queueHeight func() float32) {
 	c := myui.Current()
 	cb := c.Clipboard()
-	sizeReader := c.Size()
 
 	card := myui.Column().Style(
 		mygostyle.Grow(1),
@@ -1914,8 +1917,7 @@ func (a *App) inputCard(st style) {
 				myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Padding(4, 16, 12, 16), mygostyle.Overflow(mygostyle.Clip), mygostyle.Align(mygostyle.Stretch)).Children(func() {
 					a.dropArea(st)
 				})
-			case "widget":
-				widget, _ := tool.(previewWidget)
+			case "widget", "image":
 				myui.Row().Style(
 					mygostyle.Width(mygostyle.Fill),
 					mygostyle.Grow(1),
@@ -1923,36 +1925,11 @@ func (a *App) inputCard(st style) {
 					mygostyle.Padding(6, 16, 0, 16),
 					mygostyle.Overflow(mygostyle.Clip),
 					mygostyle.Align(mygostyle.Stretch),
-					motionAttr(springSoftAttr),
 				).Label("预览边界").Key(fmt.Sprintf("preview-%d", a.Active)).Children(func() {
-					widget.PreviewPanel(a)
-				})
-				if tool.ID() != ToolStudio || a.Session.Len() > 0 {
-					myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Padding(8, 16, 12, 16), mygostyle.Align(mygostyle.Stretch)).Children(func() {
-						a.dropAreaCompact(st)
-					})
-				}
-			case "image":
-				compact := toolPreviewMode(tool.ID()) == previewCompact
-				heightAttr := mygostyle.Grow(1)
-				if compact {
-					heightAttr = mygostyle.Height(func() float32 {
-						if a.expandedPreview.Get() {
-							return min(540, sizeReader.Get().Height*.54)
-						}
-						return min(224, sizeReader.Get().Height*.27)
-					})
-				}
-				preview := myui.Row().Style(
-					mygostyle.Width(mygostyle.Fill),
-					heightAttr,
-					mygostyle.MinHeight(0),
-					mygostyle.Padding(6, 16, 0, 16),
-					mygostyle.Overflow(mygostyle.Clip),
-					mygostyle.Align(mygostyle.Stretch),
-					motionAttr(springSoftAttr),
-				).Label("预览边界").Key(fmt.Sprintf("preview-%d", a.Active))
-				preview.Children(func() {
+					if kind == "widget" {
+						tool.(previewWidget).PreviewPanel(a)
+						return
+					}
 					myui.Dynamic(func() {
 						_ = a.previewRevSig.Get()
 						_ = a.studioPreview.changed()
@@ -1970,20 +1947,13 @@ func (a *App) inputCard(st style) {
 						a.previewArea(st, img, caption)
 					})
 				})
-				if (tool.ID() == ToolRichText || tool.ID() == ToolStudio) && a.Session.Len() == 0 {
-					return
-				}
-				filesAttrs := []mygostyle.Attr{mygostyle.Width(mygostyle.Fill), mygostyle.Padding(8, 16, 12, 16), mygostyle.Align(mygostyle.Stretch)}
-				if compact {
-					filesAttrs = append(filesAttrs, mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip))
-				}
-				files := myui.Row().Style(filesAttrs...)
-				files.Children(func() {
-					if compact {
+				myui.Show(func() bool {
+					_ = a.itemsRevSig.Get()
+					return a.Session.Len() > 0 || (tool.ID() != ToolStudio && tool.ID() != ToolRichText)
+				}, func() {
+					myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(queueHeight), mygostyle.Padding(8, 16, 12, 16), mygostyle.Align(mygostyle.Stretch)).Children(func() {
 						a.dropArea(st)
-					} else {
-						a.dropAreaCompact(st)
-					}
+					})
 				})
 			default:
 				myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.Padding(4, 16, 12, 16), mygostyle.Align(mygostyle.Stretch)).Children(func() {
@@ -2006,39 +1976,67 @@ func toolPreviewMode(toolID string) previewMode {
 	switch toolID {
 	case ToolPDF:
 		return previewNone
-	case ToolConvert, ToolResize, ToolCompress, ToolIcon, ToolGrid, ToolLayoutPage, ToolStitch, ToolPalette:
+	case ToolConvert, ToolResize, ToolCompress, ToolIcon, ToolGrid, ToolLayoutPage, ToolStitch, ToolPalette, ToolDedupe, ToolMetadata:
 		return previewCompact
 	default:
 		return previewLarge
 	}
 }
 
-func (a *App) dropAreaCompact(st style) {
-	area := myui.Column().Style(
-		mygostyle.Width(mygostyle.Fill),
-		mygostyle.Height(func() mygostyle.Length {
-			height := float32(156)
-			if a.fileLayoutSig.Get() == 1 {
-				height = 176
+// 大画布保留少量队列行。批处理优先展示文件，少量输入时让出空间给预览。
+func (a *App) queueHeightBinding() func() float32 {
+	size := myui.Current().Size()
+	target := func() float32 {
+		_ = a.activeSig.Get()
+		_ = a.itemsRevSig.Get()
+		tool := a.ActiveTool()
+		if tool == nil {
+			return 176
+		}
+		id := tool.ID()
+		n := a.Session.Len()
+		h := size.Get().Height
+		expanded := a.expandedPreview.Get()
+		queue := float32(182)
+		if n <= 1 {
+			queue = 136
+		}
+		if a.fileLayoutSig.Get() == 1 {
+			queue = 202
+		}
+		if a.fileFilterSig.Get() != 0 || (toolSupportsSingleExport(tool) && a.failedInputCount() > 0) {
+			queue += 30
+		}
+		if toolPreviewMode(id) == previewCompact && !expanded {
+			fraction := float32(.27)
+			switch id {
+			case ToolStitch:
+				fraction = .49
+			case ToolCompress, ToolGrid, ToolLayoutPage:
+				fraction = .34
+			case ToolDedupe, ToolMetadata:
+				fraction = .25
 			}
-			_ = a.itemsRevSig.Get()
-			if a.fileFilterSig.Get() != 0 || a.failedInputCount() > 0 {
-				height += 30
+			if n == 1 {
+				fraction = .60
+			} else if n == 2 {
+				fraction = max(fraction, .47)
 			}
-			return mygostyle.Px(height)
-		}),
-		mygostyle.MinHeight(0),
-		mygostyle.Gap(4),
-		mygostyle.Padding(6, 8, 6, 8),
-		mygostyle.Overflow(mygostyle.Clip),
-		mygostyle.Radius(st.RadiusPanel),
-		mygostyle.BorderWidth(1),
-		mygostyle.BorderColor(st.DividerTop),
-		mygostyle.Background(st.Section),
-	).Label("拖放区").OnFileDrop(func(files []string) {
-		a.AddPaths(files)
-	})
-	area.Children(func() { a.queueToolbar(st); a.fileBrowser(st, nil) })
+			preview := min(float32(248), h*fraction)
+			if n <= 2 || id == ToolStitch {
+				preview = h * fraction
+			}
+			queue = max(queue, h-76-preview)
+		}
+		return min(queue, max(144, h-260))
+	}
+	height := myui.AnimateTo(target, myui.Animation{Duration: 220 * time.Millisecond, Ease: myui.EaseInOut})
+	return func() float32 {
+		if a.reducedMotionSig.Get() {
+			return target()
+		}
+		return min(height.Get(), max(144, size.Get().Height-260))
+	}
 }
 
 func (a *App) inputHeader(st style) {
@@ -2051,6 +2049,12 @@ func (a *App) inputHeader(st style) {
 			isCanvasTool := tool != nil && (tool.ID() == ToolRichText || tool.ID() == ToolStudio)
 			titleFn := func() string {
 				_ = a.itemsRevSig.Get()
+				if pdf, ok := tool.(*PDFTool); ok {
+					_ = a.panelRev()
+					if pdf.mode == 1 {
+						return "PDF 文档"
+					}
+				}
 				if isCanvasTool && a.Session.Len() == 0 {
 					return "画布"
 				}
@@ -2091,12 +2095,12 @@ func (a *App) inputHeader(st style) {
 				a.ghostButtonState(st, "粘贴图片", icons.ClipboardPaste(), false, false, func() { upscaleTool.pasteClipboard(a, cb) }).
 					Disabled(func() bool { return a.runningSig.Get() })
 			} else {
-				myui.Show(func() bool { w := sizeReader.Get().Width; return w == 0 || w >= 1200 }, func() {
+				myui.Show(func() bool { w := sizeReader.Get().Width; return titleFn() == "输入项" && (w == 0 || w >= 1200) }, func() {
 					a.ghostButtonState(st, "粘贴", icons.ClipboardPaste(), false, false, func() { a.pasteClipboardImage(cb) }).
 						Disabled(func() bool { return a.runningSig.Get() }).Tooltip("从剪贴板导入图片 (Ctrl+V)")
 				})
 			}
-			myui.Show(func() bool { _ = a.itemsRevSig.Get(); return a.Session.Len() > 0 }, func() {
+			myui.Show(func() bool { _ = a.itemsRevSig.Get(); return titleFn() == "输入项" && a.Session.Len() > 0 }, func() {
 				a.ghostButtonState(st, "清空", icons.Trash2(), false, false, a.clearInputs).
 					Disabled(func() bool { return a.runningSig.Get() })
 			})
@@ -2124,10 +2128,10 @@ func (a *App) dropArea(st style) {
 	hasItems := func() bool {
 		_ = a.itemsRevSig.Get()
 		_ = a.activeSig.Get()
-		return len(a.visibleInputRows()) > 0
+		return a.Session.Len() > 0
 	}
 	hasItemsPeek := func() bool {
-		return len(a.visibleInputRows()) > 0
+		return a.Session.Len() > 0
 	}
 	var areaEl myui.Element
 	area := myui.Column().Ref(&areaEl).Style(
@@ -2151,7 +2155,7 @@ func (a *App) dropArea(st style) {
 				return mygostyle.Of(mygostyle.Padding(16), mygostyle.Gap(10))
 			}
 		}),
-		springSoftAttr,
+		motionAttr(springCardMotionAttr),
 	).Label("拖放区").
 		OnFileDragOver(func(over bool) { dragging.Set(over) }).
 		OnFileDrop(func(files []string) { a.AddPaths(files) }).
@@ -2176,6 +2180,15 @@ func (a *App) dropArea(st style) {
 
 	area.Children(func() {
 		myui.Show(func() bool { return !hasItems() }, func() {
+			tool := a.ActiveTool()
+			analysis, analysing := tool.(*AnalysisTool)
+			if tool.ID() == ToolCompare || analysing && analysis.sample != nil {
+				myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.Justify(mygostyle.Center), mygostyle.Align(mygostyle.Center), mygostyle.Gap(10)).Children(func() {
+					icons.View(icons.ImagePlus()).Style(mygostyle.Width(18), mygostyle.Height(18), mygostyle.TextColor(st.BrandText))
+					myui.Text(workflowFor(tool).input).Style(mygostyle.FontSize(12), mygostyle.TextColor(st.TextSub))
+				})
+				return
+			}
 			empty := myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.Gap(12), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center))
 			empty.Children(func() {
 				myui.Row().Style(
@@ -2195,7 +2208,7 @@ func (a *App) dropArea(st style) {
 					}),
 					motionAttr(myui.Animate(&myui.Transition{Animation: hoverPose, Pose: true})),
 				).Children(func() {
-					icons.View(icons.Upload()).Style(mygostyle.Width(26), mygostyle.Height(26), mygostyle.TextColor(st.Brand))
+					icons.View(tool.Icon()).Style(mygostyle.Width(27), mygostyle.Height(27), mygostyle.TextColor(st.Brand))
 				})
 				myui.Text(func() string {
 					if dragging.Get() {
@@ -2210,7 +2223,7 @@ func (a *App) dropArea(st style) {
 				})
 				myui.Text(func() string {
 					_ = a.panelRev()
-					if a.ActiveTool().ID() == ToolGIF {
+					if gif, ok := tool.(*GIFTool); ok && gifActionKeys[gif.action] != "create" {
 						return "GIF · APNG · WebP · MP4 · MOV"
 					}
 					if a.ActiveTool().ID() == ToolCompress {
@@ -2391,10 +2404,17 @@ func (a *App) settingsCard(st style, tool Tool) {
 		})
 		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(1), mygostyle.Background(st.DividerTop))
 		a.toolState.renderPresetBar(a, st, tool, presetBarOpen)
-		myui.ScrollView().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), motionAttr(springSoftAttr)).
+		// 只移动参数内容。外框、滚动条和底部操作始终停在原位。
+		slide := mygostyle.Attr{}
+		if a.pageEnterY != 0 && !a.Settings.UIReducedMotion {
+			offset := myui.NewAnimated(a.pageEnterY, pageSwapCurve)
+			offset.Set(0)
+			slide = myui.LivePose(func() mygostyle.Transform { return mygostyle.Transform{Y: offset.Get()} })
+		}
+		myui.ScrollView().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.MinHeight(0)).
 			TrackScroll(a.scrollState("panel-" + tool.ID())).
 			Key(fmt.Sprintf("panel-%d", a.Active)).Children(func() {
-			myui.Column().Style(mygostyle.Width(mygostyle.Fill), bodyPadAttr, mygostyle.Gap(12)).Children(func() {
+			myui.Column().Style(mygostyle.Width(mygostyle.Fill), bodyPadAttr, mygostyle.Gap(12), slide).Label("参数内容").Children(func() {
 				scope := &controlScope{onChange: func() {
 					if h, ok := tool.(historyTool); ok {
 						h.RecordHistory()

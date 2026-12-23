@@ -26,7 +26,7 @@ func drawLogoFriend(p *ui.Painter, c lakePalette, gx, gy, tilt, jump float32) {
 	blue := s.Hex("#779df4")
 	shadow := s.Hex("#c9d3f4")
 	skin := s.Hex("#fff0ec")
-	eyes := s.Hex("#393751")
+	eyes := s.RGB(0, 0, 0)
 	paint := func(path *ui.Path, fill s.Color) { p.FillPath(path, fill); p.StrokePath(path, 4, ink) }
 	mirrored := func(fn func()) {
 		fn()
@@ -56,14 +56,11 @@ func drawLogoFriend(p *ui.Painter, c lakePalette, gx, gy, tilt, jump float32) {
 			})
 		}
 		for _, side := range []float32{-1, 1} {
-			x, y := 150+side*43+gx*6, 163+gy*5
-			p.Fill(ui.Rect{X: 150 + side*56 - 9, Y: 177 + gy*2, W: 18, H: 9}, s.Hex("#ffc6cf"), 5)
-			h := max(float32(2), 27*(1-1.06*jump))
+			x, y := 150+side*42+gx*5, 164+gy*4
+			p.Fill(ui.Rect{X: 150 + side*55 - 10 + gx*2, Y: 177 + gy*2, W: 20, H: 8}, s.Hex("#ffc4cb"), 4)
+			h := max(float32(2), 24*(1-1.06*jump))
 			if h > 5 {
-				p.Fill(ui.Rect{X: x - 7, Y: y - h/2, W: 14, H: h}, eyes, 7)
-				if h > 16 {
-					dot(p, x-2.5, y-6, 2.1, white)
-				}
+				p.Fill(ui.Rect{X: x - 6.5, Y: y - h/2, W: 13, H: h}, eyes, 6.5)
 			} else {
 				var smile ui.Path
 				smile.MoveTo(x-8, y).QuadTo(x, y-9, x+8, y)
@@ -71,7 +68,7 @@ func drawLogoFriend(p *ui.Painter, c lakePalette, gx, gy, tilt, jump float32) {
 			}
 		}
 		var mouth ui.Path
-		mouth.MoveTo(144+gx*3, 180+gy*2).QuadTo(150+gx*3, 186+gy*2+5*jump, 156+gx*3, 180+gy*2)
+		mouth.MoveTo(143+gx*3, 179+gy*2-3*jump).QuadTo(150+gx*3, 186+gy*2+2*jump, 157+gx*3, 179+gy*2-3*jump)
 		p.StrokePath(&mouth, 2.5, ink)
 	})
 	p.Transform(ui.Rotation(-7+7*jump+tilt*3).Around(150, 224).Then(ui.Translation(0, -5*tilt-4*jump)), func() {

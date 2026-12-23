@@ -2522,9 +2522,10 @@ func compareAlignLabel(mode engine.AlignMode) string {
 func (t *CompareTool) recompute(a *App) {
 	t.ensure()
 	t.metrics = engine.CompareResult{}
-	t.diff = nil
+	t.diff, t.heatmap = nil, nil
 	t.err = ""
 	if t.busy {
+		t.bump(a)
 		return
 	}
 	ref, res := t.reference, t.result
@@ -2592,7 +2593,16 @@ func (t *CompareTool) PreviewPanel(a *App) {
 	box.Children(func() {
 		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Align(mygostyle.Center), mygostyle.Gap(6)).Children(func() {
 			icons.View(icons.ScanEye()).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(st.TextDim))
-			myui.Text("左：参考图 · 右：结果图").Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextSub))
+			myui.Text("图片对比").Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextSub))
+			myui.Show(func() bool { _ = a.itemsRevSig.Get(); return a.Session.Len() >= 2 }, func() {
+				previewToolChip(st, "对比前两张", icons.Columns2(), false, "使用队列前两张图片计算指标", func() {
+					rows := a.Session.Snapshot()
+					if len(rows) >= 2 {
+						t.reference, t.result = rows[0].Path, rows[1].Path
+						t.recompute(a)
+					}
+				})
+			})
 			myui.Spacer().Style(mygostyle.Grow(1))
 			myui.Show(func() bool { _ = t.changed(); return t.busy }, func() {
 				loadingIcon(12, st.Brand)
@@ -2618,12 +2628,33 @@ func (t *CompareTool) PreviewPanel(a *App) {
 
 // showTile loads and shows one path in a letterboxed box.
 func (t *CompareTool) showTile(a *App, st style, caption, path string, job *studioJob[image.Image]) {
-	holder := myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip), mygostyle.Gap(6), mygostyle.Radius(st.RadiusControl), mygostyle.Background(st.Card), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.Divider), mygostyle.Padding(8)).Children(func() {
+	dest := &t.result
+	if job == &t.referencePreview {
+		dest = &t.reference
+	}
+	over := myui.NewSignal(false)
+	myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip), mygostyle.Gap(6), mygostyle.Radius(st.RadiusControl), mygostyle.Background(st.Card), mygostyle.BorderWidth(1), mygostyle.BorderColor(st.Divider), mygostyle.Padding(8),
+		motionAttr(springCardMotionAttr), mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.Hover(mygostyle.BorderColor(st.Brand)),
+		mygostyle.Dynamic(func() mygostyle.Attr {
+			if over.Get() {
+				return mygostyle.Of(mygostyle.BorderColor(st.Brand), mygostyle.Background(st.BrandSoft))
+			}
+			return mygostyle.Attr{}
+		})).Label("放入" + caption).Tooltip("点击选择或拖入" + caption).OnClick(func() {
+		a.pickImageInto(dest, func() { t.recompute(a) })
+	}).OnFileDragOver(over.Set).OnFileDrop(func(paths []string) {
+		if len(paths) != 1 || !isQueueableImagePath(paths[0]) {
+			a.SetStatus("请拖入一张图片")
+			return
+		}
+		*dest = paths[0]
+		t.recompute(a)
+	}).Children(func() {
 		myui.Text(caption).Style(mygostyle.FontSize(10.5), mygostyle.FontWeight(500), mygostyle.TextColor(st.TextSub))
 		if path == "" {
 			myui.Column().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.Justify(mygostyle.Center), mygostyle.Align(mygostyle.Center), mygostyle.Gap(6), mygostyle.Radius(st.RadiusPill), mygostyle.Background(st.Recessed)).Children(func() {
 				icons.View(icons.Image()).Style(mygostyle.Width(22), mygostyle.Height(22), mygostyle.TextColor(st.TextDim))
-				myui.Text("尚未选择"+caption).Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim))
+				myui.Text("点击选择或拖入图片").Style(mygostyle.FontSize(11), mygostyle.TextColor(st.TextDim))
 			})
 			return
 		}
@@ -2642,7 +2673,6 @@ func (t *CompareTool) showTile(a *App, st style, caption, path string, job *stud
 			})
 		}
 	})
-	_ = holder
 }
 
 // showImage shows an already-decoded picture in a labelled box.

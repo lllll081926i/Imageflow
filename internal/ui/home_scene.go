@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"fmt"
 	"math"
 	"time"
 
@@ -12,21 +11,66 @@ import (
 
 var lakeTitles = [...]string{"把晴天装进相框", "捡一片橘子晚霞", "今晚，星星很近"}
 
-// 角色和景深在绘制阶段更新。切换场景、指针离开后都能完全停帧。
-func (a *App) homePostcard(st style) {
-	initial := a.homeScene
-	if !a.sceneChosen && st.Dark {
-		initial = 2
+func lakeSceneAt(now time.Time) int {
+	switch hour := now.Hour(); {
+	case hour >= 6 && hour < 17:
+		return 0
+	case hour >= 17 && hour < 19:
+		return 1
+	default:
+		return 2
 	}
+}
+
+func (a *App) homePostcard(st style) {
+	a.homePostcardAt(st, time.Now)
+}
+
+// 按本地时钟整分校准，系统休眠或手动调时后不累计偏差。
+func (a *App) homePostcardAt(st style, now func() time.Time) {
+	current := now()
+	initial := lakeSceneAt(current)
 	selected := ui.NewSignal(initial)
-	scene := ui.NewAnimated(float32(initial), ui.Animation{Duration: 560 * time.Millisecond, Ease: ui.EaseInOut})
+	scene := ui.NewAnimated(float32(initial), ui.Animation{Duration: 1200 * time.Millisecond, Ease: ui.EaseInOut})
 	x := ui.NewAnimated(0, controlCurve)
 	y := ui.NewAnimated(0, controlCurve)
 	bounce := ui.NewAnimated(0, smoothCurve)
 	tilt := ui.NewAnimated(0, smoothCurve)
 	size := ui.Current().Size()
 	reduced := func() bool { return a.Settings.UIReducedMotion }
-	banner := ui.ButtonBase().Group().Key("home-postcard").Label("切换湖畔景色").FocusRingColor(st.Brand).FocusRingOffset(3).Style(
+	ctx := ui.Current()
+	var cancel func()
+	var schedule func(time.Time)
+	schedule = func(clock time.Time) {
+		cancel = ctx.After(time.Minute-clock.Sub(clock.Truncate(time.Minute)), func() {
+			clock := now()
+			next := lakeSceneAt(clock)
+			if next != selected.Peek() {
+				selected.Set(next)
+				if reduced() {
+					scene.Jump(float32(next))
+				} else {
+					// 跨午夜或反向调时时，走相邻两种色板之间的短路径。
+					value := scene.Peek()
+					target := float32(next)
+					value -= 3 * float32(math.Round(float64(value-target)/3))
+					scene.Jump(value)
+					scene.Set(target)
+				}
+			}
+			schedule(clock)
+		})
+	}
+	schedule(current)
+	greeted := ui.NewSignal(false)
+	var reset func()
+	ui.OnCleanup(func() {
+		cancel()
+		if reset != nil {
+			reset()
+		}
+	})
+	banner := ui.ButtonBase().Group().Key("home-postcard").Label("和看板娘打招呼").FocusRingColor(st.Brand).FocusRingOffset(3).Style(
 		s.Width(s.Fill), s.Height(func() float32 {
 			if size.Get().Height < 720 {
 				return 204
@@ -57,21 +101,14 @@ func (a *App) homePostcard(st style) {
 			tilt.Set(0)
 		}
 	}).OnClick(func() {
-		next := (selected.Peek() + 1) % len(lakeTitles)
-		a.homeScene, a.sceneChosen = next, true
-		selected.Set(next)
+		if reset != nil {
+			reset()
+		}
+		greeted.Set(true)
+		reset = ctx.After(1600*time.Millisecond, func() { greeted.Set(false) })
 		if reduced() {
-			scene.Jump(float32(next))
 			return
 		}
-		target := float32(next)
-		if next == 0 {
-			target = 3
-		}
-		if next == 1 && scene.Peek() > 2 {
-			scene.Jump(scene.Peek() - 3)
-		}
-		scene.Set(target)
 		bounce.Play([]ui.Keyframe{
 			{At: 0, Value: bounce.Peek()},
 			{At: 95 * time.Millisecond, Value: -.22, Ease: ui.EaseOut},
@@ -109,7 +146,9 @@ func (a *App) homePostcard(st style) {
 		ui.Column().Style(s.Gap(14), s.Align(s.Start)).Children(func() {
 			ui.Row().Style(s.Gap(7), s.Align(s.Center)).Children(func() {
 				icons.View(icons.Image()).Style(s.Width(16), s.Height(16), s.TextColor(myColor))
-				ui.Text(func() string { return fmt.Sprintf("湖畔相册    %02d / 03", selected.Get()+1) }).Style(s.FontSize(12), s.LetterSpacing(.6), s.FontWeight(600), s.TextColor(myColor))
+				ui.Text(func() string {
+					return "湖畔相册   ·   " + [...]string{"日光", "晚霞", "星夜"}[selected.Get()]
+				}).Style(s.FontSize(12), s.LetterSpacing(.6), s.FontWeight(600), s.TextColor(myColor))
 			})
 			ui.DynamicOn(selected.Get, func(i int) {
 				ui.Text(lakeTitles[i]).Style(s.FontSize(func() float32 {
@@ -119,9 +158,18 @@ func (a *App) homePostcard(st style) {
 					return 32
 				}), s.FontWeight(700), s.TextColor(myColor), motionAttr(s.Of(ui.Animate(&pageSwap), s.Enter(s.Y(4), s.Opacity(.45)))))
 			})
-			ui.Row().Style(s.Padding(9, 16), s.Gap(8), s.Radius(20), s.Align(s.Center), s.Background(st.Card), s.Shadow(s.BoxShadow{Y: 3, Blur: 9, Color: s.RGBA(17, 52, 108, .10)}), motionAttr(springTapAttr), motionAttr(s.GroupHover(s.Y(-2)))).Children(func() {
-				icons.View(icons.RefreshCw()).Style(s.Width(14), s.Height(14), s.TextColor(st.BrandText))
-				ui.Text("换一张").Style(s.FontSize(13), s.FontWeight(600), s.TextColor(st.BrandText))
+			ui.Row().Style(s.Gap(12), s.Align(s.Center)).Children(func() {
+				ui.Row().Style(s.Padding(9, 16), s.Gap(8), s.Radius(20), s.Align(s.Center), s.Background(st.Card), s.Shadow(s.BoxShadow{Y: 3, Blur: 9, Color: s.RGBA(17, 52, 108, .10)}), motionAttr(springTapAttr), motionAttr(s.GroupHover(s.Y(-2)))).Children(func() {
+					icons.View(icons.Sparkles()).Style(s.Width(14), s.Height(14), s.TextColor(st.BrandText))
+					ui.Text("打个招呼").Style(s.FontSize(13), s.FontWeight(600), s.TextColor(st.BrandText))
+				})
+				ui.Show(greeted.Get, func() {
+					ui.Text(func() string {
+						return [...]string{"今天也要开心呀！", "一起看晚霞吧！", "今晚有颗星给你！"}[selected.Get()]
+					}).Style(
+						s.FontSize(13), s.FontWeight(600), s.TextColor(myColor), s.NoWrap(true),
+						motionAttr(s.Of(ui.Animate(&pageSwap), s.Enter(s.X(-5), s.Opacity(0)), s.Exit(s.Y(-3), s.Opacity(0)))))
+				})
 			})
 		})
 	})
