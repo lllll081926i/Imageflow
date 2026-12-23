@@ -56,6 +56,7 @@ type Settings struct {
 	// key. Folding is a preference about reading, so it survives a restart; a group
 	// missing from this list is open.
 	RailCollapsedGroups []string `json:"rail_collapsed_groups,omitempty"`
+	HomePinned          []string `json:"home_pinned,omitempty"`
 	// Collage keeps the collage page's parameters across sessions: a template, a
 	// canvas ratio and a set of annotations take minutes to put together, and
 	// losing them on every launch made the page expensive to use.

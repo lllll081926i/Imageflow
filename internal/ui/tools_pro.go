@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"image"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -15,6 +14,7 @@ import (
 
 	"github.com/lllll081926i/imageflow-go/internal/batch"
 	"github.com/lllll081926i/imageflow-go/internal/engine"
+	"github.com/lllll081926i/imageflow-go/internal/paths"
 )
 
 // ---------------------------------------------------------------------------
@@ -97,18 +97,18 @@ func (a *App) queueableOutputs() []string {
 		if p == "" || seen[p] || !isQueueableImagePath(p) {
 			return
 		}
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			seen[p] = true
-			outputs = append(outputs, p)
-		}
+		seen[p] = true
+		outputs = append(outputs, p)
 	}
-	if independent != "" {
-		tryAdd(independent)
+	for _, path := range independent {
+		tryAdd(path)
 	}
 	if len(outputs) == 0 && owned {
 		for _, r := range a.Session.Snapshot() {
 			if r.Status == "ok" {
-				tryAdd(r.Output)
+				for _, path := range r.OutputFiles() {
+					tryAdd(path)
+				}
 			}
 		}
 	}
@@ -121,16 +121,94 @@ func (a *App) sendOutputsToQueue() {
 	if a.IsRunning() || a.IsImporting() {
 		return
 	}
+	owner := a.ActiveTool().ID()
 	outputs := a.queueableOutputs()
 	if len(outputs) == 0 {
 		a.SetStatus("没有可送入队列的产出图片")
 		return
 	}
-	a.clearInputs()
-	a.AddPaths(outputs)
+
+	a.importMu.Lock()
+	if a.importPending > 0 || a.cacheCleaning.Load() {
+		a.importMu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.importContext, a.importCancel, a.importPending = ctx, cancel, 1
+	a.importMu.Unlock()
+	a.syncImporting()
+	a.SetStatus("正在检查输出文件…")
+	original := a.Session.Snapshot()
+	work := func() {
+		files := paths.ExpandContext(ctx, outputs).Files
+		lookup := make(map[string]paths.InputFile, len(files))
+		for _, f := range files {
+			lookup[f.Path] = f
+		}
+		staged := make([]batch.Item, 0, len(outputs))
+		err := batch.Execute(func(_ *batch.Cancel) error {
+			for _, p := range outputs {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				f, ok := lookup[p]
+				if !ok {
+					return fmt.Errorf("找不到 %s", filepath.Base(p))
+				}
+				w, h, format, e := probeInput(p)
+				if e != nil {
+					return fmt.Errorf("无法读取 %s", f.Name)
+				}
+				it := batch.Item{Path: f.Path, Name: f.Name, Size: f.Size, ModTimeNS: f.ModTimeNS, Width: w, Height: h, Format: format}
+				if info, e := a.Thumbs.Get(p, f.ModTimeNS, f.Size); e == nil {
+					it.Thumb = string(info.Data)
+				}
+				staged = append(staged, it)
+			}
+			return nil
+		}, nil)
+		commit := func() {
+			a.importMu.Lock()
+			if ctx != a.importContext {
+				a.importMu.Unlock()
+				return
+			}
+			a.importPending--
+			alone := a.importPending == 0
+			a.importMu.Unlock()
+			a.syncImporting()
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				a.SetStatus("替换失败，原队列已保留 · " + err.Error())
+				return
+			}
+			if !alone || a.IsRunning() || !a.Session.ReplaceIfUnchanged(original, staged) {
+				a.SetStatus("队列已变化，已取消替换")
+				return
+			}
+			a.mu.Lock()
+			delete(a.canvasOutputs, owner)
+			a.rowResultTool = ""
+			a.mu.Unlock()
+			a.fileFilter = 0
+			a.fileThumbs = fileThumbnailCache{}
+			a.SetPreview(nil)
+			a.selectPreview(outputs[0])
+			a.SetStatus(fmt.Sprintf("已载入 %d 张结果", len(outputs)))
+			a.Sync()
+		}
+		if a.Window == nil {
+			commit()
+		} else {
+			a.post(commit)
+		}
+	}
 	if a.Window == nil {
-		a.selectPreview(outputs[0])
-		a.SetStatus(fmt.Sprintf("已将 %d 个结果送入队列，可切换下一工具继续处理", len(outputs)))
+		work()
+	} else {
+		go work()
 	}
 }
 
@@ -157,7 +235,25 @@ func (t *MetadataTool) Panel(a *App) {
 	a.ensureSignals()
 
 	sectionCard("模式", func() {
-		segmented(&t.mode, []string{"无损脱敏", "EXIF 摄影边框"})
+		segmented(&t.mode, []string{"隐私脱敏", "EXIF 摄影边框"})
+		myui.Dynamic(func() {
+			_ = a.itemsRevSig.Get()
+			_ = a.panelRev()
+			if t.mode != 0 {
+				return
+			}
+			rows := a.Session.Snapshot()
+			if len(rows) == 0 {
+				return
+			}
+			n := 0
+			for _, it := range rows {
+				if metadataLosslessFormat(it.Path) {
+					n++
+				}
+			}
+			metricRow(st, "处理方式", fmt.Sprintf("无损 %d 张 · 重新编码 %d 张", n, len(rows)-n))
+		})
 		myui.Show(func() bool { _ = a.panelRev(); return t.mode == 1 }, func() {
 			revealBlock("meta-frame-opts", func() {
 				switchField(&t.frameDark, "暗色边框")
@@ -210,7 +306,7 @@ func (t *MetadataTool) Panel(a *App) {
 				stateAlert("无敏感元数据", st.Success, icons.CircleCheck())
 			}
 			if t.mode == 0 && !metadataLosslessFormat(path) {
-				warnAlert("该格式不支持无损剥离，将重新编码为同格式（Quality 95），画质可能变化")
+				warnAlert("该格式不支持无损剥离，将重新编码为同格式（质量 95），画质可能变化")
 			}
 			metricRow(st, "文件", filepath.Base(rep.Path))
 			if rep.Width > 0 && rep.Height > 0 {
@@ -320,7 +416,7 @@ func (t *MetadataTool) Run(a *App) {
 		})
 		return
 	}
-	a.runOutputBatch("无损脱敏", func(index int, item batch.Item) (string, engine.Result) {
+	a.runOutputBatch("脱敏", func(index int, item batch.Item) (string, engine.Result) {
 		ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(item.Path), "."))
 		switch ext {
 		case "mp4", "m4v", "mov":
@@ -345,10 +441,16 @@ func (t *MetadataTool) Run(a *App) {
 // ---------------------------------------------------------------------------
 
 type DedupeTool struct {
-	initialised bool
-	threshold   float64
-	scanJob     studioJob[engine.DedupeReport]
-	scanVersion uint64
+	initialised           bool
+	threshold             float64
+	scanJob               studioJob[engine.DedupeReport]
+	scanVersion           uint64
+	scanned               []batch.Item
+	keep                  map[int]string
+	excluded              map[int]bool
+	page                  int
+	undoBefore, undoAfter []batch.Item
+	previousPreview       string
 }
 
 func (t *DedupeTool) ID() string         { return ToolDedupe }
@@ -360,7 +462,9 @@ func (t *DedupeTool) ensure() {
 		return
 	}
 	t.initialised = true
-	t.threshold = 6
+	if t.threshold == 0 {
+		t.threshold = 6
+	}
 }
 
 func (t *DedupeTool) startScan(a *App) {
@@ -375,6 +479,10 @@ func (t *DedupeTool) startScan(a *App) {
 	}
 	maxHamming := int(t.threshold)
 	t.scanVersion++
+	t.scanned = rows
+	t.keep = map[int]string{}
+	t.excluded = map[int]bool{}
+	t.page = 0
 	key := fmt.Sprintf("dedupe-%d-%d-%d", t.scanVersion, len(paths), maxHamming)
 	a.SetStatus(fmt.Sprintf("正在扫描 %d 张图片…", len(paths)))
 	_, _, _ = t.scanJob.request(a, key, func(ctx context.Context) (engine.DedupeReport, error) {
@@ -384,7 +492,7 @@ func (t *DedupeTool) startScan(a *App) {
 				if rep.Duplicates == 0 {
 					a.SetStatus(fmt.Sprintf("扫描完成（%d 张），未发现重复图片", rep.TotalScanned))
 				} else {
-					a.SetStatus(fmt.Sprintf("发现 %d 组共 %d 张冗余图片（可省 %s）", len(rep.Groups), rep.Duplicates, humanSize(rep.ReclaimBytes)))
+					a.SetStatus(fmt.Sprintf("发现 %d 组共 %d 张冗余图片（合计 %s）", len(rep.Groups), rep.Duplicates, humanSize(rep.ReclaimBytes)))
 				}
 				a.Invalidate()
 			})
@@ -405,6 +513,21 @@ func (t *DedupeTool) Panel(a *App) {
 	sectionCard("结果", func() {
 		myui.Dynamic(func() {
 			_ = t.scanJob.changed()
+			_ = a.panelRev()
+			if t.undoBefore != nil {
+				a.ghostButton(st, "撤销移出", icons.Undo2(), func() {
+					if !a.IsRunning() && !a.IsImporting() && a.Session.ReplaceIfUnchanged(t.undoAfter, t.undoBefore) {
+						a.selectPreview(t.previousPreview)
+						t.undoBefore = nil
+						t.undoAfter = nil
+						t.scanJob.reset()
+						a.Sync()
+						a.SetStatus("已恢复原队列")
+					} else {
+						a.SetStatus("队列已变化，无法撤销移出")
+					}
+				}).Disabled(func() bool { return a.runningSig.Get() || a.importingSig.Get() })
+			}
 			_ = a.itemsRevSig.Get()
 			rep, busy, err := t.scanJob.snapshot()
 			if busy {
@@ -426,47 +549,24 @@ func (t *DedupeTool) Panel(a *App) {
 			metricRow(st, "已扫描", fmt.Sprintf("%d 张", rep.TotalScanned))
 			metricRow(st, "重复组", fmt.Sprintf("%d 组", len(rep.Groups)))
 			metricRow(st, "冗余文件", fmt.Sprintf("%d 张", rep.Duplicates))
-			metricRow(st, "可省空间", humanSize(rep.ReclaimBytes))
-
+			metricRow(st, "推荐移出文件合计", humanSize(rep.ReclaimBytes))
 			if rep.Duplicates == 0 {
 				stateAlert("未发现重复图片", st.Success, icons.CircleCheck())
 				return
 			}
-			a.ghostButton(st, "移除冗余项", icons.Trash2(), func() {
-				removed := 0
-				curPreview := a.selectedPreviewPath()
-				previewRemoved := false
-				for _, g := range rep.Groups {
-					for _, it := range g.Items {
-						if !it.Recommend {
-							if a.Session.RemovePath(it.Path) >= 0 {
-								removed++
-								if it.Path == curPreview {
-									previewRemoved = true
-								}
-							}
-						}
-					}
-				}
-				if previewRemoved {
-					rows := a.Session.Snapshot()
-					if len(rows) > 0 {
-						a.selectPreview(rows[0].Path)
-					} else {
-						a.SetPreview(nil)
-						a.syncPreview()
-					}
-				}
-				t.scanJob.reset()
-				a.syncItems()
-				a.SetStatus(fmt.Sprintf("已移除 %d 张冗余图片", removed))
-				a.Invalidate()
-			}).Tooltip("仅保留每组推荐原图")
-			for gi, g := range rep.Groups {
-				if gi >= 30 {
-					myui.Textf("另有 %d 组", len(rep.Groups)-30).Style(s.FontSize(11), s.TextColor(st.TextDim))
-					break
-				}
+			remove := t.removalPaths(rep)
+			a.ghostButton(st, fmt.Sprintf("从队列移出 %d 张", len(remove)), icons.Trash2(), func() { t.removeDuplicates(a, rep) }).Disabled(func() bool { return len(remove) == 0 || a.runningSig.Get() || a.importingSig.Get() }).Tooltip("仅移出已选组中的冗余项，磁盘文件保持不变")
+			const perPage = 6
+			pages := (len(rep.Groups) + perPage - 1) / perPage
+			if pages > 1 {
+				myui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+					compactGhostButton(st, "上一页", nil, func() { t.page--; a.bumpPanel() }).Disabled(t.page <= 0)
+					myui.Textf("%d / %d", t.page+1, pages).Style(s.TextColor(st.TextSub))
+					compactGhostButton(st, "下一页", nil, func() { t.page++; a.bumpPanel() }).Disabled(t.page+1 >= pages)
+				})
+			}
+			for gi := t.page * perPage; gi < min((t.page+1)*perPage, len(rep.Groups)); gi++ {
+				g := rep.Groups[gi]
 				grp := g
 				groupLabel := fmt.Sprintf("第 %d 组（%d 张）", gi+1, len(grp.Items))
 				if grp.Exact {
@@ -475,34 +575,48 @@ func (t *DedupeTool) Panel(a *App) {
 					groupLabel += " · 相似"
 				}
 				sectionBox(groupLabel, func() {
+					selected := myui.NewSignal(!t.excluded[gi] && (grp.Exact || t.keep[gi] != ""))
+					myui.Switch(selected, "处理本组").OnChange(func() {
+						t.excluded[gi] = !selected.Peek()
+						if selected.Peek() && t.keep[gi] == "" {
+							t.keep[gi] = grp.Items[0].Path
+						}
+						a.bumpPanel()
+					})
 					for _, item := range grp.Items {
 						it := item
-						row := myui.ButtonBase().Style(
-							s.Width(s.Fill),
-							s.Padding(6, 8, 6, 8),
-							s.Radius(st.RadiusPill),
-							s.Align(s.Center),
-							s.Gap(6),
-							s.Cursor(s.CursorPointer),
-							s.Hover(s.Background(st.CardHover)),
-							motionAttr(springTapAttr),
-							motionPressedScale(0.985),
-						).Label("查看 " + filepath.Base(it.Path)).OnClick(func() {
-							a.selectPreview(it.Path)
-						})
-						row.Children(func() {
-							if it.Recommend {
-								statusPill("保留", st.Success)
-							} else if it.Exact {
-								statusPill("相同", st.Danger)
-							} else {
-								statusPill("相似", st.Warning)
-							}
-							myui.Text(filepath.Base(it.Path)).
-								Style(s.Grow(1), s.MinWidth(0), s.FontSize(11.5), s.TextColor(st.Text), s.SingleLine(true)).
-								Tooltip(it.Path)
-							myui.Text(fmt.Sprintf("%d×%d · %s", it.Width, it.Height, humanSize(it.FileSize))).
-								Style(s.NoShrink(true), s.FontSize(10.5), s.TextColor(st.TextDim), s.NoWrap(true))
+						myui.Row().Style(s.Width(s.Fill), s.Gap(4), s.Align(s.Center)).Children(func() {
+							row := myui.ButtonBase().Style(
+								s.Grow(1), s.MinWidth(0),
+								s.Padding(6, 8, 6, 8),
+								s.Radius(st.RadiusPill),
+								s.Align(s.Center),
+								s.Gap(6),
+								s.Cursor(s.CursorPointer),
+								s.Hover(s.Background(st.CardHover)),
+								motionAttr(springTapAttr),
+								motionPressedScale(0.985),
+							).Label("查看 " + filepath.Base(it.Path)).OnClick(func() {
+								a.selectPreview(it.Path)
+							}).Tooltip("点击预览，右键设为保留图").ContextMenu(func(m *myui.Menu) {
+								m.Item("保留这张").OnClick(func() { t.keep[gi] = it.Path; t.excluded[gi] = false; a.bumpPanel() })
+							})
+							row.Children(func() {
+								a.thumbBoxSize(st, &batch.Item{Path: it.Path, Name: filepath.Base(it.Path), Thumb: t.thumb(a, it.Path)}, 28)
+								if t.keep[gi] == it.Path || t.keep[gi] == "" && it.Recommend {
+									statusPill("保留", st.Success)
+								} else if it.Exact {
+									statusPill("相同", st.Danger)
+								} else {
+									statusPill("相似", st.Warning)
+								}
+								myui.Text(filepath.Base(it.Path)).
+									Style(s.Grow(1), s.MinWidth(0), s.FontSize(11.5), s.TextColor(st.Text), s.SingleLine(true)).
+									Tooltip(it.Path)
+								myui.Text(fmt.Sprintf("%d×%d", it.Width, it.Height)).Tooltip(humanSize(it.FileSize)).
+									Style(s.NoShrink(true), s.FontSize(10.5), s.TextColor(st.TextDim), s.NoWrap(true))
+							})
+							compactGhostButton(st, "保留", nil, func() { t.keep[gi] = it.Path; t.excluded[gi] = false; a.bumpPanel() }).Label("保留 " + filepath.Base(it.Path))
 						})
 					}
 				})
@@ -517,4 +631,62 @@ func (t *DedupeTool) Run(a *App) {
 	defer a.finishRun()
 	t.ensure()
 	t.startScan(a)
+}
+
+func (t *DedupeTool) thumb(a *App, path string) string {
+	it, _ := a.Session.ItemByPath(path)
+	return it.Thumb
+}
+
+func (t *DedupeTool) removalPaths(rep engine.DedupeReport) map[string]bool {
+	result := map[string]bool{}
+	for i, group := range rep.Groups {
+		keep := t.keep[i]
+		if t.excluded[i] || (!group.Exact && keep == "") {
+			continue
+		}
+		if keep == "" {
+			for _, it := range group.Items {
+				if it.Recommend {
+					keep = it.Path
+					break
+				}
+			}
+		}
+		if keep == "" {
+			continue
+		}
+		for _, it := range group.Items {
+			if it.Path != keep {
+				result[it.Path] = true
+			}
+		}
+	}
+	return result
+}
+
+func (t *DedupeTool) removeDuplicates(a *App, rep engine.DedupeReport) {
+	if a.IsRunning() || a.IsImporting() {
+		return
+	}
+	remove := t.removalPaths(rep)
+	rows := a.Session.Snapshot()
+	next := make([]batch.Item, 0, len(rows))
+	for _, it := range rows {
+		if !remove[it.Path] {
+			next = append(next, it)
+		}
+	}
+	if len(next) == 0 || len(next) == len(rows) || !a.Session.ReplaceIfUnchanged(t.scanned, next) {
+		a.SetStatus("队列已变化，请重新查重")
+		return
+	}
+	t.previousPreview = a.selectedPreviewPath()
+	t.undoBefore, t.undoAfter = rows, a.Session.Snapshot()
+	if remove[t.previousPreview] {
+		a.selectPreview(next[0].Path)
+	}
+	t.scanJob.reset()
+	a.SetStatus(fmt.Sprintf("已从队列移出 %d 张，磁盘文件未变", len(rows)-len(next)))
+	a.Sync()
 }

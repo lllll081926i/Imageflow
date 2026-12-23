@@ -120,12 +120,13 @@ func (t *CollageStudioTool) snapMove(x, y, w, h, thresh float64) (float64, float
 		candY = append(candY, l.Y, l.Y+l.H/2, l.Y+l.H)
 	}
 	var gx, gy *float64
+	baseX, baseY := x, y
 	bestDX := thresh
 	for _, target := range candX {
-		for _, edge := range []float64{x, x + w/2, x + w} {
+		for _, edge := range []float64{baseX, baseX + w/2, baseX + w} {
 			if d := math.Abs(edge - target); d < bestDX {
 				bestDX = d
-				x += target - edge
+				x = baseX + target - edge
 				v := target
 				gx = &v
 			}
@@ -133,10 +134,10 @@ func (t *CollageStudioTool) snapMove(x, y, w, h, thresh float64) (float64, float
 	}
 	bestDY := thresh
 	for _, target := range candY {
-		for _, edge := range []float64{y, y + h/2, y + h} {
+		for _, edge := range []float64{baseY, baseY + h/2, baseY + h} {
 			if d := math.Abs(edge - target); d < bestDY {
 				bestDY = d
-				y += target - edge
+				y = baseY + target - edge
 				v := target
 				gy = &v
 			}

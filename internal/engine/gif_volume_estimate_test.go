@@ -8,9 +8,7 @@ import (
 	"testing"
 )
 
-// TestAuditVolumeEstimate 固定：体积估算系数 0.26 与差分编码后的实际体积一致。
-//
-// 差分编码上线后体积降了 18%–30%，估算若仍按修前拟合的系数会偏高。
+// 验证界面使用的选区抽样估算。
 func TestAuditVolumeEstimate(t *testing.T) {
 	anim, err := LoadAnimationContext(context.Background(), testVideo(t), 12)
 	if err != nil {
@@ -28,8 +26,11 @@ func TestAuditVolumeEstimate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const coefficient = 0.26
-	estimate := float64(anim.Width) * float64(anim.Height) * float64(len(anim.Frames)) * coefficient
+	size, err := EstimateVideoGIFBytes(context.Background(), testVideo(t), 12, 0, 360, 80, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	estimate := float64(size)
 	deviation := (float64(st.Size()) - estimate) / estimate * 100
 	fmt.Printf("%dx%d %d 帧  实际 %.2f MB  估算 %.2f MB  偏差 %+.0f%%\n",
 		anim.Width, anim.Height, len(anim.Frames),

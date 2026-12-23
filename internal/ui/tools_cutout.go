@@ -52,6 +52,8 @@ type CutoutTool struct {
 	modelApplied     uint64
 	downloadProgress modelDownloadProgress
 	downloadStage    string
+	downloadSpec     cutout.Spec
+	downloadDir      string
 
 	// probe 是预览任务：参数变化后重新推理。跳跃先经过 key 比较，相同参数不会重跑。
 	probe        studioJob[cutoutPreviewResult]
@@ -149,7 +151,7 @@ func (t *CutoutTool) Panel(a *App) {
 		t.applyPreview(a)
 	})
 
-	sectionCard("模型", func() {
+	sectionCard("抠图场景", func() {
 		models := cutout.Downloadable()
 		if len(models) == 0 {
 			warnAlert("当前版本没有可下载的抠图模型")
@@ -167,7 +169,7 @@ func (t *CutoutTool) Panel(a *App) {
 				labels = append(labels, spec.Label)
 			}
 			// 一档只有一个模型时，分段控件会画成一个孤零零的按钮，看起来像占位。
-			// 这种情况改成一行可点选的卡片：左档位名右模型名，选中时用品牌色描边。
+			// 单模型按场景选择，右侧保留模型名。
 			if len(group) == 1 {
 				spec := group[0]
 				activeFn := func() bool {
@@ -200,8 +202,8 @@ func (t *CutoutTool) Panel(a *App) {
 				})
 				button.Children(func() {
 					myui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
-						myui.Text(tier.Label()).Style(s.FontSize(11.5), s.TextColor(st.TextDim))
-						myui.Text(spec.Label).Style(
+						scene := map[cutout.Tier]string{cutout.TierLight: "批量商品图", cutout.TierBalanced: "通用照片", cutout.TierQuality: "复杂边缘", cutout.TierPortrait: "人物肖像"}[tier]
+						myui.Text(scene).Style(
 							s.FontSize(12.5),
 							s.FontWeight(600),
 							s.TextColor(func() s.Color {
@@ -211,6 +213,8 @@ func (t *CutoutTool) Panel(a *App) {
 								return st.Text
 							}),
 						)
+						myui.Spacer().Style(s.Grow(1))
+						myui.Text(spec.Label).Style(s.FontSize(11.5), s.TextColor(st.TextDim))
 					})
 				})
 				continue
@@ -336,8 +340,8 @@ func (t *CutoutTool) Panel(a *App) {
 // statusCard 画安装状态与一键下载。
 func (t *CutoutTool) statusCard(a *App, st style, spec cutout.Spec) {
 	library, libraryErr := cutout.LibraryFor()
-	_, libraryBusy, _ := t.libraryDownload.snapshot()
-	_, modelBusy, _ := t.modelDownload.snapshot()
+	_, libraryBusy, libraryErrDownload := t.libraryDownload.snapshot()
+	_, modelBusy, modelErr := t.modelDownload.snapshot()
 	ready := t.state.LibraryReady && t.state.Models[spec.Name]
 
 	switch {
@@ -366,7 +370,11 @@ func (t *CutoutTool) statusCard(a *App, st style, spec cutout.Spec) {
 	}
 
 	myui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-		a.ghostButton(st, "一键下载", icons.Download(), func() { t.download("", a, spec) })
+		caption := "一键下载"
+		if libraryErrDownload != nil || (modelErr != nil && t.downloadSpec.Name == spec.Name) {
+			caption = "重试下载"
+		}
+		a.ghostButton(st, caption, icons.Download(), func() { t.download("", a, spec) })
 	})
 }
 
@@ -434,6 +442,7 @@ func (t *CutoutTool) download(_ string, a *App, spec cutout.Spec) {
 		ProxyURL:  a.Settings.AIModelProxyURL,
 	}
 	// 从第一步开始：applyDownloads 会在运行库装好后自动接着装模型。
+	t.downloadSpec, t.downloadDir = spec, modelsDir
 	t.downloadStage = "正在下载 ONNX Runtime"
 	t.downloadProgress = modelDownloadProgress{}
 	t.libraryVersion++
@@ -473,7 +482,11 @@ func (t *CutoutTool) applyDownloads(a *App) {
 			a.SetStatus("运行库下载失败：" + err.Error())
 		case path != "":
 			t.stateLoaded = false
-			spec, _ := t.spec()
+			spec := t.downloadSpec
+			if t.downloadDir != a.Settings.AIModelsDir {
+				a.SetStatus("模型目录已更改，请重新下载")
+				return
+			}
 			// 运行库到位后立刻接着下模型，用户不必再点一次。
 			t.state.LibraryReady = true
 			if !t.state.Models[spec.Name] {

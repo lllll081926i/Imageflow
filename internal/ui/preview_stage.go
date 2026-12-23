@@ -10,24 +10,30 @@ import (
 	"github.com/lllll081926i/imageflow-go/internal/icons"
 )
 
-// previewViewport holds zoom, pan, and before/after split state for the shared preview stage.
+// 接缝坐标仅供预览叠加，导出时保留原始画面。
+type stitchPreview struct {
+	image.Image
+	seams []int
+}
+
 type previewViewport struct {
-	zoom            float64 // 1.0 = fit, up to 8.0 (target; wheel and double click move it)
-	viewZoom        float64 // zoom shown on screen; follows zoom with previewZoomSpring
-	centerX         float64
-	centerY         float64
-	split           float64
-	splitMode       bool
-	showOriginal    bool
-	draggingSplit   bool
-	panning         bool
-	lastX, lastY    float32
-	lastPath        string
-	lastTool        string
-	sourceBitmap    *myui.Bitmap
-	sourceBitmapSrc image.Image
-	stageHandle     myui.Element
-	zoomAnim        *myui.Animated
+	zoom             float64 // 1.0 = fit, up to 8.0 (target; wheel and double click move it)
+	viewZoom         float64 // zoom shown on screen; follows zoom with previewZoomSpring
+	centerX          float64
+	centerY          float64
+	split            float64
+	splitMode        bool
+	showOriginal     bool
+	draggingSplit    bool
+	panning          bool
+	lastX, lastY     float32
+	lastPath         string
+	lastTool         string
+	sourceBitmap     *myui.Bitmap
+	sourceBitmapSrc  image.Image
+	stageHandle      myui.Element
+	zoomAnim         *myui.Animated
+	anchorX, anchorY float64
 }
 
 func (v *previewViewport) ensure() {
@@ -44,6 +50,7 @@ func (v *previewViewport) ensure() {
 
 func (v *previewViewport) resetView() {
 	v.zoom = 1
+	v.anchorX, v.anchorY = 0, 0
 	v.centerX, v.centerY = 0.5, 0.5
 	v.draggingSplit = false
 	v.panning = false
@@ -72,26 +79,15 @@ func (v *previewViewport) clampCenter() {
 
 func (v *previewViewport) onScroll(ev myui.ScrollEvent) bool {
 	v.ensure()
-	delta := ev.DY
-	if delta == 0 {
-		delta = ev.DX
-	}
-	if delta == 0 {
-		return false
-	}
-	factor := math.Pow(1.16, -float64(delta)/40.0)
-	if ev.DY < 0 {
-		factor = max(factor, 1.12)
-	} else {
-		factor = min(factor, 1.0/1.12)
-	}
-	next := max(1.0, min(8.0, v.zoom*factor))
-	if math.Abs(next-1.0) < 0.04 {
-		next = 1.0
+	next := min(8.0, max(1.0, v.zoom*zoomFactor(ev)))
+	if math.Abs(next-1) < 1e-7 {
+		next = 1
 	}
 	if next == v.zoom {
 		return false
 	}
+	v.centerX += v.anchorX * (1/v.zoom - 1/next)
+	v.centerY += v.anchorY * (1/v.zoom - 1/next)
 	v.zoom = next
 	v.clampCenter()
 	return true
@@ -105,7 +101,7 @@ func (v *previewViewport) onPointer(ev myui.PointerEvent, rect myui.Rect, canSpl
 	switch ev.Kind {
 	case myui.PointerPress:
 		if ev.Clicks >= 2 && ev.Button == 0 {
-			if v.zoom > 1.01 {
+			if v.zoom > 1.0001 {
 				v.resetView()
 			} else {
 				v.zoom = 2.0
@@ -123,7 +119,7 @@ func (v *previewViewport) onPointer(ev myui.PointerEvent, rect myui.Rect, canSpl
 				return true
 			}
 		}
-		if v.zoom > 1.01 && (ev.Button == 0 || ev.Button == 1 || ev.Button == 2) {
+		if v.zoom > 1.0001 && (ev.Button == 0 || ev.Button == 1 || ev.Button == 2) {
 			v.panning = true
 			v.lastX, v.lastY = ev.X, ev.Y
 			return true
@@ -184,6 +180,15 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 		toolID = tool.ID()
 	}
 	v.syncContext(a.selectedPreviewPath(), toolID)
+	// 长图分页仅改变视窗。保持复制和导出的原始分辨率。
+	page := myui.NewSignal(0)
+	pageCount := 1
+	if toolID == ToolRichText {
+		b := img.Bounds()
+		if b.Dy() > b.Dx()*2 {
+			pageCount = (b.Dy() + b.Dx()*2 - 1) / (b.Dx() * 2)
+		}
+	}
 
 	src := a.SourcePreview()
 	canOriginal := src != nil && src != img && toolID != ToolStudio && toolID != ToolRichText
@@ -215,10 +220,20 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 	// animated value belongs to this mounted stage; a rebuild starts from the
 	// current target.
 	zoomAnim := myui.NewAnimated(float32(v.zoom), previewZoomSpring)
+	setZoom := func(z float32) {
+		if a.Settings.UIReducedMotion {
+			zoomAnim.Jump(z)
+			v.viewZoom = float64(z)
+		} else {
+			zoomAnim.Set(z)
+		}
+	}
 	v.zoomAnim = zoomAnim
 	v.viewZoom = v.zoom
 	viewRev := myui.NewSignal(0)
+	zoomText := myui.NewSignal(v.zoom)
 	bumpToolbar := func() {
+		zoomText.Set(v.zoom)
 		viewRev.Set(viewRev.Peek() + 1)
 		v.stageHandle.Repaint()
 	}
@@ -243,25 +258,50 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 		s.Background(st.Section),
 		s.BorderWidth(1),
 		s.BorderColor(st.DividerTop),
-	).Label("图片预览").Ref(&boxHandle).OnClick(func() { a.previewFocus.Focus() })
+	).Label("图片预览").Ref(&boxHandle).OnClick(func() {
+		if canOriginal {
+			boxHandle.Focus()
+		} else {
+			a.previewFocus.Focus()
+		}
+	})
 
 	imgW, imgH := img.Bounds().Dx(), img.Bounds().Dy()
-	box.OnScroll(func(ev myui.ScrollEvent) bool {
-		prevZoom := v.zoom
-		if v.onScroll(ev) {
-			zoomAnim.Set(float32(v.zoom))
-			if (prevZoom > 1.01) != (v.zoom > 1.01) || math.Abs(v.zoom-prevZoom) >= 0.01 {
-				bumpToolbar()
-			} else {
-				repaintStage()
+	holdingOriginal := false
+	if canOriginal {
+		box.Focusable().OnKey(func(ev myui.KeyEvent) bool {
+			if ev.Key != myui.KeySpace {
+				return false
 			}
+			holdingOriginal = true
+			repaintStage()
+			return true
+		}).OnKeyUp(func(ev myui.KeyEvent) bool {
+			if ev.Key != myui.KeySpace {
+				return false
+			}
+			holdingOriginal = false
+			repaintStage()
+			return true
+		}).OnFocusLeave(func() { holdingOriginal = false; repaintStage() })
+	}
+	box.OnScroll(func(ev myui.ScrollEvent) bool {
+		bb, sb := boxHandle.Bounds(), v.stageHandle.Bounds()
+		v.anchorX, v.anchorY = zoomAnchor(ev.X+bb.X-sb.X, ev.Y+bb.Y-sb.Y, previewFitRect(myui.Rect{W: sb.W, H: sb.H}, imgW, imgH))
+		if v.onScroll(ev) {
+			setZoom(float32(v.zoom))
+			zoomText.Set(v.zoom)
 			return true
 		}
 		return false
 	})
 	box.OnPointer(func(ev myui.PointerEvent) {
 		if ev.Kind == myui.PointerPress {
-			a.previewFocus.Focus()
+			if canOriginal {
+				boxHandle.Focus()
+			} else {
+				a.previewFocus.Focus()
+			}
 		}
 		bb := boxHandle.Bounds()
 		sb := v.stageHandle.Bounds()
@@ -278,7 +318,7 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 		rect := previewFitRect(myui.Rect{W: sb.W, H: sb.H}, imgW, imgH)
 		if v.onPointer(localEv, rect, canSplit) {
 			if v.zoom != prevZoom {
-				zoomAnim.Set(float32(v.zoom))
+				setZoom(float32(v.zoom))
 				bumpToolbar()
 			} else {
 				repaintStage()
@@ -287,9 +327,33 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 	})
 
 	box.Children(func() {
+		if pageCount > 1 {
+			myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
+				compactGhostButton(st, "上一段", nil, func() { page.Set(max(0, page.Peek()-1)) }).Disabled(func() bool { return page.Get() == 0 })
+				myui.Text(func() string {
+					if page.Get() == 0 {
+						return "整张长图"
+					}
+					return fmt.Sprintf("第 %d / %d 段", page.Get(), pageCount)
+				}).Style(s.FontSize(12), s.TextColor(st.TextSub))
+				compactGhostButton(st, "下一段", nil, func() { page.Set(min(pageCount, page.Peek()+1)) }).Disabled(func() bool { return page.Get() == pageCount })
+				compactGhostButton(st, "整图", nil, func() { page.Set(0) })
+			})
+			myui.Watch(page.Get, func(_, _ int) { v.resetView(); setZoom(1); zoomText.Set(1); repaintStage() })
+		}
 		myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
 			icons.View(icons.Image()).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(st.TextDim))
-			myui.Text("预览").Style(s.FontSize(11), s.FontWeight(500), s.TextColor(st.TextSub), s.NoWrap(true))
+			if toolPreviewMode(toolID) == previewCompact && a.expandedPreview != nil {
+				myui.DynamicOn(a.expandedPreview.Get, func(expanded bool) {
+					label := "展开"
+					if expanded {
+						label = "收起"
+					}
+					previewToolChip(st, label, icons.Maximize2(), expanded, "调整预览区域大小", func() { a.expandedPreview.Set(!expanded) })
+				})
+			} else {
+				myui.Text("预览").Style(s.FontSize(11), s.FontWeight(500), s.TextColor(st.TextSub), s.NoWrap(true))
+			}
 			a.previewMu.Lock()
 			loading := a.previewLoading
 			updating := a.studioPreviewBusy && a.studioToolID == toolID
@@ -306,15 +370,11 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 				myui.Spacer().Style(s.Grow(1))
 			}
 
+			myui.ButtonBase().Label("重置视图").Tooltip("恢复适应窗口").Style(s.Height(21), s.Width(49), s.NoShrink(true), s.Justify(s.Center), s.Radius(6), s.Background(st.BrandSoft), s.Align(s.Center), s.Cursor(s.CursorPointer), motionAttr(springTapAttr)).OnClick(func() { v.resetView(); setZoom(1); zoomText.Set(1); repaintStage() }).Children(func() {
+				myui.Text(func() string { return fmt.Sprintf("%.0f%%", zoomText.Get()*100) }).Style(s.FontSize(11), s.TextColor(st.BrandText))
+			})
 			myui.Dynamic(func() {
 				_ = viewRev.Get()
-				if v.zoom > 1.01 {
-					previewToolChip(st, fmt.Sprintf("%.0f%%", v.zoom*100), nil, true, "双击或点击复位 100%", func() {
-						v.resetView()
-						zoomAnim.Set(1)
-						bumpToolbar()
-					})
-				}
 				if canSplit {
 					previewToolChip(st, "对比", icons.Columns2(), v.splitMode, "拖动分屏对比原图与结果", func() {
 						v.splitMode = !v.splitMode
@@ -325,7 +385,7 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 					})
 				}
 				if canOriginal {
-					previewToolChip(st, "原图", icons.Eye(), v.showOriginal, "切换查看原图", func() {
+					previewToolChip(st, "原图", icons.Eye(), v.showOriginal, "切换原图，聚焦预览后按住空格临时查看", func() {
 						v.showOriginal = !v.showOriginal
 						if v.showOriginal {
 							v.splitMode = false
@@ -337,7 +397,7 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 
 			b := img.Bounds()
 			cb := myui.Current().Clipboard()
-			previewToolChip(st, "复制", icons.ClipboardCopy(), false, "复制 (Ctrl+C)", func() {
+			previewToolChip(st, "复制预览", icons.ClipboardCopy(), false, "复制当前预览分辨率的图片 (Ctrl+C)", func() {
 				a.copyImageToClipboard(img, cb)
 			})
 			myui.Row().Style(s.NoShrink(true), s.Padding(2, 7, 2, 7), s.Radius(6), s.Background(st.Card), s.BorderWidth(1), s.BorderColor(st.DividerTop)).Children(func() {
@@ -367,7 +427,7 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 		).Label("预览图像").Ref(&v.stageHandle)
 
 		stage.Draw(func(p *myui.Painter, bounds myui.Rect) {
-			drawCheckerboard(p, bounds, st.Dark)
+			p.Fill(bounds, st.Recessed, 0)
 			if resultBmp == nil || imgW <= 0 || imgH <= 0 {
 				return
 			}
@@ -375,7 +435,8 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 			if displayZoom < 1 {
 				displayZoom = v.zoom
 			}
-			region := normalizedRegion(v.centerX, v.centerY, displayZoom)
+			offset := 1/v.zoom - 1/displayZoom
+			region := normalizedRegion(v.centerX+offset*v.anchorX, v.centerY+offset*v.anchorY, displayZoom)
 			drawBmpIn := func(bmp *myui.Bitmap, target myui.Rect) {
 				if bmp == nil || target.W <= 0 || target.H <= 0 {
 					return
@@ -390,15 +451,23 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 					W: region.W * float32(bw),
 					H: region.H * float32(bh),
 				}
+				drawCheckerboard(p, target, st.Dark)
 				p.ImageRegion(bmp, srcRect, target, myui.ImageOptions{})
+				p.Border(target, st.DividerTop, 1, 0)
 			}
 
-			if canOriginal && v.showOriginal && sourceBmp != nil {
+			if canOriginal && (v.showOriginal || holdingOriginal) && sourceBmp != nil {
 				sw, sh := sourceBmp.Size()
 				drawBmpIn(sourceBmp, previewFitRect(bounds, sw, sh))
 				return
 			}
 			rect := previewFitRect(bounds, imgW, imgH)
+			if i := page.Peek(); i > 0 {
+				fraction := 1 / float32(pageCount)
+				rect = previewFitRect(bounds, imgW, max(1, imgH/pageCount))
+				region.Y = (float32(i-1) + region.Y) * fraction
+				region.H *= fraction
+			}
 			if rect.W <= 0 || rect.H <= 0 {
 				return
 			}
@@ -419,6 +488,16 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 				return
 			}
 			drawBmpIn(resultBmp, rect)
+			a.drawSliceGuides(p, rect, region, imgW, imgH)
+			if stitched, ok := img.(*stitchPreview); ok {
+				for _, y := range stitched.seams {
+					yy := rect.Y + (float32(y)/float32(imgH)-region.Y)*rect.H/region.H
+					if yy > rect.Y && yy < rect.Y+rect.H {
+						p.Line(rect.X, yy, rect.X+rect.W, yy, 3, s.RGBA(255, 255, 255, .8))
+						p.Line(rect.X, yy, rect.X+rect.W, yy, 1, st.Brand)
+					}
+				}
+			}
 		})
 	})
 }
@@ -454,5 +533,67 @@ func previewToolChip(st style, text string, icon *icons.Glyph, active bool, tip 
 			icons.View(icon).Style(s.Width(11), s.Height(11), s.NoShrink(true), s.TextColor(fg))
 		}
 		myui.Text(text).Style(s.FontSize(10.5), s.FontWeight(500), s.TextColor(fg), s.NoWrap(true))
+	})
+}
+
+// 缩放按累计位移计算，同一手势拆分为多次事件时保持目标倍率一致。
+func zoomFactor(ev myui.ScrollEvent) float64 {
+	delta := ev.DY
+	if delta == 0 && !ev.Precise {
+		delta = ev.DX
+	}
+	return math.Pow(1.16, -float64(delta)/40)
+}
+
+func zoomAnchor(x, y float32, r myui.Rect) (float64, float64) {
+	if r.W <= 0 || r.H <= 0 || x < r.X || y < r.Y || x > r.X+r.W || y > r.Y+r.H {
+		return 0, 0
+	}
+	return float64((x-r.X)/r.W) - .5, float64((y-r.Y)/r.H) - .5
+}
+
+// 仅绘制可见网格，不改动原图和导出像素。
+func (a *App) drawSliceGuides(p *myui.Painter, rect, region myui.Rect, w, h int) {
+	var rows, cols int
+	var square bool
+	switch t := a.ActiveTool().(type) {
+	case *GridTool:
+		rows, cols = t.grid, t.grid
+	case *LayoutTool:
+		rows, cols, square = t.rows, t.cols, t.square
+	default:
+		return
+	}
+	if rows < 1 || cols < 1 || region.W <= 0 || region.H <= 0 {
+		return
+	}
+	x0, y0, sw, sh := 0, 0, w, h
+	if square {
+		sw = min(w, h)
+		sh = sw
+		x0 = (w - sw) / 2
+		y0 = (h - sh) / 2
+	}
+	x := func(i int) float32 { return rect.X + (float32(x0+i*sw/cols)/float32(w)-region.X)*rect.W/region.W }
+	y := func(i int) float32 { return rect.Y + (float32(y0+i*sh/rows)/float32(h)-region.Y)*rect.H/region.H }
+	ink := s.RGBA(13, 24, 46, 0.74)
+	white := s.RGB(255, 255, 255)
+	p.Clip(rect, 0, func() {
+		for r := 0; r < rows; r++ {
+			for c := 0; c < cols; c++ {
+				cell := myui.Rect{X: x(c), Y: y(r), W: x(c+1) - x(c), H: y(r+1) - y(r)}
+				if cell.X+cell.W <= rect.X || cell.Y+cell.H <= rect.Y || cell.X >= rect.X+rect.W || cell.Y >= rect.Y+rect.H {
+					continue
+				}
+				p.Border(cell, ink, 2, 0)
+				p.Border(cell, white, 0.8, 0)
+				if cell.W >= 52 && cell.H >= 36 {
+					tag := myui.Rect{X: cell.X + 5, Y: cell.Y + 5, W: 35, H: 18}
+					p.Fill(tag, ink, 5)
+					layout := p.ShapeText(fmt.Sprintf("%02d", r*cols+c+1), s.FontSize(11), 32)
+					p.TextColored(layout, tag.X+5, tag.Y+2, white, nil)
+				}
+			}
+		}
 	})
 }

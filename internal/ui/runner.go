@@ -36,45 +36,42 @@ func (a *App) runOutputBatchWithConcurrency(verb string, concurrency int, plan f
 		notify = tool.notifyComplete
 	}
 	window := a.Window
+
 	a.mu.Lock()
-	singlePath := a.singleItemPath
-	a.singleItemPath = ""
-	onlyFailed := a.retryFailedOnly
-	a.retryFailedOnly = false
+	singlePath, onlyFailed, filtered := a.singleItemPath, a.retryFailedOnly, a.filteredOnly
+	a.singleItemPath, a.retryFailedOnly, a.filteredOnly = "", false, false
+	id := a.ActiveTool().ID()
+	owned := a.rowResultTool == id
 	a.mu.Unlock()
-	if onlyFailed {
-		a.mu.Lock()
-		if tool := a.ActiveTool(); tool != nil {
-			a.rowResultTool = tool.ID()
+	var selected map[string]bool
+	if singlePath != "" || onlyFailed || filtered {
+		selected = make(map[string]bool)
+		for _, row := range a.visibleInputRows() {
+			if singlePath != "" && row.Path == singlePath || onlyFailed && failedRow(row) || filtered && matchesFilter(row, a.fileFilter) {
+				selected[row.Path] = true
+			}
 		}
-		a.mu.Unlock()
-		a.resetPlan()
+		if len(selected) == 0 {
+			a.finishRun()
+			a.SetStatus("没有符合条件的图片")
+			return
+		}
+	}
+	if owned {
+		a.Session.ResetSelected(selected)
 	} else {
 		a.resetRowResults()
-		a.resetPlan()
 	}
+	a.resetPlan()
 	rows := a.Session.Snapshot()
-	if singlePath != "" {
-		for _, r := range rows {
-			if r.Path == singlePath {
-				rows = []batch.Item{r}
-				break
-			}
+	indices := make([]int, 0, len(rows))
+	for i, row := range rows {
+		if selected == nil || selected[row.Path] {
+			rows[len(indices)] = row
+			indices = append(indices, i)
 		}
-	} else if onlyFailed {
-		filtered := make([]batch.Item, 0, len(rows))
-		for _, r := range rows {
-			if r.Status == "failed" || r.Status == "cancelled" {
-				filtered = append(filtered, r)
-			}
-		}
-		rows = filtered
 	}
-	if len(rows) == 0 && onlyFailed {
-		a.finishRun()
-		a.SetStatus("没有需要重试的失败项")
-		return
-	}
+	rows = rows[:len(indices)]
 	cancel := &batch.Cancel{}
 	a.Session.Mu.Lock()
 	a.Session.Cancel = cancel
@@ -84,7 +81,7 @@ func (a *App) runOutputBatchWithConcurrency(verb string, concurrency int, plan f
 		defer a.finishRun()
 		jobs := make([]batch.Job, len(rows))
 		for i := range rows {
-			index := i
+			index := indices[i]
 			item := rows[i]
 			var target string
 			planned := engine.OK()
@@ -118,13 +115,12 @@ func (a *App) runOutputBatchWithConcurrency(verb string, concurrency int, plan f
 					a.Session.SetItemStatus(item, "skipped", res.Message, "")
 					return batch.ErrSkipped
 				}
-				// A tool that writes several files reports their folder; the row keeps
-				// the first path so opening it still lands on something real.
+				// 查看结果使用主路径，接续处理保留完整清单。
 				out := res.OutputPath
 				if out == "" && len(res.Outputs) > 0 {
 					out = res.Outputs[0]
 				}
-				a.Session.SetItemStatus(item, "ok", res.Message, out)
+				a.Session.SetItemStatus(item, "ok", res.Message, out, res.Outputs...)
 				return nil
 			}
 		}
@@ -280,7 +276,17 @@ func effectiveConcurrency(requested int, rows []batch.Item) int {
 // this the resolved path went straight to the encoder, so the 跳过 strategy wrote
 // over the file it was supposed to protect.
 func (a *App) outputPathFor(item batch.Item, op, ext string, seq int) (string, bool) {
+	return a.outputPathWithPrefix(item, op, ext, seq, "")
+}
+
+func (a *App) outputPathWithPrefix(item batch.Item, op, ext string, seq int, prefix string) (string, bool) {
 	s := a.Session.SettingsSnapshot()
+	if prefix != "" {
+		if s.OutputTemplate == "" {
+			s.OutputTemplate = "{basename}"
+		}
+		s.OutputTemplate = prefix + s.OutputTemplate
+	}
 	if normalized := engine.OutputExtension(ext); normalized != "" {
 		ext = normalized
 	}

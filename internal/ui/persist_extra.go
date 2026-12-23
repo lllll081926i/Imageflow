@@ -403,6 +403,7 @@ func (t *CollageStudioTool) ResetDefaults() {
 }
 
 type paletteParams struct {
+	Name         string  `json:"name,omitempty"`
 	SwatchHeight float64 `json:"swatch_height"`
 	Count        float64 `json:"count"`
 	IncludeText  bool    `json:"include_text"`
@@ -411,7 +412,7 @@ type paletteParams struct {
 
 func (t *PaletteTool) ExportParams() (any, error) {
 	t.ensure()
-	return paletteParams{SwatchHeight: t.swatchHeight, Count: t.count, IncludeText: t.includeText, Format: t.format}, nil
+	return paletteParams{Name: t.name, SwatchHeight: t.swatchHeight, Count: t.count, IncludeText: t.includeText, Format: t.format}, nil
 }
 
 func (t *PaletteTool) ImportParams(raw json.RawMessage) error {
@@ -419,6 +420,7 @@ func (t *PaletteTool) ImportParams(raw json.RawMessage) error {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return err
 	}
+	t.name = p.Name
 	t.swatchHeight, t.count, t.includeText, t.format = p.SwatchHeight, p.Count, p.IncludeText, p.Format
 	t.initialised = true
 	t.ensure()
@@ -426,6 +428,7 @@ func (t *PaletteTool) ImportParams(raw json.RawMessage) error {
 }
 
 func (t *PaletteTool) ResetDefaults() {
+	t.name = ""
 	t.swatchHeight, t.count, t.includeText, t.format = 96, 10, true, "png"
 	t.initialised = true
 }
@@ -457,14 +460,12 @@ type dedupeParams struct {
 }
 
 func (t *DedupeTool) ExportParams() (any, error) {
-	if t.threshold == 0 {
-		t.threshold = 6
-	}
+	t.ensure()
 	return dedupeParams{Threshold: t.threshold}, nil
 }
 
 func (t *DedupeTool) ImportParams(raw json.RawMessage) error {
-	var p dedupeParams
+	p := dedupeParams{Threshold: 6}
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return err
 	}

@@ -147,20 +147,9 @@ func GeneratePDFContext(ctx context.Context, req PDFRequest) Result {
 	if strings.TrimSpace(req.OutputPath) == "" {
 		return Fail("PDF_BAD_REQUEST", "缺少输出路径")
 	}
-	fitImagePage := strings.EqualFold(strings.TrimSpace(req.PageSize), "Fit") || strings.EqualFold(strings.TrimSpace(req.PageSize), "自适应")
-	page, ok := paperSizes[strings.TrimSpace(req.PageSize)]
-	if !ok {
-		page = paperSizes["A4"]
-	}
-	if req.Landscape && !fitImagePage {
-		page.w, page.h = page.h, page.w
-	}
-	rows, cols := gridFor(req.Layout, req.CustomRows, req.CustomCols)
-	if fitImagePage {
-		rows, cols = 1, 1
-	}
-	margin := pdfMargin(req.Margin, page)
-
+	layout := PDFPageLayout(req, 0, 0)
+	page := paperSize{layout.Width, layout.Height}
+	fitImagePage := layout.fitImage
 	doc := &gopdf.GoPdf{}
 	doc.Start(gopdf.Config{PageSize: gopdf.Rect{W: page.w, H: page.h}})
 	// SetInfo replaces the whole info dictionary, so the two metadata fields must
@@ -170,16 +159,7 @@ func GeneratePDFContext(ctx context.Context, req PDFRequest) Result {
 		doc.SetInfo(gopdf.PdfInfo{Title: req.Title, Author: req.Author})
 	}
 
-	perPage := rows * cols
-	if perPage < 1 {
-		perPage = 1
-	}
-	usableW := page.w - margin*2
-	usableH := page.h - margin*2
-	cellW := usableW / float64(cols)
-	cellH := usableH / float64(rows)
-	gap := 6.0
-
+	perPage := layout.Rows * layout.Cols
 	tmpDir, err := os.MkdirTemp("", "imageflow-pdf-*")
 	if err != nil {
 		return Fail("PDF_TEMP_FAILED", err.Error())
@@ -251,50 +231,18 @@ func GeneratePDFContext(ctx context.Context, req PDFRequest) Result {
 			return ep.res
 		}
 		if fitImagePage {
-			pw := max(72.0, float64(ep.w)*72.0/96.0)
-			ph := max(72.0, float64(ep.h)*72.0/96.0)
-			m := min(req.Margin, min(pw, ph)*0.25)
-			if m < 0 {
-				m = 0
-			}
-			doc.AddPageWithOption(gopdf.PageOption{PageSize: &gopdf.Rect{W: pw + m*2, H: ph + m*2}})
-			if err := doc.Image(ep.tmp, m, m, &gopdf.Rect{W: pw, H: ph}); err != nil {
-				return Fail("PDF_DRAW_FAILED", err.Error())
-			}
-			written++
-			continue
-		}
-		if i%perPage == 0 {
+			layout = PDFPageLayout(req, ep.w, ep.h)
+			doc.AddPageWithOption(gopdf.PageOption{PageSize: &gopdf.Rect{W: layout.Width, H: layout.Height}})
+		} else if i%perPage == 0 {
 			doc.AddPage()
 		}
-		slot := i % perPage
-		row := slot / cols
-		col := slot % cols
-		boxX := margin + float64(col)*cellW + gap/2
-		boxY := margin + float64(row)*cellH + gap/2
-		boxW := cellW - gap
-		boxH := cellH - gap
-
-		iw := float64(ep.w)
-		ih := float64(ep.h)
-		if iw <= 0 || ih <= 0 {
+		box, draw := layout.Placement(i, ep.w, ep.h)
+		if draw.W <= 0 || draw.H <= 0 {
 			continue
 		}
-		scale := boxW / iw
-		if strings.EqualFold(req.FitMode, "contain") || req.FitMode == "" {
-			if s := boxH / ih; s < scale {
-				scale = s
-			}
-		} else {
-			if s := boxH / ih; s > scale {
-				scale = s
-			}
-		}
-		dw := iw * scale
-		dh := ih * scale
-		dx := boxX + (boxW-dw)/2
-		dy := boxY + (boxH-dh)/2
-		rect := &gopdf.Rect{W: dw, H: dh}
+		boxX, boxY, boxW, boxH := box.X, box.Y, box.W, box.H
+		dx, dy := draw.X, draw.Y
+		rect := &gopdf.Rect{W: draw.W, H: draw.H}
 		doc.SaveGraphicsState()
 		doc.ClipPolygon([]gopdf.Point{
 			{X: boxX, Y: boxY},
@@ -563,4 +511,77 @@ func RenderRichTextContext(ctx context.Context, req RichTextRequest) Result {
 	out.Width = canvas.Bounds().Dx()
 	out.Height = canvas.Bounds().Dy()
 	return out
+}
+
+// PDFLayout 用相同的点数坐标驱动预览与导出。
+type PDFLayout struct {
+	Width, Height float64
+	Rows, Cols    int
+	margin        float64
+	fitImage      bool
+	fitMode       string
+}
+type PDFBox struct{ X, Y, W, H float64 }
+
+func PDFPageLayout(req PDFRequest, width, height int) PDFLayout {
+	fitImagePage := strings.EqualFold(strings.TrimSpace(req.PageSize), "Fit") || strings.EqualFold(strings.TrimSpace(req.PageSize), "自适应")
+	page, ok := paperSizes[strings.TrimSpace(req.PageSize)]
+	if !ok {
+		page = paperSizes["A4"]
+	}
+	if req.Landscape && !fitImagePage {
+		page.w, page.h = page.h, page.w
+	}
+	rows, cols := gridFor(req.Layout, req.CustomRows, req.CustomCols)
+	if fitImagePage {
+		rows, cols = 1, 1
+	}
+	margin := pdfMargin(req.Margin, page)
+
+	if fitImagePage {
+		pw, ph := max(72.0, float64(width)*.75), max(72.0, float64(height)*.75)
+		margin = max(0, min(req.Margin, min(pw, ph)*.25))
+		page = paperSize{pw + margin*2, ph + margin*2}
+	}
+	return PDFLayout{page.w, page.h, rows, cols, margin, fitImagePage, req.FitMode}
+}
+
+// Placement 返回裁切框和图片绘制区域。
+func (l PDFLayout) Placement(index, width, height int) (PDFBox, PDFBox) {
+	cols, margin := l.Cols, l.margin
+	if l.fitImage {
+		box := PDFBox{margin, margin, l.Width - margin*2, l.Height - margin*2}
+		return box, box
+	}
+	cellW, cellH := (l.Width-2*margin)/float64(cols), (l.Height-2*margin)/float64(l.Rows)
+	gap := min(6.0, min(cellW, cellH)*.5)
+	slot := index % (l.Rows * l.Cols)
+	row := slot / cols
+	col := slot % cols
+	boxX := margin + float64(col)*cellW + gap/2
+	boxY := margin + float64(row)*cellH + gap/2
+	boxW := cellW - gap
+	boxH := cellH - gap
+
+	iw := float64(width)
+	ih := float64(height)
+	if iw <= 0 || ih <= 0 {
+		return PDFBox{}, PDFBox{}
+	}
+	scale := boxW / iw
+	if strings.EqualFold(l.fitMode, "contain") || l.fitMode == "" {
+		if s := boxH / ih; s < scale {
+			scale = s
+		}
+	} else {
+		if s := boxH / ih; s > scale {
+			scale = s
+		}
+	}
+	dw := iw * scale
+	dh := ih * scale
+	dx := boxX + (boxW-dw)/2
+	dy := boxY + (boxH-dh)/2
+
+	return PDFBox{boxX, boxY, boxW, boxH}, PDFBox{dx, dy, dw, dh}
 }

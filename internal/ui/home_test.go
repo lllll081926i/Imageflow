@@ -14,7 +14,7 @@ func TestHomePageRenders(t *testing.T) {
 	a := newTestApp(t)
 	a.ShowHome = true
 	tt := myui.NewTester(a.View, 1440, 900)
-	for _, want := range []string{"ImageFlow", "常用", "基础处理", "创作与排版", "专业图像", "动态与素材", "智能增强", "历史功能"} {
+	for _, want := range []string{"ImageFlow", "常用", "基础处理", "创作与排版", "专业图像", "动态与素材", "智能增强", "文档工具"} {
 		if !tt.HasText(want) {
 			t.Errorf("%q missing from the landing page", want)
 		}

@@ -188,7 +188,11 @@ func (t *UpscaleTool) downloadPanel(a *App, st style) {
 			status := t.selectedModelStatus()
 			disabled := downloading || importing || a.IsRunning() || !canDownload || status.Installed && status.HashOK && t.env.Available
 			myui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
-				a.ghostButtonState(st, "一键下载", icons.Download(), disabled, false, func() { t.startModelDownload(a, a.Settings.AIModelSource) })
+				caption := "一键下载"
+				if downloadErr != nil && !errors.Is(downloadErr, context.Canceled) && model.Name == t.downloadModel {
+					caption = "重试下载"
+				}
+				a.ghostButtonState(st, caption, icons.Download(), disabled, false, func() { t.startModelDownload(a, a.Settings.AIModelSource) })
 				myui.Text(state).Style(s.FontSize(11), s.TextColor(st.TextSub))
 				if downloading {
 					a.ghostButtonState(st, "取消下载", icons.X(), errors.Is(downloadErr, context.Canceled), false, func() {
@@ -197,6 +201,9 @@ func (t *UpscaleTool) downloadPanel(a *App, st style) {
 					})
 				}
 			})
+			if size := upscale.ComponentBytes(t.downloadModel); size > 0 && !disabled {
+				metricRow(st, "所需下载", humanSize(size))
+			}
 			if !downloading && !importing && !t.busy && status.Installed && !t.env.Available && t.env.Reason != "" {
 				warnAlert(t.env.Reason)
 			}
@@ -212,10 +219,9 @@ func (t *UpscaleTool) downloadPanel(a *App, st style) {
 				myui.Text(message).Style(s.FontSize(11), s.TextColor(st.TextSub))
 			} else if errors.Is(downloadErr, context.Canceled) {
 				myui.Text("下载已取消").Style(s.FontSize(11), s.TextColor(st.TextDim))
-			} else if downloadErr != nil {
+			} else if downloadErr != nil && model.Name == t.downloadModel {
 				warnAlert("模型下载失败：" + downloadErr.Error())
 			}
-			_ = model
 		})
 	})
 }

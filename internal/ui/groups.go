@@ -61,7 +61,7 @@ var toolGroups = []toolGroup{
 		Icon: icons.Film},
 	{Key: GroupAI, Label: "智能增强", Hint: "本地 AI 图像处理",
 		Icon: icons.Sparkles},
-	{Key: GroupLegacy, Label: "历史功能", Hint: "文档与兼容工具",
+	{Key: GroupLegacy, Label: "文档工具", Hint: "PDF 生成与图片提取",
 		Icon: icons.FileText},
 }
 

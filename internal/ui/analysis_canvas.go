@@ -66,9 +66,14 @@ func (t *AnalysisTool) PreviewPanel(a *App) {
 		t.canvas.handle.Repaint()
 	}
 
-	// Auto-analyze when the user selects an image from the file queue.
-	myui.Watch(func() string { return a.previewPathSig.Get() }, func(_, path string) {
-		if a.ActiveTool() == t && path != "" && path != t.path && !t.busy {
+	// 首次挂载交给首帧处理，避免覆盖从对话框选取的独立图片。
+	mounted := false
+	myui.Watch(func() string { return a.previewPathSig.Get() }, func(path, _ string) {
+		if !mounted {
+			mounted = true
+			return
+		}
+		if a.ActiveTool() == t && !a.ShowHome && !a.ShowSettings && path != "" && path != t.path {
 			t.analyse(a, path)
 		}
 	})

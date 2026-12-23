@@ -722,3 +722,19 @@ func (m *memWriter) Write(p []byte) (int, error) {
 	m.data = append(m.data, p...)
 	return len(p), nil
 }
+
+// DecodeEncoded 解码当前进程编码的静态预览数据。
+func DecodeEncoded(data []byte, format string) (image.Image, error) {
+	r := bytes.NewReader(data)
+	switch format {
+	case "webp":
+		return webp.Decode(r)
+	case "avif":
+		return avif.Decode(r)
+	case "jpg", "jpeg":
+		return jpeg.Decode(r)
+	case "png":
+		return png.Decode(r)
+	}
+	return nil, ErrUnsupported
+}

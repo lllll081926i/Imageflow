@@ -495,6 +495,9 @@ func (t *CropTool) ImportParams(raw json.RawMessage) error {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return err
 	}
+	t.frames = nil
+	t.individual = false
+	t.canvas.useRect = false
 	t.ratio, t.customText, t.anchor, t.scale = p.Ratio, p.CustomText, p.Anchor, p.Scale
 	t.outWidth, t.outHeight, t.radius, t.transparentBG = p.OutWidth, p.OutHeight, p.Radius, p.TransparentBG
 	t.autoTrim, t.trimTolerance, t.format, t.quality = p.AutoTrim, p.TrimTolerance, p.Format, p.Quality

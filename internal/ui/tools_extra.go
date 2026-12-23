@@ -5,6 +5,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
@@ -32,6 +33,8 @@ type CropTool struct {
 	format        string
 	quality       float64
 	canvas        cropCanvasState
+	frames        map[string][4]float64
+	individual    bool
 	steps         *history.Stack[cropSnapshot]
 }
 
@@ -101,6 +104,17 @@ func (t *CropTool) Panel(a *App) {
 	})
 
 	sectionCard("取景位置", func() {
+		myui.Show(func() bool { _ = a.itemsRevSig.Get(); return a.Session.Len() > 1 }, func() {
+			switchField(&t.individual, "逐张取景")
+			myui.Text(func() string {
+				_ = a.panelRev()
+				_ = a.itemsRevSig.Get()
+				if t.individual {
+					return "每张图单独保留手动裁剪框"
+				}
+				return fmt.Sprintf("当前取景应用到全部 %d 张", a.Session.Len())
+			}).Style(s.FontSize(11), s.TextColor(styles().TextSub))
+		})
 		anchorSectionRow(styles(), anchorPosition(t.anchor), func(position string) {
 			t.anchor = indexOf(engine.CropAnchors, position)
 		})
@@ -150,8 +164,21 @@ func (t *CropTool) PreviewCaption(a *App) string {
 func (t *CropTool) Run(a *App) {
 	t.ensure()
 	request := t.request()
+	individual := t.individual
+	frames := make(map[string][4]float64, len(t.frames))
+	for k, v := range t.frames {
+		frames[k] = v
+	}
+	if individual && t.canvas.useRect {
+		frames[t.canvas.lastSource] = [4]float64{request.RectX, request.RectY, request.RectW, request.RectH}
+	}
 	a.runFileBatch("裁剪", "crop", extOf(request.OutputFormat), func(ctx context.Context, _ int, item batch.Item, out string) engine.Result {
 		req := request
+		if individual {
+			f, ok := frames[item.Path]
+			req.UseRect = ok
+			req.RectX, req.RectY, req.RectW, req.RectH = f[0], f[1], f[2], f[3]
+		}
 		req.InputPath, req.OutputPath = item.Path, out
 		req.Context = ctx
 		return engine.CropBox(req)

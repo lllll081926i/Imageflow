@@ -31,8 +31,21 @@ func TestAuditDiffPlaybackOnRealVideo(t *testing.T) {
 	}
 
 	worstOverall := 0
+	var total int64
 	for i, frame := range played {
-		gap := worstChannelGap(frame, anim.Frames[i].Image)
+		src := anim.Frames[i].Image
+		baseline := toPaletted(src, gifColorsForQuality(90))
+		if gap := worstChannelGap(frame, baseline); gap > gifDiffTolerance {
+			t.Fatalf("第 %d 帧差分误差 %d", i, gap)
+		}
+		for y := 0; y < anim.Height; y++ {
+			for x := 0; x < anim.Width; x++ {
+				r, g, b, _ := frame.At(x, y).RGBA()
+				sr, sg, sb, _ := src.At(x, y).RGBA()
+				total += int64(channelGap(uint8(r>>8), uint8(sr>>8)) + channelGap(uint8(g>>8), uint8(sg>>8)) + channelGap(uint8(b>>8), uint8(sb>>8)))
+			}
+		}
+		gap := worstChannelGap(frame, src)
 		if gap > worstOverall {
 			worstOverall = gap
 		}
@@ -40,8 +53,8 @@ func TestAuditDiffPlaybackOnRealVideo(t *testing.T) {
 	fmt.Printf("%d 帧 %dx%d，差分回放 vs 源帧，最差通道差 = %d（容差 %d）\n",
 		len(played), anim.Width, anim.Height, worstOverall, gifDiffTolerance)
 
-	// 容差 6 + 调色板量化（8 位通道 256 色，最坏约 32）。
-	if worstOverall > gifDiffTolerance+32 {
-		t.Fatalf("回放与源帧相差 %d 级，超过容差 + 量化误差", worstOverall)
+	// 量化误差与源图颜色分布有关，另测全片平均绝对通道误差。
+	if mean := float64(total) / float64(len(played)*anim.Width*anim.Height*3); mean > 8 {
+		t.Fatalf("平均通道误差 %.2f", mean)
 	}
 }

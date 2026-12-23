@@ -3,11 +3,13 @@ package ui
 import (
 	"context"
 	"fmt"
+	"image"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
@@ -142,7 +144,15 @@ func (t *ConvertTool) Panel(a *App) {
 				labeledColorFieldOn("透明底色", &t.bgColor, func(_ s.Color, h string) { t.bgHex = h })
 			})
 		})
-		myui.Column().Style(s.Gap(5)).Children(func() {
+		myui.Show(func() bool {
+			_ = a.itemsRevSig.Get()
+			for _, item := range a.Session.Snapshot() {
+				if strings.EqualFold(filepath.Ext(item.Path), ".svg") {
+					return true
+				}
+			}
+			return false
+		}, func() {
 			label("SVG 渲染倍率")
 			segmented(&t.svgScale, []string{"1×", "2×", "3×", "4×"})
 		})
@@ -296,6 +306,7 @@ func (t *ResizeTool) Panel(a *App) {
 					})
 					myui.Dynamic(func() {
 						_ = a.panelRev()
+						_ = a.itemsRevSig.Get()
 						parsed := engine.ParsePresetSizes(t.preset)
 						if len(parsed) == 0 {
 							warnAlert("请输入有效尺寸")
@@ -305,6 +316,15 @@ func (t *ResizeTool) Panel(a *App) {
 									statusPill(size.String(), styles().Brand)
 								}
 							})
+							items := a.Session.Snapshot()
+							if len(items) > 0 {
+								format := t.format
+								if format == "" {
+									format = "png"
+								}
+								metricRow(styles(), "预计输出", fmt.Sprintf("%d 个文件", len(items)*len(parsed)))
+								metricRow(styles(), "首个文件", fmt.Sprintf("%s_%s.%s", baseNameOf(items[0].Path), parsed[0].String(), extOf(format)))
+							}
 						}
 					})
 					labeledSegmented("适配方式", &t.fit, presetFits)
@@ -326,6 +346,9 @@ func (t *ResizeTool) Panel(a *App) {
 					_ = a.previewRevSig.Get()
 					if img := a.SourcePreview(); img != nil {
 						sw, sh := img.Bounds().Dx(), img.Bounds().Dy()
+						if row, ok := a.Session.ItemByPath(a.selectedPreviewPath()); ok && row.Width > 0 && row.Height > 0 {
+							sw, sh = row.Width, row.Height
+						}
 						tw, th := t.predictSize(sw, sh)
 						if tw > 0 && th > 0 {
 							metricRow(styles(), "预计尺寸", fmt.Sprintf("%d × %d → %d × %d", sw, sh, tw, th))
@@ -501,6 +524,7 @@ func (t *GridTool) ensure() {
 func (t *GridTool) Panel(a *App) {
 	t.ensure()
 	sectionCard("切分", func() {
+		compactGhostButton(styles(), "自定义行列", icons.LayoutGrid(), func() { a.openTool(a.toolIndex(ToolLayoutPage)) })
 		// The ladder starts at 2×2, so the index is the grid size less two.
 		selected := max(0, t.grid-2)
 		segmentedOn(&selected, []string{"2×2", "3×3", "4×4", "5×5"}, func(i int) {
@@ -574,7 +598,8 @@ func (t *LayoutTool) ensure() {
 
 func (t *LayoutTool) Panel(a *App) {
 	t.ensure()
-	sectionCard("网格", func() {
+	sectionCard("自定义切图", func() {
+		compactGhostButton(styles(), "等分宫格", icons.Grid3X3(), func() { a.openTool(a.toolIndex(ToolGrid)) })
 		grid2(func() {
 			myui.Column().Style(s.Gap(5)).Children(func() {
 				label("行")
@@ -647,6 +672,7 @@ type StitchTool struct {
 	borderMode   bool
 	border       float64
 	smartOverlap bool
+	keepSeams    map[[2]string]bool
 	trimHeader   float64
 	trimFooter   float64
 	format       string
@@ -687,6 +713,26 @@ func (t *StitchTool) Panel(a *App) {
 				switchField(&t.smartOverlap, "滚动截图自动去重")
 				myui.Show(func() bool { _ = a.panelRev(); return t.smartOverlap }, func() {
 					numberPair("忽略顶栏 (px)", &t.trimHeader, 0, 400, 4, "忽略底栏 (px)", &t.trimFooter, 0, 400, 4)
+					myui.Dynamic(func() {
+						_ = a.itemsRevSig.Get()
+						rows := a.Session.Snapshot()
+						if len(rows) < 2 {
+							return
+						}
+						compactGhostButton(styles(), "逐条设置接缝", icons.ChevronDown(), nil).Menu(func(menu *myui.Menu) {
+							for i := 1; i < len(rows); i++ {
+								pair := [2]string{rows[i-1].Path, rows[i].Path}
+								menu.Item(fmt.Sprintf("自动去重 %d → %d · %s", i, i+1, rows[i].Name)).Checked(!t.keepSeams[pair]).OnClick(func() {
+									if t.keepSeams == nil {
+										t.keepSeams = map[[2]string]bool{}
+									}
+									t.keepSeams[pair] = !t.keepSeams[pair]
+									a.bumpPanel()
+								})
+							}
+						})
+					})
+
 				})
 			})
 		})
@@ -745,6 +791,14 @@ func (t *StitchTool) Panel(a *App) {
 	})
 }
 
+func (t *StitchTool) seamExceptions(rows []batch.Item) []bool {
+	flags := make([]bool, max(0, len(rows)-1))
+	for i := range flags {
+		flags[i] = t.keepSeams[[2]string{rows[i].Path, rows[i+1].Path}]
+	}
+	return flags
+}
+
 func (t *StitchTool) PreviewCaption(a *App) string {
 	return fmt.Sprintf("%d 张", a.Session.Len())
 }
@@ -763,6 +817,7 @@ func (t *StitchTool) Run(a *App) {
 	vertical, format := t.vertical, t.format
 	gap, background, borderMode, border := t.gap, t.background, t.borderMode, t.border
 	target, quality := t.target, t.quality
+	seams := t.seamExceptions(rows)
 	smartOverlap, trimHeader, trimFooter := t.smartOverlap, int(t.trimHeader), int(t.trimFooter)
 	go func() {
 		defer a.finishRun()
@@ -799,7 +854,7 @@ func (t *StitchTool) Run(a *App) {
 			Background:   background,
 			BorderMode:   borderMode,
 			Border:       int(border),
-			SmartOverlap: smartOverlap,
+			SmartOverlap: smartOverlap, KeepSeams: seams,
 			TrimHeaderPx: trimHeader,
 			TrimFooterPx: trimFooter,
 			OutputFormat: format,
@@ -1169,6 +1224,7 @@ func (t *WatermarkTool) request() engine.WatermarkRequest {
 
 // PaletteTool extracts colours.
 type PaletteTool struct {
+	name         string
 	swatchHeight float64
 	count        float64
 	includeText  bool
@@ -1204,6 +1260,7 @@ func (t *PaletteTool) Panel(a *App) {
 	cb := myui.Current().Clipboard()
 
 	sectionCard("实时配色", func() {
+		textField(&t.name, "色板名称，用于 CSS 和文件名（可选）")
 		myui.Dynamic(func() {
 			_ = a.previewRevSig.Get()
 			_ = a.panelRev()
@@ -1246,7 +1303,22 @@ func (t *PaletteTool) Panel(a *App) {
 						s.Justify(s.Center), s.Align(s.Center), s.Cursor(s.CursorPointer),
 						s.Hover(s.Scale(1.04), s.Shadow(s.BoxShadow{X: 0, Y: 3, Blur: 8, Spread: 0, Color: st.CardShadow})),
 						motionPressedScale(0.94), motionAttr(springTapAttr),
-					).Label("复制 " + h).Tooltip("点击复制 " + h).OnClick(func() {
+					).Label("复制 " + h).Tooltip("点击复制，右键应用颜色").ContextMenu(func(m *myui.Menu) {
+						m.Item("用作文字水印颜色").OnClick(func() {
+							t := a.Tools[a.toolIndex(ToolWatermark)].(*WatermarkTool)
+							t.ensure()
+							t.color, t.colorHex, t.wmType = c, h, 0
+							a.toolState.scheduleSave(a, t)
+							a.openTool(a.toolIndex(ToolWatermark))
+						})
+						m.Item("用作截图背景").OnClick(func() {
+							t := a.Tools[a.toolIndex(ToolScreenshot)].(*ScreenshotTool)
+							t.ensure()
+							t.bg1, t.bg1Hex, t.useGrad = c, h, false
+							a.toolState.scheduleSave(a, t)
+							a.openTool(a.toolIndex(ToolScreenshot))
+						})
+					}).OnClick(func() {
 						cb.SetText(h)
 						a.SetStatus("已复制 " + h)
 					})
@@ -1263,8 +1335,9 @@ func (t *PaletteTool) Panel(a *App) {
 				compactGhostButton(st, "复制 CSS", icons.Code(), func() {
 					var sb strings.Builder
 					sb.WriteString(":root {\n")
+					prefix := t.palettePrefix()
 					for i, h := range all {
-						fmt.Fprintf(&sb, "  --color-%d: %s;\n", i+1, h)
+						fmt.Fprintf(&sb, "  --%s-%d: %s;\n", prefix, i+1, h)
 					}
 					sb.WriteString("}")
 					cb.SetText(sb.String())
@@ -1288,14 +1361,37 @@ func (t *PaletteTool) Panel(a *App) {
 	})
 }
 
+func (t *PaletteTool) palettePrefix() string {
+	var prefix []rune
+	for _, r := range strings.TrimSpace(t.name) {
+		switch {
+		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_':
+			prefix = append(prefix, r)
+		case len(prefix) > 0 && prefix[len(prefix)-1] != '-':
+			prefix = append(prefix, '-')
+		}
+		if len(prefix) >= 32 {
+			break
+		}
+	}
+	if name := strings.TrimRight(string(prefix), "-"); name != "" {
+		return name
+	}
+	return "color"
+}
+
 func (t *PaletteTool) PreviewCaption(a *App) string { return "色板" }
 
 func (t *PaletteTool) Run(a *App) {
 	t.ensure()
+	prefix := ""
+	if strings.TrimSpace(t.name) != "" {
+		prefix = t.palettePrefix() + "-"
+	}
 	format, swatchHeight, includeText, count := t.format, t.swatchHeight, t.includeText, t.count
 	a.runOutputBatch("取色", func(index int, item batch.Item) (string, engine.Result) {
 		ext := extOf(format)
-		out, skipped := a.outputPathFor(item, "palette", ext, index+1)
+		out, skipped := a.outputPathWithPrefix(item, "palette", ext, index+1, prefix)
 		if skipped {
 			return "", engine.Skip("目标已存在")
 		}
@@ -1511,7 +1607,7 @@ func (t *PDFTool) Run(a *App) {
 			if res.Success {
 				a.SetStatus(res.Message)
 				if len(res.Outputs) > 0 {
-					a.rememberOutput(ToolPDF, res.Outputs[0])
+					a.rememberOutput(ToolPDF, res.Outputs...)
 				} else {
 					a.rememberOutput(ToolPDF, outDir)
 				}
@@ -1618,6 +1714,7 @@ type GIFTool struct {
 	videoMaxSide  float64
 	startSec      float64
 	endSec        float64
+	volumeJob     studioJob[int64]
 	videoCacheMu  sync.Mutex
 	videoCache    engine.MP4Info
 	videoCacheKey string
@@ -1649,7 +1746,9 @@ func (t *GIFTool) hasVideoInput(a *App) bool {
 // 决定限制宽还是高，纵向视频会被放大（实测 1080×1920 在限制 360 时变成
 // 360×640，最长边 640，而用户以为限的是 360）。
 func (t *GIFTool) videoDimensions(path string, a *App) (width, height float64, maintain bool) {
-	limit := t.videoMaxSide
+	return t.dimensionsForLimit(path, a, t.videoMaxSide)
+}
+func (t *GIFTool) dimensionsForLimit(path string, a *App, limit float64) (width, height float64, maintain bool) {
 	if limit <= 0 {
 		return 0, 0, true
 	}
@@ -1670,10 +1769,6 @@ func (t *GIFTool) videoDimensions(path string, a *App) (width, height float64, m
 }
 
 // videoOutputSize 返回预计的输出尺寸与体积，供界面显示。
-//
-// 体积是估算，不是承诺：它只能告诉用户「换帧率/最长边会大概变多少」，否则滑杆
-// 就是瞎调。系数由实测拟合（480×510 / 58 帧 ≈ 3.4 MB @ 12fps）。GIF 体积与帧数、
-// 像素面积都近似成正比。
 func (t *GIFTool) videoOutputSize(a *App) string {
 	info := t.videoInfo(a)
 	if info.Width <= 0 || info.Height <= 0 {
@@ -1684,8 +1779,8 @@ func (t *GIFTool) videoOutputSize(a *App) string {
 		longest := float64(max(width, height))
 		if longest > limit {
 			scale := limit / longest
-			width = int(float64(width) * scale)
-			height = int(float64(height) * scale)
+			width = max(1, int(float64(width)*scale+0.5))
+			height = max(1, int(float64(height)*scale+0.5))
 		}
 	}
 	fps := t.sourceFPS
@@ -1703,14 +1798,7 @@ func (t *GIFTool) videoOutputSize(a *App) string {
 	if frames <= 0 {
 		frames = info.Frames
 	}
-	// 经验系数：字节 ≈ 像素数 × 帧数 × 0.26。
-	//
-	// 实测三点拟合：480×510×58 → 3.35 MB（0.247）、384×408×73 → 2.78 MB
-	// （0.255）、312×332×73 → 1.98 MB（0.275）。取 0.26 居中，宁高勿低：
-	// 估算偏大时用户会主动调小，偏小则导出后才发现超体积。
-	estimate := float64(width) * float64(height) * float64(frames) * 0.26
-	size := fmt.Sprintf("%d×%d · 约 %d 帧 · 约 %.1f MB",
-		width, height, frames, estimate/(1<<20))
+	size := fmt.Sprintf("%d×%d · 约 %d 帧", width, height, frames)
 	// 帧数超过像素预算时引擎会直接拒绝。必须在滑杆旁就提示，而不是等用户点了
 	// 「开始」才看到报错：预算由输出尺寸决定，用户不知道这层关系。
 	if cap := engine.VideoFrameCap(width, height); frames > cap {
@@ -1829,7 +1917,7 @@ func (t *GIFTool) Panel(a *App) {
 	if hasVideoFn() {
 		t.action = 0
 	}
-	myui.Watch(hasVideoFn, func(_, isVideo bool) {
+	myui.Watch(hasVideoFn, func(isVideo, _ bool) {
 		if isVideo && t.action != 0 {
 			t.action = 0
 			a.syncPanelControls()
@@ -1855,7 +1943,7 @@ func (t *GIFTool) Panel(a *App) {
 			case "video":
 				revealBlock("gif-video", func() {
 					sliderRow("帧率", &t.sourceFPS, 5, 30, 1, "%.0f fps")
-					sliderRow("最长边", &t.videoMaxSide, 160, 1280, 80, "%.0f px")
+					sliderRow("最长边", &t.videoMaxSide, 160, 1280, 40, "%.0f px")
 					numberPair("起始 (秒)", &t.startSec, 0, 3600, 0.5, "结束 (秒)", &t.endSec, 0, 3600, 0.5)
 					info := t.videoInfo(a)
 					if info.Frames > 0 {
@@ -1864,13 +1952,46 @@ func (t *GIFTool) Panel(a *App) {
 								info.Width, info.Height, info.Frames, info.Duration, info.Codec))
 						if out := t.videoOutputSize(a); out != "" {
 							metricRow(styles(), "输出", out)
+							if !strings.Contains(out, "超出") {
+								_ = t.volumeJob.changed()
+								path := a.selectedPreviewPath()
+								if !isVideoPath(path) {
+									for _, row := range a.Session.Snapshot() {
+										if isVideoPath(row.Path) {
+											path = row.Path
+											break
+										}
+									}
+								}
+								w, h, _ := t.videoDimensions(path, a)
+								start, end, fps, q := t.startSec, t.endSec, int(t.sourceFPS), int(t.quality)
+								t.videoCacheMu.Lock()
+								key := fmt.Sprintf("%s/%g/%g/%g/%g/%d/%d", t.videoCacheKey, w, h, start, end, fps, q)
+								t.videoCacheMu.Unlock()
+								n, busy, err := t.volumeJob.request(a, key, func(ctx context.Context) (int64, error) {
+									select {
+									case <-ctx.Done():
+										return 0, ctx.Err()
+									case <-time.After(300 * time.Millisecond):
+									}
+									return engine.EstimateVideoGIFBytes(ctx, path, fps, int(w), int(h), q, start, end)
+								})
+								label := "正在估算…"
+								if err != nil {
+									label = "无法估算"
+								} else if !busy {
+									label = fmt.Sprintf("约 %.2f MB", float64(n)/(1<<20))
+								}
+								metricRow(styles(), "选区体积", label)
+							}
+
 						}
 					}
 				})
 			case "create":
 				revealBlock("gif-create", func() {
 					sliderRow("帧率", &t.sourceFPS, 1, 30, 1, "%.0f fps")
-					sliderRow("最长边", &t.videoMaxSide, 0, 2048, 64, "%.0f px")
+					sliderRow("最长边", &t.videoMaxSide, 0, 2048, 8, "%.0f px")
 					sliderRow("质量", &t.quality, 1, 100, 1, "%.0f")
 				})
 			case "change_speed":
@@ -1961,6 +2082,9 @@ func (t *GIFTool) PreviewCaption(a *App) string {
 func (t *GIFTool) Run(a *App) {
 	t.ensure()
 	action := gifActionKeys[t.action]
+	if t.hasVideoInput(a) {
+		action = "video"
+	}
 	if action == "create" {
 		rows := a.Session.Snapshot()
 		if len(rows) < 2 {
@@ -2006,6 +2130,7 @@ func (t *GIFTool) Run(a *App) {
 		return
 	}
 	if action == "export_frames" {
+		fps := int(t.sourceFPS)
 		frameStart, frameEnd := t.frameStart, t.frameEnd
 		if frameEnd > 0 && frameEnd <= frameStart {
 			a.finishRun()
@@ -2026,7 +2151,7 @@ func (t *GIFTool) Run(a *App) {
 				OutputFormat: "png",
 				Context:      ctx,
 				Quality:      95,
-				SourceFPS:    int(t.sourceFPS),
+				SourceFPS:    fps,
 				FrameStart:   int(frameStart),
 				FrameEnd:     int(frameEnd),
 			})
@@ -2034,7 +2159,11 @@ func (t *GIFTool) Run(a *App) {
 		return
 	}
 	format, speed, quality := t.format, t.speed, t.quality
+	if action == "video" {
+		format = "gif"
+	}
 	width, height, maintain, loop := t.width, t.height, t.maintain, t.loop
+	videoLimit := t.videoMaxSide
 	sourceFPS := int(t.sourceFPS)
 	startSec, endSec := t.startSec, t.endSec
 	frameStart, frameEnd := int(t.frameStart), int(t.frameEnd)
@@ -2048,7 +2177,7 @@ func (t *GIFTool) Run(a *App) {
 	}, func(ctx context.Context, index int, item batch.Item, out string) engine.Result {
 		w, h, keepAR := width, height, maintain
 		if isVideoPath(item.Path) {
-			w, h, keepAR = t.videoDimensions(item.Path, a)
+			w, h, keepAR = t.dimensionsForLimit(item.Path, a, videoLimit)
 		}
 		return engine.RunGIF(engine.GIFRequest{
 			Action:       action,
@@ -2394,6 +2523,9 @@ func gifActionIndex(key string) int {
 }
 
 type compressEstimate struct {
+	preview image.Image
+	path    string
+	version uint64
 	inSize  int64
 	outSize int64
 	outFmt  string
@@ -2448,7 +2580,7 @@ func (t *CompressTool) Panel(a *App) {
 				presets := []struct {
 					label string
 					kb    float64
-				}{{"不限", 0}, {"100K", 100}, {"200K", 200}, {"500K", 500}, {"1M", 1024}}
+				}{{"不限", 0}, {"100 KB", 100}, {"200 KB", 200}, {"500 KB", 500}, {"1 MB", 1024}}
 				myui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(5, s.Fr(1))), s.Gap(5)).Children(func() {
 					for _, pr := range presets {
 						entry := pr
@@ -2508,15 +2640,18 @@ func (t *CompressTool) Panel(a *App) {
 			if (fmtName == "png" && !lossyPNG) || (fmtName == "webp" && lossless) || (fmtName == "auto" && engine.CompressionFormat(path, "auto") == "png" && !lossyPNG) {
 				targetKB = 0
 			}
-			key := fmt.Sprintf("est|%s|%s|%d|%t|%t|%d", path, fmtName, q, lossless, lossyPNG, targetKB)
-			est, busy, _ := t.estJob.request(a, key, func(ctx context.Context) (compressEstimate, error) {
+			a.previewMu.Lock()
+			version := a.previewVersion
+			a.previewMu.Unlock()
+			key := fmt.Sprintf("est|%s|%s|%d|%t|%t|%d|%d", path, fmtName, q, lossless, lossyPNG, targetKB, version)
+			est, busy, estimateErr := t.estJob.request(a, key, func(ctx context.Context) (compressEstimate, error) {
 				// 220ms debounce so dragging quality sliders cancels cleanly without encoding intermediate ticks.
 				select {
 				case <-time.After(220 * time.Millisecond):
 				case <-ctx.Done():
 					return compressEstimate{}, ctx.Err()
 				}
-				inSize, outSize, actualFmt, err := engine.EstimateCompressedFile(ctx, engine.CompressRequest{
+				preview, inSize, outSize, actualFmt, err := engine.CompressionPreview(ctx, engine.CompressRequest{
 					InputPath: path,
 					Format:    fmtName,
 					Quality:   q,
@@ -2528,6 +2663,7 @@ func (t *CompressTool) Panel(a *App) {
 					return compressEstimate{}, err
 				}
 				return compressEstimate{
+					preview: preview, path: path, version: version,
 					inSize:  inSize,
 					outSize: outSize,
 					outFmt:  strings.ToUpper(actualFmt),
@@ -2540,12 +2676,19 @@ func (t *CompressTool) Panel(a *App) {
 				})
 				return
 			}
+			if estimateErr != nil {
+				warnAlert("无法估算体积 · " + estimateErr.Error())
+				return
+			}
 			if est.inSize > 0 && est.outSize > 0 {
 				summary := engine.FormatSizeChange(est.inSize, est.outSize)
 				if fmtName == "smallest" && est.outFmt != "" {
 					summary += " · " + est.outFmt
 				}
 				metricRow(st, "预计体积", summary)
+				if targetKB > 0 && est.outSize > int64(targetKB)*1024 {
+					warnAlert("预计超过体积上限，请降低画质或缩小尺寸")
+				}
 			}
 		})
 	})

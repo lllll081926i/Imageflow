@@ -1,26 +1,17 @@
 package ui
 
-// home.go is the landing page.
-//
-// Twenty-five rows in a column is a list to read, not a place to start. The landing
-// page answers "what can this app do" with the four things a user actually needs at
-// that moment: a search box, the tools they open most, the tools grouped by task,
-// and the state of the optional components. It shows the same groups, in the same
-// order, as the sidebar — one information architecture, two ways into it.
-
 import (
+	"slices"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lllll081926i/imageflow-go/internal/cutout"
 	"github.com/lllll081926i/imageflow-go/internal/icons"
+	"github.com/lllll081926i/imageflow-go/internal/settings"
 )
 
-// homeFavourites is the quick row: the pages an ordinary user opens to get one task
-// done. It is a fixed list rather than a frequency counter on purpose — a counter
-// with no data would show an arbitrary six, and inventing one is worse than
-// choosing six that cover the common jobs.
+// 首次使用时补足快捷入口。
 var homeFavourites = []string{
 	ToolCompress, ToolConvert, ToolCrop, ToolCollage, ToolScreenshot, ToolGrade,
 }
@@ -62,14 +53,17 @@ func (a *App) homePage(st style) {
 	card.Children(func() {
 		myui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).TrackScroll(a.scrollState("home")).Children(func() {
 			myui.Column().Style(s.Width(s.Fill), s.Padding(22, 24, 24, 24), s.Gap(18)).Children(func() {
-				a.homeHeader(st)
-				a.homeSearch(st)
+				myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(28)).Children(func() {
+					a.homeHeader(st)
+					myui.Box().Style(s.Grow(1)).Children(func() { a.homeSearch(st) })
+				})
 				hasQuery := func() bool { return strings.TrimSpace(a.searchQuerySig.Get()) != "" }
 				myui.Show(hasQuery, func() {
 					a.homeSearchResults(st, colsAttr)
 				})
 				myui.Show(func() bool { return !hasQuery() }, func() {
-					a.homeFavouriteRow(st, colsAttr)
+					a.homePostcard(st)
+					a.homeFavouriteRow(st)
 					a.homeGroups(st, colsAttr)
 				})
 			})
@@ -79,11 +73,11 @@ func (a *App) homePage(st style) {
 
 // homeHeader 显示产品名称。
 func (a *App) homeHeader(st style) {
-	myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
+	myui.Row().Style(s.NoShrink(true), s.Align(s.Center), s.Gap(12)).Children(func() {
 		if mark := logoBitmap(logoHomeSize); mark != nil {
 			myui.Image(mark).Fit(myui.Contain).Style(s.Width(logoHomeSize), s.Height(logoHomeSize))
 		}
-		myui.Text("ImageFlow").Style(s.FontSize(22), s.FontWeight(700), s.TextColor(st.Text))
+		myui.Text("ImageFlow").Style(s.FontSize(21), s.FontWeight(700), s.TextColor(st.Text))
 	})
 }
 
@@ -173,17 +167,81 @@ func (a *App) homeSearchResults(st style, colsAttr s.Attr) {
 	})
 }
 
-// homeFavouriteRow is the quick row of the six most common jobs.
-func (a *App) homeFavouriteRow(st style, colsAttr s.Attr) {
-	sectionTitleWithHint(st, "常用", "", 0)
-	myui.Box().Style(s.Width(s.Fill), colsAttr, s.GapX(14), s.GapY(14)).Children(func() {
-		for _, id := range homeFavourites {
-			idx := a.toolIndex(id)
-			if idx < 0 {
-				continue
+func (a *App) rememberTool(idx int) {
+	id := a.Tools[idx].ID()
+	a.recentTools = append([]string{id}, slices.DeleteFunc(a.recentTools, func(s string) bool { return s == id })...)
+	a.recentTools = a.recentTools[:min(6, len(a.recentTools))]
+}
+
+func (a *App) quickTools() []string {
+	var ids []string
+	for _, group := range [][]string{a.Settings.HomePinned, a.recentTools, homeFavourites} {
+		for _, id := range group {
+			if a.toolIndex(id) >= 0 && !slices.Contains(ids, id) {
+				ids = append(ids, id)
 			}
-			a.homeToolCard(st, idx)
+			if len(ids) == 6 {
+				return ids
+			}
 		}
+	}
+	return ids
+}
+
+func (a *App) pinMenu(item myui.Element, id string) {
+	item.ContextMenu(func(m *myui.Menu) {
+		label := "固定到常用"
+		if slices.Contains(a.Settings.HomePinned, id) {
+			label = "取消固定"
+		}
+		m.Item(label).OnClick(func() {
+			list := slices.Clone(a.Settings.HomePinned)
+			if i := slices.Index(list, id); i >= 0 {
+				list = slices.Delete(list, i, i+1)
+			} else {
+				if len(list) >= 6 {
+					a.SetStatus("最多固定 6 项，请先取消一项")
+					return
+				}
+				list = append(list, id)
+			}
+			if err := a.Session.UpdateSettings(func(next *settings.Settings) { next.HomePinned = slices.Clone(list) }); err != nil {
+				a.SetStatus("保存常用工具失败：" + err.Error())
+				return
+			}
+			a.Settings.HomePinned = list
+			a.settingsBase.HomePinned = slices.Clone(list)
+			a.bumpRailOrder()
+		})
+	})
+}
+
+func (a *App) homeFavouriteRow(st style) {
+	size := myui.Current().Size()
+	sectionTitleWithHint(st, "常用", "右键固定到这里", 0)
+	myui.DynamicOn(a.railOrderRev.Get, func(_ int) {
+		myui.Box().Style(s.Width(s.Fill), s.Dynamic(func() s.Attr {
+			n := 6
+			if size.Get().Width < 1230 {
+				n = 3
+			}
+			return s.Columns(s.Repeat(n, s.Fr(1)))
+		}), s.GapX(10), s.GapY(8)).Children(func() {
+			for _, id := range a.quickTools() {
+				idx := a.toolIndex(id)
+				tool := a.Tools[idx]
+				bg := st.Recessed
+				if slices.Contains(a.Settings.HomePinned, id) {
+					bg = st.BrandSoft
+				}
+				btn := myui.ButtonBase().Key("quick-"+id).Label("快捷打开 "+tool.Name()).Style(s.Width(s.Fill), s.Height(44), s.Radius(st.RadiusControl), s.Background(bg), s.Gap(8), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer), s.Hover(s.Background(st.BrandSoft)), motionPressedScale(0.98), motionAttr(springTapAttr)).OnClick(func() { a.openTool(idx) })
+				a.pinMenu(btn, id)
+				btn.Children(func() {
+					icons.View(tool.Icon()).Style(s.Width(17), s.Height(17), s.TextColor(featureTint(idx, st)))
+					myui.Text(tool.Name()).Style(s.FontSize(13), s.FontWeight(600), s.TextColor(st.Text), s.SingleLine(true))
+				})
+			}
+		})
 	})
 }
 
@@ -247,7 +305,7 @@ func (a *App) homeToolCard(st style, idx int) {
 			s.BorderColor(st.Brand),
 			s.Shadow(s.BoxShadow{X: 0, Y: 6, Blur: 16, Spread: 0, Color: s.RGBA(0, 0, 0, 0.07)}),
 		),
-		motionAttr(s.Hover(s.Y(-2.5), s.Scale(1.01))),
+		motionAttr(s.Hover(s.Y(-2))),
 		s.Pressed(
 			s.Background(st.Recessed),
 			s.BorderColor(st.BrandDeep),
@@ -265,7 +323,7 @@ func (a *App) homeToolCard(st style, idx int) {
 				s.Background(featureTintPlate(idx, st)),
 				motionAttr(s.Of(
 					myui.Animate(&myui.Transition{Animation: elasticSpring, Pose: true, Colors: true}),
-					s.GroupHover(s.Scale(1.08), s.Rotate(-3)),
+					s.GroupHover(s.Scale(1.045)),
 				)),
 			).Children(func() {
 				if icon := tool.Icon(); icon != nil {
@@ -287,10 +345,11 @@ func (a *App) homeToolCard(st style, idx int) {
 		myui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 			myui.Text(tool.Name()).Style(s.FontSize(15), s.FontWeight(600), s.TextColor(st.Text), s.SingleLine(true))
 			if summary := toolSummary[tool.ID()]; summary != "" {
-				myui.Text(summary).Style(s.FontSize(11.5), s.LineHeight(1.45), s.TextColor(st.TextSub))
+				myui.Text(summary).Style(s.FontSize(12.5), s.LineHeight(1.45), s.TextColor(st.TextSub))
 			}
 		})
 	})
+	a.pinMenu(card, tool.ID())
 	card.OnClick(func() {
 		a.openTool(idx)
 	})
@@ -306,6 +365,7 @@ func (a *App) openTool(idx int) {
 		// 离开智能抠图页时释放缓存的大分辨率源图与蒙版，降低常驻内存。
 		cutout.ClearPreviewCache()
 	}
+	a.rememberTool(idx)
 	a.Active = idx
 	a.ShowHome = false
 	a.ShowSettings = false

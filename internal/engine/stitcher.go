@@ -19,20 +19,22 @@ import (
 
 // StitchRequest combines several images into one long image.
 type StitchRequest struct {
-	InputPaths   []string `json:"input_paths"`
-	OutputPath   string   `json:"output_path"`
-	Direction    string   `json:"direction"`
-	TargetWidth  int      `json:"target_width"`
-	TargetHeight int      `json:"target_height"`
-	Gap          int      `json:"gap"`
-	Background   string   `json:"background"`
-	BorderMode   bool     `json:"border_mode"`
-	Border       int      `json:"border"`
-	OutputFormat string   `json:"output_format"`
-	Quality      int      `json:"quality"`
-	SmartOverlap bool     `json:"smart_overlap,omitempty"`
-	TrimHeaderPx int      `json:"trim_header_px,omitempty"`
-	TrimFooterPx int      `json:"trim_footer_px,omitempty"`
+	InputPaths   []string    `json:"input_paths"`
+	OutputPath   string      `json:"output_path"`
+	Direction    string      `json:"direction"`
+	TargetWidth  int         `json:"target_width"`
+	TargetHeight int         `json:"target_height"`
+	Gap          int         `json:"gap"`
+	Background   string      `json:"background"`
+	BorderMode   bool        `json:"border_mode"`
+	Border       int         `json:"border"`
+	OutputFormat string      `json:"output_format"`
+	Quality      int         `json:"quality"`
+	KeepSeams    []bool      `json:"keep_seams,omitempty"`
+	PreviewSeams func([]int) `json:"-"`
+	SmartOverlap bool        `json:"smart_overlap,omitempty"`
+	TrimHeaderPx int         `json:"trim_header_px,omitempty"`
+	TrimFooterPx int         `json:"trim_footer_px,omitempty"`
 }
 
 // Stitch puts the inputs side by side or one under the other.

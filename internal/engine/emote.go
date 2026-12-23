@@ -68,20 +68,27 @@ func RenderEmote(img image.Image, req EmoteRequest) (image.Image, error) {
 	if img == nil {
 		return nil, fmt.Errorf("缺少输入图像")
 	}
-	working := img
-	if req.MaxSide > 0 {
-		wb := working.Bounds()
-		if wb.Dx() > req.MaxSide || wb.Dy() > req.MaxSide {
-			working = imaging.Fit(working, req.MaxSide, req.MaxSide, imaging.Lanczos)
-		}
-	}
+	working := fitEmote(img, req.MaxSide)
 	b := working.Bounds()
 	canvas := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
 	draw.Draw(canvas, canvas.Bounds(), working, b.Min, draw.Src)
 	if req.StickerBorder > 0 {
 		canvas = addStickerOutline(canvas, clampInt(req.StickerBorder, 1, 32), color.NRGBA{255, 255, 255, 255})
 	}
-	return renderEmoteInto(canvas, req)
+	out, err := renderEmoteInto(canvas, req)
+	if err != nil {
+		return nil, err
+	}
+	return fitEmote(out, req.MaxSide), nil
+}
+
+// 配文顶栏会增加高度，成图需再次检查最长边。
+func fitEmote(img image.Image, limit int) image.Image {
+	b := img.Bounds()
+	if limit > 0 && max(b.Dx(), b.Dy()) > limit {
+		return imaging.Fit(img, limit, limit, imaging.Lanczos)
+	}
+	return img
 }
 
 func renderEmoteInto(canvas *image.NRGBA, req EmoteRequest) (image.Image, error) {
@@ -470,9 +477,10 @@ func emoteAnimation(ctx context.Context, anim *Animation, req EmoteRequest) Resu
 					fillRect(fc, 0, 0, float64(anim.Width), float64(barH), barCol)
 				}
 				draw.Draw(fc, image.Rect(0, barH, anim.Width, anim.Height+barH), anim.Frames[i].Image, anim.Frames[i].Image.Bounds().Min, draw.Src)
-				anim.Frames[i].Image = fc
+				anim.Frames[i].Image = fitEmote(fc, req.MaxSide)
 			})
-			anim.Height += barH
+			b := anim.Frames[0].Image.Bounds()
+			anim.Width, anim.Height = b.Dx(), b.Dy()
 		}
 	} else {
 		overlay := image.NewNRGBA(image.Rect(0, 0, anim.Width, anim.Height))

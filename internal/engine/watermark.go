@@ -121,6 +121,11 @@ func RenderWatermarkImage(base image.Image, req WatermarkRequest) (image.Image, 
 	return img, nil
 }
 
+// WatermarkPreviewText 使用原图元数据展开预览中的动态字段。
+func WatermarkPreviewText(req WatermarkRequest, width, height int) string {
+	return expandWatermarkTokens(req.Text, req.InputPath, width, height, req.BatchIndex)
+}
+
 func expandWatermarkTokens(text, inputPath string, w, h, idx int) string {
 	if !strings.Contains(text, "{") {
 		return text

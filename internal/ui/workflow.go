@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"fmt"
+
 	"github.com/lllll081926i/imageflow-go/internal/icons"
 )
 
@@ -36,7 +38,7 @@ var pageWorkflows = map[string]pageWorkflow{
 	ToolEmote:      {"导出表情", "拖入静图或动图"},
 	ToolUpscale:    {"放大图片", "拖入或粘贴图片"},
 	ToolCutout:     {"导出抠图", "拖入图片"},
-	ToolMetadata:   {"无损脱敏导出", "拖入图片或文件夹"},
+	ToolMetadata:   {"脱敏导出", "拖入图片或文件夹"},
 	ToolDedupe:     {"开始查重", "拖入多张图片或文件夹"},
 	ToolPipeline:   {"运行工作流", "拖入图片或文件夹"},
 }
@@ -136,6 +138,9 @@ func (a *App) pageAction(tool Tool) (string, *icons.Glyph, bool, func()) {
 				a.pickImageInto(&current.path, func() { current.analyse(a, current.path) })
 			}
 		}
+	}
+	if n := a.Session.Len(); n > 1 && toolSupportsSingleExport(tool) {
+		label += fmt.Sprintf(" · 全部 %d 张", n)
 	}
 	return label, icons.Play(), a.Session.Len() == 0 && !toolRunsWithoutList(tool), a.Start
 }

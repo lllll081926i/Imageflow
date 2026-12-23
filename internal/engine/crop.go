@@ -247,7 +247,7 @@ func cutCells(ctx context.Context, img image.Image, dir, baseName string, cols, 
 			written[idx] = target
 			jobs = append(jobs, job{
 				idx:    idx,
-				rect:   image.Rect(b.Min.X+c*cellW, b.Min.Y+r*cellH, b.Min.X+(c+1)*cellW, b.Min.Y+(r+1)*cellH),
+				rect:   image.Rect(b.Min.X+c*b.Dx()/cols, b.Min.Y+r*b.Dy()/rows, b.Min.X+(c+1)*b.Dx()/cols, b.Min.Y+(r+1)*b.Dy()/rows),
 				target: target,
 			})
 		}

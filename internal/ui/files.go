@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"os"
+	"strings"
 
 	"github.com/egoist/mygo"
 	mygostyle "github.com/egoist/mygo/style"
@@ -149,7 +150,7 @@ func (a *App) fileRow(st style, item *batch.Item, r myui.ListRow) {
 			).Children(func() {
 				statusPillCompact(statusLabel(item.Status), tint)
 				if item.Message != "" {
-					myui.Text(item.Message).Style(
+					myui.Text(rowMessage(item)).Style(
 						mygostyle.FontSize(10.5),
 						mygostyle.FontWeight(500),
 						mygostyle.TextColor(tint),
@@ -177,7 +178,7 @@ func (a *App) browserInputRows() []batch.Item {
 	items := a.visibleInputRows()
 	filter := 0
 	if a.fileFilterSig != nil {
-		filter = a.fileFilterSig.Get()
+		filter = a.fileFilterSig.Peek()
 	} else {
 		filter = a.fileFilter
 	}
@@ -186,19 +187,8 @@ func (a *App) browserInputRows() []batch.Item {
 	}
 	out := make([]batch.Item, 0, len(items))
 	for _, item := range items {
-		switch filter {
-		case 1:
-			if item.Status == "failed" || item.Status == "cancelled" {
-				out = append(out, item)
-			}
-		case 2:
-			if item.Status == "ok" || item.Status == "skipped" {
-				out = append(out, item)
-			}
-		case 3:
-			if item.Status == "" {
-				out = append(out, item)
-			}
+		if matchesFilter(item, filter) {
+			out = append(out, item)
 		}
 	}
 	return out
@@ -405,7 +395,7 @@ func (a *App) fileTile(st style, layout int, item *batch.Item, r myui.ListRow) {
 
 func (a *App) fileTileSubtitle(st style, item *batch.Item) {
 	if item.Status != "" {
-		text := item.Message
+		text := rowMessage(item)
 		if text == "" {
 			text = statusLabel(item.Status)
 		}
@@ -426,6 +416,21 @@ func (a *App) fileTileSubtitle(st style, item *batch.Item) {
 			mygostyle.SingleLine(true),
 		)
 	}
+}
+
+func rowMessage(item *batch.Item) string {
+	if item.Status == "failed" {
+		msg := strings.ToLower(item.Message)
+		for _, token := range []string{"cannot find the file", "cannot find the path", "no such file", "找不到指定的文件", "找不到指定的路径"} {
+			if strings.Contains(msg, token) {
+				return "找不到文件，请检查路径后重试"
+			}
+		}
+		if strings.Contains(msg, "access is denied") || strings.Contains(msg, "permission denied") {
+			return "无法访问文件，请检查读写权限"
+		}
+	}
+	return item.Message
 }
 
 func statusTooltip(item *batch.Item) string {
@@ -585,6 +590,9 @@ func (a *App) clearInputs() {
 		return
 	}
 	a.CancelImport()
+	a.fileFilter = 0
+	a.ensureSignals()
+	a.fileFilterSig.Set(0)
 	a.Session.Clear()
 	a.fileThumbs = fileThumbnailCache{}
 	a.SetPreview(nil)
@@ -767,6 +775,7 @@ func (a *App) clearRunIntent() {
 	a.mu.Lock()
 	a.singleItemPath = ""
 	a.retryFailedOnly = false
+	a.filteredOnly = false
 	a.mu.Unlock()
 }
 
@@ -812,13 +821,14 @@ func (a *App) Start() {
 	})
 	a.SetProgress(0, "准备中")
 	tool.Run(a)
+	a.clearRunIntent()
 }
 
 // StartSingle executes the active per-file tool only for the currently previewed item.
 func (a *App) StartSingle() {
 	path := a.selectedPreviewPath()
-	if path == "" {
-		a.Start()
+	if path == "" || !toolSupportsSingleExport(a.ActiveTool()) {
+		a.SetStatus("请先选择要导出的图片")
 		return
 	}
 	a.mu.Lock()
@@ -861,4 +871,28 @@ func (a *App) Cancel() {
 		cancel.Cancel()
 		a.SetStatus("正在取消…")
 	}
+}
+
+func failedRow(item batch.Item) bool { return item.Status == "failed" || item.Status == "cancelled" }
+func matchesFilter(item batch.Item, filter int) bool {
+	switch filter {
+	case 1:
+		return failedRow(item)
+	case 2:
+		return item.Status == "ok" || item.Status == "skipped"
+	case 3:
+		return item.Status == ""
+	case 4:
+		return item.Status == "ok" && strings.HasPrefix(item.Message, "未达到体积上限")
+	}
+	return true
+}
+func (a *App) startFiltered() {
+	if a.fileFilter == 0 || !toolSupportsSingleExport(a.ActiveTool()) || a.IsRunning() || a.IsImporting() {
+		return
+	}
+	a.mu.Lock()
+	a.filteredOnly = true
+	a.mu.Unlock()
+	a.Start()
 }

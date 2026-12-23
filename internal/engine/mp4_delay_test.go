@@ -5,6 +5,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 )
@@ -77,17 +78,18 @@ func TestDelaySequenceRoundsToTimestamps(t *testing.T) {
 // 源视频的解码时间戳间隔是 60/70 ms 交替（平均 66.7）。若严格要求 at >= 网格，
 // 略早于网格的帧会被跳过、下一帧再补上，延迟出现 60,140,60,140 的抖动。
 func TestSameFPSHasNoJitter(t *testing.T) {
-	anim, err := LoadAnimationContext(context.Background(), testVideo(t), 15)
+	info, err := ProbeMP4(testVideo(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	info, err := ProbeMP4(testVideo(t))
+	fps := int(math.Round(float64(info.Frames) / info.Duration))
+	anim, err := loadMP4(context.Background(), testVideo(t), fps, 0, 360)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// 一帧对一帧：帧数应等于源帧数。
 	if len(anim.Frames) != info.Frames {
-		t.Fatalf("15 fps 应收满 %d 帧，实得 %d", info.Frames, len(anim.Frames))
+		t.Fatalf("%d fps 应收满 %d 帧，实得 %d", fps, info.Frames, len(anim.Frames))
 	}
 	// 相邻延迟之差不得超过 20 ms（60,70,60,70 可以，60,140,60,140 不行）。
 	for i := 1; i < len(anim.Frames); i++ {

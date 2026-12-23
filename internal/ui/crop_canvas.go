@@ -289,11 +289,21 @@ func (t *CropTool) PreviewPanel(a *App) {
 		path := a.selectedPreviewPath()
 		sourceChanged := path != t.canvas.lastSource
 		if sourceChanged {
+			if t.individual && t.canvas.lastSource != "" && t.canvas.useRect {
+				if t.frames == nil {
+					t.frames = map[string][4]float64{}
+				}
+				t.frames[t.canvas.lastSource] = [4]float64{t.canvas.rectX, t.canvas.rectY, t.canvas.rectW, t.canvas.rectH}
+			}
 			t.canvas.lastSource = path
 			t.canvas.useRect = false
 		}
 		r := t.ratioValue()
 		t.canvas.syncFromRatio(r.W, r.H, anchorPosition(t.anchor), src.Bounds().Dx(), src.Bounds().Dy(), sourceChanged)
+		if f, ok := t.frames[path]; ok && t.individual && sourceChanged {
+			t.canvas.rectX, t.canvas.rectY, t.canvas.rectW, t.canvas.rectH = f[0], f[1], f[2], f[3]
+			t.canvas.useRect = true
+		}
 		t.canvas.handle.Repaint()
 	})
 
@@ -336,6 +346,7 @@ func (t *CropTool) PreviewPanel(a *App) {
 				})
 				previewToolChip(st, "复位", icons.RotateCcw(), false, "重置裁剪框", func() {
 					t.canvas.useRect = false
+					delete(t.frames, t.canvas.lastSource)
 					if src := a.SourcePreview(); src != nil {
 						r := t.ratioValue()
 						t.canvas.syncFromRatio(r.W, r.H, anchorPosition(t.anchor), src.Bounds().Dx(), src.Bounds().Dy(), true)

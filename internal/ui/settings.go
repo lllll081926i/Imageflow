@@ -396,9 +396,7 @@ func switchRow(st style, title string, on *bool) {
 		motionAttr(springTapAttr),
 	)
 	row.Children(func() {
-		myui.Text(title).Style(mygostyle.FontSize(12.5), mygostyle.TextColor(st.Text))
-		myui.Spacer().Style(mygostyle.Grow(1))
-		myui.Switch(sig, title).Label(title).FocusRingColor(st.Brand).FocusRingOffset(2)
+		myui.Switch(sig, title).Style(mygostyle.Width(mygostyle.Fill), mygostyle.Gap(10), mygostyle.FontSize(12.5), mygostyle.TextColor(st.Text)).Label(title).FocusRingColor(st.Brand).FocusRingOffset(2)
 	})
 }
 

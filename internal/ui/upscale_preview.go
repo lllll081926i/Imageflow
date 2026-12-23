@@ -173,7 +173,12 @@ func (t *UpscaleTool) PreviewPanel(a *App) {
 				if rect.W <= 0 || rect.H <= 0 {
 					return false
 				}
+				old := t.zoom
 				t.comparisonScroll(ev)
+				ax, ay := zoomAnchor(ev.X, ev.Y, rect)
+				half := 50 / t.zoom
+				t.centerX = max(half, min(1-half, t.centerX+ax*(100/old-100/t.zoom)))
+				t.centerY = max(half, min(1-half, t.centerY+ay*(100/old-100/t.zoom)))
 				zoomSig.Set(t.zoom)
 				t.comparisonHandle.Repaint()
 				return true
@@ -272,6 +277,10 @@ func (t *UpscaleTool) resetComparison() {
 }
 
 func (t *UpscaleTool) comparisonScroll(ev myui.ScrollEvent) {
+	if ev.Precise {
+		t.zoom = max(100, min(1000, t.zoom*zoomFactor(ev)))
+		return
+	}
 	t.zoom = max(100, min(1000, t.zoom-float64(ev.DY)*2))
 }
 

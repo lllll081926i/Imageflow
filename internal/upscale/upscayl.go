@@ -38,6 +38,24 @@ func UpscaylModels() []Model {
 	return models
 }
 
+// ComponentBytes 汇总 UpscaylCommit 对应的运行组件和两个模型文件的字节数。
+func ComponentBytes(name string) int64 {
+	engine := map[string]int64{"windows": 6467072 + 196688 + 223344, "linux": 11628504, "darwin": 28799752}[runtime.GOOS]
+	size := map[string]int64{
+		"upscayl-standard-4x":  33424520 + 116029,
+		"upscayl-lite-4x":      2435272 + 5019,
+		"hfa2k-4x":             33424520 + 108039,
+		"remacri-4x":           33424520 + 140295,
+		"ultramix-balanced-4x": 33424520 + 140295,
+		"ultrasharp-4x":        33424520 + 116029,
+		"digital-art-4x":       8943500 + 30290,
+	}[name]
+	if size == 0 || !ComponentDownloadSupported() {
+		return 0
+	}
+	return engine + size
+}
+
 func EnginePathForModel(root string, model Model) string {
 	if model.Backend != "upscayl" {
 		return ComponentEnginePath(root)

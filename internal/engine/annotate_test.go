@@ -431,3 +431,20 @@ func TestOneBitHeaderIsBigEndianDepthOne(t *testing.T) {
 		t.Fatal("width is not in the IHDR")
 	}
 }
+
+func TestEmoteCaptionWithinLimit(t *testing.T) {
+	img := annotateSource()
+	req := EmoteRequest{Template: EmoteTopBar, TopText: "Hello", MaxSide: 64, OutputPath: filepath.Join(t.TempDir(), "caption.gif")}
+	out, err := RenderEmote(img, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := out.Bounds(); max(b.Dx(), b.Dy()) > 64 {
+		t.Fatalf("静图配文超出上限 %v", b)
+	}
+	anim := &Animation{Frames: []Frame{{Image: img, Delay: 10}, {Image: img, Delay: 10}}, Width: 64, Height: 48}
+	res := emoteAnimation(t.Context(), anim, req)
+	if res.Error != "" || res.Width != out.Bounds().Dx() || res.Height != out.Bounds().Dy() {
+		t.Fatalf("动图配文尺寸不符 %+v", res)
+	}
+}

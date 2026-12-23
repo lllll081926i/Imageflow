@@ -17,7 +17,7 @@ import (
 // PipelineConfig describes a multi-step in-memory processing recipe executed in a single decode/encode pass.
 type PipelineConfig struct {
 	AutoTrim      bool `json:"auto_trim,omitempty"`
-	TrimTolerance int  `json:"trim_tolerance,omitempty"`
+	TrimTolerance int  `json:"trim_tolerance"`
 
 	CropEnabled bool   `json:"crop_enabled,omitempty"`
 	CropRatioW  int    `json:"crop_ratio_w,omitempty"`
@@ -41,7 +41,7 @@ type PipelineConfig struct {
 
 	ScreenshotEnabled bool   `json:"screenshot_enabled,omitempty"`
 	ScreenshotPad     int    `json:"screenshot_pad,omitempty"`
-	ScreenshotRadius  int    `json:"screenshot_radius,omitempty"`
+	ScreenshotRadius  int    `json:"screenshot_radius"`
 	ScreenshotWindow  string `json:"screenshot_window,omitempty"`
 	ScreenshotBG1     string `json:"screenshot_bg1,omitempty"`
 	ScreenshotBG2     string `json:"screenshot_bg2,omitempty"`

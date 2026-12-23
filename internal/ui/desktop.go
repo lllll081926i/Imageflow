@@ -129,8 +129,11 @@ func (a *App) completedOutputPath() string {
 	independent := a.canvasOutputs[tool.ID()]
 	owned := a.rowResultTool == tool.ID()
 	a.mu.Unlock()
-	if independent != "" || !owned {
-		return independent
+	if len(independent) > 0 {
+		return independent[0]
+	}
+	if !owned {
+		return ""
 	}
 	return a.rowOutputPath(a.selectedPreviewPath())
 }
@@ -151,13 +154,13 @@ func (a *App) rowOutputPath(selected string) string {
 	return fallback
 }
 
-func (a *App) rememberOutput(toolID, path string) {
+func (a *App) rememberOutput(toolID string, paths ...string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.canvasOutputs == nil {
-		a.canvasOutputs = make(map[string]string)
+		a.canvasOutputs = make(map[string][]string)
 	}
-	a.canvasOutputs[toolID] = path
+	a.canvasOutputs[toolID] = append([]string(nil), paths...)
 }
 
 func (a *App) openCompletedOutput() {

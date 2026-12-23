@@ -12,7 +12,7 @@ import (
 
 // segmentSlide is the physical spring the indicator rides between segments.
 var segmentSlide = myui.Animation{
-	Spring: myui.SpringOptions{Duration: 260 * time.Millisecond, Bounce: 0.14},
+	Spring: myui.SpringOptions{Duration: 180 * time.Millisecond, Bounce: 0.04},
 	Oklab:  true,
 }
 
@@ -34,6 +34,7 @@ func segmentedSwitchOn(selected *int, options []string, onSelect func(int)) {
 }
 
 func segmentedSwitchSized(selected *int, options []string, onSelect func(int), cellHeight, pad, fontSize float32) {
+	options = formatLabels(options)
 	st := styles()
 	if len(options) == 0 {
 		return
@@ -144,4 +145,31 @@ func segmentedSwitchSized(selected *int, options []string, onSelect func(int), c
 			})
 		}
 	})
+}
+
+func formatLabels(options []string) []string {
+	out := append([]string(nil), options...)
+	for i, x := range out {
+		switch x {
+		case "jpg", "jpeg", "JPEG":
+			out[i] = "JPG"
+		case "png":
+			out[i] = "PNG"
+		case "webp", "WEBP":
+			out[i] = "WebP"
+		case "avif":
+			out[i] = "AVIF"
+		case "tiff":
+			out[i] = "TIFF"
+		case "bmp":
+			out[i] = "BMP"
+		case "ico":
+			out[i] = "ICO"
+		case "gif":
+			out[i] = "GIF"
+		case "apng":
+			out[i] = "APNG"
+		}
+	}
+	return out
 }

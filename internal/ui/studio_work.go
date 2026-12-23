@@ -192,8 +192,11 @@ func (a *App) requestStudioPreview(tool Tool) {
 		return
 	}
 	a.previewMu.Lock()
-	source, version := a.lastPreview, a.previewVersion
+	source, version, loading := a.lastPreview, a.previewVersion, a.previewLoading
 	a.previewMu.Unlock()
+	if loading && tool.ID() != ToolRichText && tool.ID() != ToolStudio {
+		return
+	}
 	var params any
 	var render func(context.Context) (image.Image, error)
 	switch current := tool.(type) {
@@ -255,30 +258,45 @@ func (a *App) requestStudioPreview(tool Tool) {
 				dir = "horizontal"
 			}
 			req := engine.StitchRequest{
-				InputPaths:   paths,
-				Direction:    dir,
-				Gap:          int(current.gap),
-				Background:   current.background,
-				SmartOverlap: current.smartOverlap,
+				InputPaths:  paths,
+				Direction:   dir,
+				Gap:         int(current.gap),
+				Background:  current.background,
+				TargetWidth: int(current.target), SmartOverlap: current.smartOverlap, KeepSeams: current.seamExceptions(rows),
 				TrimHeaderPx: int(current.trimHeader),
 				TrimFooterPx: int(current.trimFooter),
 			}
 			params = req
 			render = func(ctx context.Context) (image.Image, error) {
+				var seams []int
+				req.PreviewSeams = func(ys []int) { seams = ys }
 				img, _, err := engine.RenderStitchPreview(ctx, req, 640)
+				if err == nil && len(seams) > 0 {
+					return &stitchPreview{img, seams}, nil
+				}
 				return img, err
 			}
 		}
 	case *PipelineTool:
-		cfg := current.config()
+		cfg := current.previewConfig()
 		path := a.selectedPreviewPath()
-		params = cfg
+		index, _ := a.previewBatchItem(path)
+		params = struct {
+			Config engine.PipelineConfig
+			Index  int
+		}{cfg, index}
 		render = func(ctx context.Context) (image.Image, error) {
-			return engine.RenderPipeline(ctx, source, cfg, path, 1)
+			return engine.RenderPipeline(ctx, source, cfg, path, index)
 		}
 	case *WatermarkTool:
 		current.ensure()
 		req := current.request()
+		req.InputPath = a.selectedPreviewPath()
+		idx, row := a.previewBatchItem(req.InputPath)
+		req.BatchIndex = idx
+		if row.Width > 0 && row.Height > 0 {
+			req.Text = engine.WatermarkPreviewText(req, row.Width, row.Height)
+		}
 		params = req
 		render = func(context.Context) (image.Image, error) { return engine.RenderWatermarkImage(source, req) }
 	case *RichTextTool:
@@ -289,6 +307,9 @@ func (a *App) requestStudioPreview(tool Tool) {
 		render = func(context.Context) (image.Image, error) { return engine.RenderRichTextImage(req) }
 	case *AnnotateTool:
 		marks := append([]engine.AnnotateMark(nil), current.marks...)
+		if source != nil {
+			marks = scaleAnnotateMarks(marks, current.previewW, current.previewH, source.Bounds().Dx(), source.Bounds().Dy())
+		}
 		for index := range marks {
 			marks[index].Points = append([]engine.AnnotatePoint(nil), marks[index].Points...)
 		}
@@ -365,9 +386,12 @@ func (a *App) CancelStudioWork() {
 	a.toolState.flush(a)
 	a.cacheJob.stop()
 	a.sourceTestJob.stop()
+	a.filterSamples.stop()
 	a.studioPreview.stop()
 	for _, tool := range a.Tools {
 		switch current := tool.(type) {
+		case *CollageStudioTool:
+			current.projectJob.stop()
 		case *GradeTool:
 			current.lutJob.stop()
 		case *CompareTool:
@@ -395,6 +419,7 @@ func (a *App) CancelStudioWork() {
 		case *CompressTool:
 			current.estJob.stop()
 		case *GIFTool:
+			current.volumeJob.stop()
 			current.timeline.stopAll()
 		case *AnalysisTool:
 			current.stopWork()
@@ -407,4 +432,65 @@ func (a *App) CancelStudioWork() {
 	// CloseShared 内部会等使用中的推理结束，也会在等不到时选择不卸库，
 	// 避免把动态库从正在跑推理的线程脚下抽走。
 	cutout.CloseShared()
+}
+
+func (a *App) previewBatchItem(path string) (int, batch.Item) {
+	for i, row := range a.Session.Snapshot() {
+		if row.Path == path {
+			return i + 1, row
+		}
+	}
+	return 1, batch.Item{}
+}
+
+// 在后台为当前图片生成一组小样。选择滤镜和拖动强度不重新解码原图。
+func (a *App) filterThumbnails() *myui.Signal[map[string]*myui.Bitmap] {
+	thumbs := myui.NewSignalFunc(map[string]*myui.Bitmap{}, nil)
+	var shown string
+	var ready bool
+	myui.Watch(func() [2]uint64 { return [2]uint64{a.previewRevSig.Get(), a.filterSamples.changed()} }, func(_, _ [2]uint64) {
+		a.previewMu.Lock()
+		src, version, loading := a.lastPreview, a.previewVersion, a.previewLoading
+		a.previewMu.Unlock()
+		if loading || src == nil {
+			ready = false
+			thumbs.Set(nil)
+			return
+		}
+		key := fmt.Sprint(version)
+		if shown == key && ready {
+			return
+		}
+		if shown != key {
+			thumbs.Set(nil)
+		}
+		shown = key
+		ready = false
+		publish := func(images map[string]image.Image, err error) {
+			if err != nil {
+				return
+			}
+			ready = true
+			next := make(map[string]*myui.Bitmap, len(images))
+			for k, v := range images {
+				next[k] = myui.NewBitmap(v)
+			}
+			thumbs.Set(next)
+		}
+		samples, busy, err := a.filterSamples.request(a, key, func(ctx context.Context) (map[string]image.Image, error) {
+			small := imaging.Fill(src, 88, 48, imaging.Center, imaging.Linear)
+			result := map[string]image.Image{}
+			for _, item := range engine.FilterCatalog {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				result[item.Key] = engine.ApplyFilterContext(ctx, small, engine.FilterRequest{Kind: item.Key, Strength: 100, Amount: 50, Radius: 3, Levels: 5})
+			}
+			return result, nil
+		})
+		if !busy {
+			publish(samples, err)
+		}
+	})
+	return thumbs
 }

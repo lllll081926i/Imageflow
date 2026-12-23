@@ -87,7 +87,7 @@ func ApplyFilterContext(ctx context.Context, src image.Image, req FilterRequest)
 
 func runFilter(src image.Image, req FilterRequest) image.Image {
 	switch req.Kind {
-	case "grayscale":
+	case "grayscale", "bw":
 		return mapNRGBA(src, func(r, g, b uint8) (uint8, uint8, uint8) {
 			l := luma8(r, g, b)
 			return l, l, l
@@ -98,7 +98,7 @@ func runFilter(src image.Image, req FilterRequest) image.Image {
 			lut[i] = uint8(255 - i)
 		}
 		return applyRGBLUT(src, &lut, &lut, &lut)
-	case "sepia":
+	case "sepia", "vintage":
 		return mapNRGBA(src, func(r, g, b uint8) (uint8, uint8, uint8) {
 			ri, gi, bi := int(r), int(g), int(b)
 			return clampU8((101*ri + 197*gi + 48*bi + 128) >> 8),

@@ -174,15 +174,16 @@ type CollageTool struct {
 	previewQueued  *engine.CollageRequest
 	previewPublish func(func())
 
-	selectedCell int
-	dragCell     int
-	dragFrom     [2]float64
-	reordering   bool
-	reorderCell  int
-	reorderMoved bool
-	showGuides   bool
-	lastClick    time.Time
-	lastClickAt  int
+	selectedCell  int
+	swapHintShown bool
+	dragCell      int
+	dragFrom      [2]float64
+	reordering    bool
+	reorderCell   int
+	reorderMoved  bool
+	showGuides    bool
+	lastClick     time.Time
+	lastClickAt   int
 
 	handle      myui.Element
 	boardHandle myui.Element
@@ -1021,6 +1022,10 @@ func (t *CollageTool) canvasInput(a *App, canvas myui.Element) {
 			}
 			double := cell >= 0 && t.lastClickAt == cell && time.Since(t.lastClick) < 400*time.Millisecond
 			t.selectedCell = cell
+			if cell >= 0 && !t.swapHintShown && len(px) > 1 {
+				t.swapHintShown = true
+				a.SetStatus("拖动调整取景，按住 Shift 拖动交换格子")
+			}
 			t.dragCell = cell
 			t.dragFrom = [2]float64{float64(ev.X), float64(ev.Y)}
 			t.lastClick = time.Now()

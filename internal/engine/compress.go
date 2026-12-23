@@ -380,7 +380,17 @@ func EncodeImage(ctx context.Context, img image.Image, format string, req Compre
 
 // EstimateCompressedFile estimates compressed byte size purely in memory without writing temp files
 // or invoking slow external optimizers.
-func EstimateCompressedFile(ctx context.Context, req CompressRequest) (inSize, outSize int64, actualFormat string, err error) {
+func EstimateCompressedFile(ctx context.Context, req CompressRequest) (int64, int64, string, error) {
+	return estimateCompression(ctx, req, nil)
+}
+
+// CompressionPreview 复用估算编码的字节，避免为对比再次压缩整张图。
+func CompressionPreview(ctx context.Context, req CompressRequest) (image.Image, int64, int64, string, error) {
+	var preview image.Image
+	in, out, format, err := estimateCompression(ctx, req, &preview)
+	return preview, in, out, format, err
+}
+func estimateCompression(ctx context.Context, req CompressRequest, preview *image.Image) (inSize, outSize int64, actualFormat string, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -398,9 +408,17 @@ func EstimateCompressedFile(ctx context.Context, req CompressRequest) (inSize, o
 	}
 	inSize = st.Size()
 	if source == "png" && format == "png" && !req.LossyPNG && req.TargetKB == 0 {
-		return inSize, inSize, "png", nil
+		if preview == nil {
+			return inSize, inSize, "png", nil
+		}
+		data, err := pngopt.OptimizeFile(req.InputPath)
+		if err != nil {
+			return 0, 0, "", err
+		}
+		*preview, err = codec.OpenThumbnailContext(ctx, req.InputPath, 1600)
+		return inSize, min(inSize, int64(len(data))), "png", err
 	}
-	opened, err := codec.Open(req.InputPath)
+	opened, err := codec.OpenContext(ctx, req.InputPath)
 	if err != nil {
 		return 0, 0, "", err
 	}
@@ -409,10 +427,21 @@ func EstimateCompressedFile(ctx context.Context, req CompressRequest) (inSize, o
 		return 0, 0, "", err
 	}
 	outSize = int64(len(data))
-	if source == actualFmt && req.TargetKB == 0 && !req.LossyPNG && outSize > inSize {
+	if source == actualFmt && req.TargetKB == 0 && !req.LossyPNG && outSize >= inSize {
 		outSize = inSize
+		if preview != nil {
+			*preview = opened.Image
+		}
+	} else if preview != nil {
+		if ctx.Err() != nil {
+			return 0, 0, "", ctx.Err()
+		}
+		*preview, err = codec.DecodeEncoded(data, actualFmt)
 	}
-	return inSize, outSize, actualFmt, nil
+	if preview != nil && *preview != nil && max((*preview).Bounds().Dx(), (*preview).Bounds().Dy()) > 1600 {
+		*preview = imaging.Fit(*preview, 1600, 1600, imaging.Linear)
+	}
+	return inSize, outSize, actualFmt, err
 }
 
 // checkStill 只扫描容器块头，避免为了识别动图解码全部帧。

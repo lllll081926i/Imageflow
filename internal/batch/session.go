@@ -19,17 +19,18 @@ import (
 type Item struct {
 	id        uint64
 	runID     uint64
-	Path      string  `json:"path"`
-	Name      string  `json:"name"`
-	Size      int64   `json:"size"`
-	ModTimeNS int64   `json:"mod_time_ns"`
-	Width     int     `json:"width"`
-	Height    int     `json:"height"`
-	Format    string  `json:"format"`
-	Thumb     string  `json:"thumb,omitempty"` // data URL of the cached thumbnail
-	Status    string  `json:"status"`          // "", "ok", "failed", "skipped", "cancelled"
-	Message   string  `json:"message,omitempty"`
-	Output    string  `json:"output,omitempty"`
+	Path      string `json:"path"`
+	Name      string `json:"name"`
+	Size      int64  `json:"size"`
+	ModTimeNS int64  `json:"mod_time_ns"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+	Format    string `json:"format"`
+	Thumb     string `json:"thumb,omitempty"` // data URL of the cached thumbnail
+	Status    string `json:"status"`          // "", "ok", "failed", "skipped", "cancelled"
+	Message   string `json:"message,omitempty"`
+	Output    string `json:"output,omitempty"`
+	outputs   []string
 	Progress  float64 `json:"progress,omitempty"`
 	// RelPath is the input's path inside the folder it came from, empty when the
 	// file was dropped on its own. OutputDirFor uses it to rebuild the folder
@@ -254,6 +255,11 @@ func (s *Session) Len() int {
 
 // ResetStatus clears per-row results before a new run.
 func (s *Session) ResetStatus() {
+	s.ResetSelected(nil)
+}
+
+// ResetSelected 更新批次身份，仅清空本轮将处理的行。
+func (s *Session) ResetSelected(selected map[string]bool) {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 	s.runID++
@@ -267,6 +273,10 @@ func (s *Session) ResetStatus() {
 		}
 		it.runID = s.runID
 		s.itemsByID[it.id] = it
+		if selected != nil && !selected[it.Path] {
+			continue
+		}
+		it.outputs = nil
 		it.Status = ""
 		it.Message = ""
 		it.Output = ""
@@ -275,13 +285,14 @@ func (s *Session) ResetStatus() {
 	s.Progress = Progress{Total: len(s.Items)}
 }
 
-func (s *Session) SetItemStatus(item Item, status, message, output string) {
+func (s *Session) SetItemStatus(item Item, status, message, output string, outputs ...string) {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 	if current := s.itemsByID[item.id]; current != nil && current.runID == item.runID {
 		current.Status = status
 		current.Message = message
 		current.Output = output
+		current.outputs = append([]string(nil), outputs...)
 	}
 }
 
@@ -329,6 +340,7 @@ func cloneSettings(s settings.Settings) settings.Settings {
 	s.RecentOutputDirs = append([]string(nil), s.RecentOutputDirs...)
 	s.RailOrder = append([]int(nil), s.RailOrder...)
 	s.RailOrderIDs = append([]string(nil), s.RailOrderIDs...)
+	s.HomePinned = append([]string(nil), s.HomePinned...)
 	s.RailCollapsedGroups = append([]string(nil), s.RailCollapsedGroups...)
 	// The collage block holds two slices, and a shallow copy would let a worker
 	// append into the UI thread's backing array.
@@ -481,4 +493,41 @@ func FailFromResult(r engine.Result) (string, string) {
 		msg = "处理失败"
 	}
 	return "failed", msg
+}
+
+// OutputFiles 保留多尺寸、切片和动图拆帧的全部产物。
+func (it Item) OutputFiles() []string {
+	if len(it.outputs) > 0 {
+		return append([]string(nil), it.outputs...)
+	}
+	if it.Output != "" {
+		return []string{it.Output}
+	}
+	return nil
+}
+
+// ReplaceIfUnchanged 在所有结果可读且输入未变化时一次性替换队列。
+func (s *Session) ReplaceIfUnchanged(previous, next []Item) bool {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	if len(s.Items) != len(previous) || s.Running {
+		return false
+	}
+	for i, it := range s.Items {
+		if it.id != previous[i].id || it.runID != previous[i].runID || it.ModTimeNS != previous[i].ModTimeNS {
+			return false
+		}
+	}
+	s.Items = make([]*Item, len(next))
+	s.itemsByID = make(map[uint64]*Item, len(next))
+	for i, it := range next {
+		s.nextItemID++
+		it.id = s.nextItemID
+		it.runID = s.runID
+		s.Items[i] = &it
+		s.itemsByID[it.id] = &it
+	}
+	s.rebuildPathIndex()
+	s.Progress = Progress{}
+	return true
 }

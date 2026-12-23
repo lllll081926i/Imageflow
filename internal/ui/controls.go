@@ -12,15 +12,15 @@ import (
 
 var (
 	// 物理弹簧动效预设：全界面采用速度连续的解析弹簧 + Oklab 感知色彩插值。
-	pressPose     = myui.Animation{Spring: myui.SpringOptions{Duration: 200 * time.Millisecond, Bounce: 0.16}, Oklab: true}
-	hoverPose     = myui.Animation{Spring: myui.SpringOptions{Duration: 260 * time.Millisecond, Bounce: 0.14}, Oklab: true}
-	snappySpring  = myui.Animation{Spring: myui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0.16}, Oklab: true}
-	smoothCurve   = myui.Animation{Spring: myui.SpringOptions{Duration: 320 * time.Millisecond, Bounce: 0.10}, Oklab: true}
-	controlCurve  = myui.Animation{Spring: myui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0.14}, Oklab: true}
-	shellCurve    = myui.Animation{Spring: myui.SpringOptions{Duration: 340 * time.Millisecond, Bounce: 0.10}, Oklab: true}
-	elasticSpring = myui.Animation{Spring: myui.SpringOptions{Duration: 380 * time.Millisecond, Bounce: 0.22}, Oklab: true}
+	pressPose     = myui.Animation{Spring: myui.SpringOptions{Duration: 135 * time.Millisecond, Bounce: 0.05}, Oklab: true}
+	hoverPose     = myui.Animation{Spring: myui.SpringOptions{Duration: 160 * time.Millisecond, Bounce: 0.04}, Oklab: true}
+	snappySpring  = myui.Animation{Spring: myui.SpringOptions{Duration: 165 * time.Millisecond, Bounce: 0.06}, Oklab: true}
+	smoothCurve   = myui.Animation{Spring: myui.SpringOptions{Duration: 210 * time.Millisecond, Bounce: 0.03}, Oklab: true}
+	controlCurve  = myui.Animation{Spring: myui.SpringOptions{Duration: 160 * time.Millisecond, Bounce: 0.05}, Oklab: true}
+	shellCurve    = myui.Animation{Spring: myui.SpringOptions{Duration: 200 * time.Millisecond, Bounce: 0.04}, Oklab: true}
+	elasticSpring = myui.Animation{Spring: myui.SpringOptions{Duration: 225 * time.Millisecond, Bounce: 0.10}, Oklab: true}
 	// 预览缩放用低回弹弹簧，避免放大图片时出现明显过冲。
-	previewZoomSpring = myui.Animation{Spring: myui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0.10}, Oklab: true}
+	previewZoomSpring = myui.Animation{Spring: myui.SpringOptions{Duration: 160 * time.Millisecond, Bounce: 0}, Oklab: true}
 
 	springTapAttr = s.Of(
 		myui.Animate(&myui.Transition{
@@ -391,14 +391,6 @@ func multiLine(value *string, minRows, maxRows int, placeholder string) {
 	})
 }
 
-func snapSliderValue(value *float64, lo, step float64) {
-	if step > 0 {
-		if snapped := lo + roundTo(*value-lo, step); snapped != *value {
-			*value = snapped
-		}
-	}
-}
-
 func sliderWithSignal(sig *myui.Signal[float64], value *float64, lo, hi, step float64) {
 	sliderWithSignalOn(sig, value, lo, hi, step, nil)
 }
@@ -509,13 +501,8 @@ func sliderWithSignalOn(sig *myui.Signal[float64], value *float64, lo, hi, step 
 }
 
 func slider(value *float64, lo, hi, step float64) {
-	snapSliderValue(value, lo, step)
 	sig := bindControlSignal(value)
 	sliderWithSignal(sig, value, lo, hi, step)
-}
-
-func roundTo(v, step float64) float64 {
-	return float64(int(v/step+0.5)) * step
 }
 
 func sliderRow(text string, value *float64, lo, hi, step float64, format string) {
@@ -524,7 +511,6 @@ func sliderRow(text string, value *float64, lo, hi, step float64, format string)
 
 func sliderRowOn(text string, value *float64, lo, hi, step float64, format string, onChange func(float64)) {
 	st := styles()
-	snapSliderValue(value, lo, step)
 	sig := bindControlSignal(value)
 	myui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 		myui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
@@ -542,6 +528,9 @@ func sliderRowOn(text string, value *float64, lo, hi, step float64, format strin
 				motionAttr(springTapAttr),
 			).Children(func() {
 				valText := myui.Text(func() string {
+					if text == "字号" && lo == 0 && sig.Get() == 0 {
+						return "自动"
+					}
 					return fmt.Sprintf(format, sig.Get())
 				}).Style(s.FontSize(11), s.FontWeight(600), s.TextColor(st.Text), s.NoWrap(true))
 				if !motionReduced {
@@ -572,7 +561,7 @@ func choiceGridOn(selected *int, options []string, columns int, onSelect func(in
 	myui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(columns, s.Fr(1))), s.Gap(6)).Children(func() {
 		for index, option := range options {
 			idx := index
-			labelText := option
+			labelText := formatLabels([]string{option})[0]
 			btn := myui.ButtonBase().Key(labelText).Style(
 				s.Width(s.Fill),
 				s.Height(33),

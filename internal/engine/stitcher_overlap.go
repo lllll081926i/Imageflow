@@ -265,6 +265,9 @@ func stitchSmartVertical(ctx context.Context, paths []string, req StitchRequest,
 	specs := make([]sliceSpec, len(imgs))
 	overlaps := make([]int, max(0, len(imgs)-1))
 	for i := 1; i < len(imgs); i++ {
+		if i <= len(req.KeepSeams) && req.KeepSeams[i-1] {
+			continue
+		}
 		headAuto, footAuto := detectStickyChrome(profs[i-1], profs[i])
 		trimHead := req.TrimHeaderPx
 		if trimHead <= 0 {
@@ -298,8 +301,12 @@ func stitchSmartVertical(ctx context.Context, paths []string, req StitchRequest,
 
 	final := image.NewNRGBA(image.Rect(0, 0, targetW, totalH))
 	draw.Draw(final, final.Bounds(), &image.Uniform{bg}, image.Point{}, draw.Src)
+	var seams []int
 	curY := 0
 	for i, img := range imgs {
+		if i > 0 && req.PreviewSeams != nil {
+			seams = append(seams, curY)
+		}
 		b := img.Bounds()
 		y0 := b.Min.Y + specs[i].topCrop
 		y1 := b.Max.Y - specs[i].bottomCrop
@@ -309,6 +316,9 @@ func stitchSmartVertical(ctx context.Context, paths []string, req StitchRequest,
 	}
 
 	if target == "" {
+		if req.PreviewSeams != nil {
+			req.PreviewSeams(seams)
+		}
 		res := OK()
 		res.Width, res.Height, res.Count = targetW, totalH, len(imgs)
 		return res, final, overlaps

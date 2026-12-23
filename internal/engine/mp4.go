@@ -28,7 +28,7 @@ import (
 //   - 帧率默认 12：GIF 每帧 8 cs 已经看不出卡顿，再高只是变大。
 //   - 像素上限 1200 万：再大的视频转 GIF 出来是几百 MB，没有实用价值。
 //   - 帧数上限 600 只是「绝对封顶」，真正的可用上限由 mp4FrameCap 算：它与
-//     像素预算取小。480×510 时实际是 130 帧，缩到 360px 后约 430 帧。
+//     像素预算取小。480×510 时实际是 130 帧，缩到 360px 后约 262 帧。
 const (
 	mp4DefaultFPS = 12
 	mp4MaxPixels  = 12_000_000
@@ -75,11 +75,7 @@ func VideoFrameCap(width, height int) int {
 // 解码峰值按解码尺寸算（那才是真实的瞬时开销），常驻量按输出尺寸算。两者取小：
 // 只要解码端能撑住，输出端就一定没问题。
 func mp4OutputFrameCap(decodeW, decodeH, outW, outH int) int {
-	frameW, frameH := decodeW, decodeH
-	if outW > 0 && outH > 0 && outW*outH < frameW*frameH {
-		frameW, frameH = outW, outH
-	}
-	return mp4FrameCap(frameW, frameH)
+	return mp4FrameCap(mp4ResolvedTarget(decodeW, decodeH, outW, outH))
 }
 
 // MP4Info 是一段视频的基本信息，供界面显示与校验。
@@ -188,6 +184,8 @@ func loadMP4Range(ctx context.Context, path string, fps, outW, outH int, startSe
 	out := &Animation{Loop: 0, Format: "MP4"}
 	delay := max(2, 100/fps)
 	interval := time.Second / time.Duration(fps)
+	var tick int64
+	origin := clipStart
 	nextAt := clipStart
 	boundsChecked := false
 	targetW, targetH := 0, 0
@@ -214,7 +212,7 @@ func loadMP4Range(ctx context.Context, path string, fps, outW, outH int, startSe
 			picture.Release()
 			continue
 		}
-		if clipEnd > 0 && at > clipEnd+interval/2 {
+		if effectiveDur > 0 && (at >= clipStart+effectiveDur || nextAt >= clipStart+effectiveDur) {
 			picture.Release()
 			break
 		}
@@ -237,9 +235,11 @@ func loadMP4Range(ctx context.Context, path string, fps, outW, outH int, startSe
 		frameTimes = append(frameTimes, nextAt)
 		// 按固定网格推进，而不是「上一帧时间 + 间隔」：后者会让网格每次都向后锺
 		// 一点，误差累加后 8 fps 与 12 fps 会退化成同一个帧数（实测均为 55）。
-		nextAt += interval
+		tick++
+		nextAt = origin + time.Duration(tick*int64(time.Second)/int64(fps))
 		// 时间戳跳跃很大（丢帧或静止段）时重新对齐，否则会连抽一批补齐。
 		if nextAt <= at {
+			origin, tick = at, 1
 			nextAt = at + interval
 		}
 		if !boundsChecked {
@@ -288,6 +288,8 @@ func loadMP4Range(ctx context.Context, path string, fps, outW, outH int, startSe
 		gapCS := delay
 		if i+1 < len(frameTimes) {
 			gapCS = roundToCentisecond(frameTimes[i+1]) - roundToCentisecond(frameTimes[i])
+		} else if effectiveDur > 0 {
+			gapCS = roundToCentisecond(clipStart+effectiveDur) - roundToCentisecond(frameTimes[i])
 		} else if i > 0 {
 			gapCS = out.Frames[i-1].Delay / 10
 		}
@@ -379,16 +381,14 @@ func ExtractMP4Frame(ctx context.Context, path string, atSec float64, maxEdge in
 	return last, nil
 }
 
-// mp4Duration 读最后一个样本的时间戳。容器层的 duration 在碎片化 MP4 里
-// 经常缺失，样本时间表更可靠。
+// B 帧的解码顺序和显示顺序不同。取最晚的显示终点，包含末帧时长。
 func mp4Duration(track *mp4.Track) time.Duration {
-	if track.Len() > 0 {
-		// 第二个返回值是关键帧标志，不是错误。
-		if last, _ := track.SampleTime(track.Len() - 1); last > 0 {
-			return last
-		}
+	var end int64
+	for i := 0; i < track.Len(); i++ {
+		sample := track.Info(i)
+		end = max(end, sample.PTS+int64(sample.Duration))
 	}
-	return 0
+	return track.Time(end)
 }
 
 // checkMP4Size 在分配任何大缓冲之前拦住过大的视频。
@@ -448,10 +448,6 @@ func ProbeMP4(path string) (MP4Info, error) {
 	info.Width, info.Height = track.Width, track.Height
 	info.Codec = track.Codec
 	// 时长按样本时间表算：容器层的 duration 在碎片化 MP4 里经常缺失。
-	if info.Frames > 0 {
-		if last, _ := track.SampleTime(info.Frames - 1); last > 0 {
-			info.Duration = last.Seconds()
-		}
-	}
+	info.Duration = mp4Duration(track).Seconds()
 	return info, nil
 }

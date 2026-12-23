@@ -66,7 +66,7 @@ func newStyle(dark bool) style {
 
 			Text:    s.RGB(245, 245, 247),
 			TextSub: s.RGB(174, 174, 178),
-			TextDim: s.RGB(124, 124, 128),
+			TextDim: s.RGB(162, 168, 181),
 
 			Success: s.RGB(48, 209, 88),
 			Warning: s.RGB(255, 159, 10),
@@ -100,7 +100,7 @@ func newStyle(dark bool) style {
 
 		Text:    s.RGB(17, 24, 39),
 		TextSub: s.RGB(75, 85, 99),
-		TextDim: s.RGB(156, 163, 175),
+		TextDim: s.RGB(99, 111, 132),
 
 		Success: s.RGB(34, 197, 94),
 		Warning: s.RGB(245, 158, 11),
