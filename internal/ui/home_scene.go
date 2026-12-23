@@ -11,6 +11,10 @@ import (
 
 var lakeTitles = [...]string{"把晴天装进相框", "捡一片橘子晚霞", "今晚，星星很近"}
 
+var expressionCurve = ui.Animation{Duration: 185 * time.Millisecond, Ease: ui.EaseInOut}
+
+const greetingDuration = 1600 * time.Millisecond
+
 func lakeSceneAt(now time.Time) int {
 	switch hour := now.Hour(); {
 	case hour >= 6 && hour < 17:
@@ -37,8 +41,8 @@ func (a *App) homePostcardAt(st style, now func() time.Time) {
 	bounce := ui.NewAnimated(0, smoothCurve)
 	tilt := ui.NewAnimated(0, smoothCurve)
 	size := ui.Current().Size()
-	reduced := func() bool { return a.Settings.UIReducedMotion }
 	ctx := ui.Current()
+	reduced := func() bool { return ctx.Preferences().ReduceMotion }
 	var cancel func()
 	var schedule func(time.Time)
 	schedule = func(clock time.Time) {
@@ -62,7 +66,22 @@ func (a *App) homePostcardAt(st style, now func() time.Time) {
 		})
 	}
 	schedule(current)
-	greeted := ui.NewSignal(false)
+	var from, to friendFace
+	blend := ui.NewAnimated(1, expressionCurve)
+	response := ui.NewSignal(friendIdle)
+	var banner ui.Element
+	express := func(mood friendMood) {
+		from, to = from.toward(to, blend.Peek()), friendFaces[mood]
+		if reduced() {
+			blend.Jump(1)
+			banner.Repaint()
+			return
+		}
+		blend.Jump(0)
+		blend.Set(1)
+	}
+	var hit friendMood
+	nextGreeting := friendHappy
 	var reset func()
 	ui.OnCleanup(func() {
 		cancel()
@@ -70,7 +89,7 @@ func (a *App) homePostcardAt(st style, now func() time.Time) {
 			reset()
 		}
 	})
-	banner := ui.ButtonBase().Group().Key("home-postcard").Label("和看板娘打招呼").FocusRingColor(st.Brand).FocusRingOffset(3).Style(
+	banner = ui.ButtonBase().Group().Key("home-postcard").Label("和看板娘打招呼").FocusRingColor(st.Brand).FocusRingOffset(3).Style(
 		s.Width(s.Fill), s.Height(func() float32 {
 			if size.Get().Height < 720 {
 				return 204
@@ -100,20 +119,47 @@ func (a *App) homePostcardAt(st style, now func() time.Time) {
 			y.Set(0)
 			tilt.Set(0)
 		}
+	}).OnPointer(func(ev ui.PointerEvent) {
+		if ev.Kind == ui.PointerRelease && ev.Button == 0 {
+			hit = friendHit(banner.Bounds(), ev.X, ev.Y, x.Peek(), bounce.Peek(), tilt.Peek())
+		}
 	}).OnClick(func() {
 		if reset != nil {
 			reset()
 		}
-		greeted.Set(true)
-		reset = ctx.After(1600*time.Millisecond, func() { greeted.Set(false) })
+		mood := hit
+		hit = friendIdle
+		if mood == friendIdle {
+			// 点击问候按钮和键盘激活都能看到全部表情。
+			mood = nextGreeting
+			nextGreeting++
+			if nextGreeting > friendLaugh {
+				nextGreeting = friendHappy
+			}
+			response.Set(friendHappy)
+		} else {
+			response.Set(mood)
+		}
+		express(mood)
+		reset = ctx.After(greetingDuration, func() {
+			response.Set(friendIdle)
+			express(friendIdle)
+		})
 		if reduced() {
 			return
 		}
+		amplitude := float32(1)
+		switch mood {
+		case friendCozy:
+			amplitude = -.36
+		case friendWinkLeft, friendWinkRight:
+			amplitude = .48
+		}
 		bounce.Play([]ui.Keyframe{
 			{At: 0, Value: bounce.Peek()},
-			{At: 95 * time.Millisecond, Value: -.22, Ease: ui.EaseOut},
-			{At: 295 * time.Millisecond, Value: 1, Ease: ui.EaseOut},
-			{At: 515 * time.Millisecond, Value: -.055, Ease: ui.EaseInOut},
+			{At: 95 * time.Millisecond, Value: -.22 * amplitude, Ease: ui.EaseOut},
+			{At: 295 * time.Millisecond, Value: amplitude, Ease: ui.EaseOut},
+			{At: 515 * time.Millisecond, Value: -.055 * amplitude, Ease: ui.EaseInOut},
 			{At: 680 * time.Millisecond, Value: 0, Ease: ui.EaseOut},
 		})
 	})
@@ -123,6 +169,7 @@ func (a *App) homePostcardAt(st style, now func() time.Time) {
 		y.Get()
 		tilt.Get()
 		bounce.Get()
+		blend.Get()
 		if banner.Valid() {
 			banner.Repaint()
 		}
@@ -134,7 +181,7 @@ func (a *App) homePostcardAt(st style, now func() time.Time) {
 		p.Clip(r, 20, func() {
 			k := r.H / 260
 			p.Transform(ui.Scaling(k, k).Then(ui.Translation(r.X, r.Y)), func() {
-				drawLake(p, r.W/k, st.Dark, scene.Peek(), x.Peek(), y.Peek(), tilt.Peek(), bounce.Peek())
+				drawLake(p, r.W/k, st.Dark, scene.Peek(), x.Peek(), y.Peek(), tilt.Peek(), bounce.Peek(), from.toward(to, blend.Peek()))
 			})
 		})
 	})
@@ -163,8 +210,18 @@ func (a *App) homePostcardAt(st style, now func() time.Time) {
 					icons.View(icons.Sparkles()).Style(s.Width(14), s.Height(14), s.TextColor(st.BrandText))
 					ui.Text("打个招呼").Style(s.FontSize(13), s.FontWeight(600), s.TextColor(st.BrandText))
 				})
-				ui.Show(greeted.Get, func() {
+				ui.Show(func() bool { return response.Get() != friendIdle }, func() {
 					ui.Text(func() string {
+						switch response.Get() {
+						case friendCozy:
+							return "再摸一下嘛～"
+						case friendWinkLeft, friendWinkRight:
+							return "好痒呀！"
+						case friendSurprised:
+							return "咦？怎么啦？"
+						case friendLaugh:
+							return "咔嚓，合个影！"
+						}
 						return [...]string{"今天也要开心呀！", "一起看晚霞吧！", "今晚有颗星给你！"}[selected.Get()]
 					}).Style(
 						s.FontSize(13), s.FontWeight(600), s.TextColor(myColor), s.NoWrap(true),
@@ -204,7 +261,7 @@ var paperBend = ui.MustParsePath("M-38 -15 L0 -5 L-20 3Z")
 var glint = ui.MustParsePath("M0 -11 Q1 -1 9 0 Q1 1 0 11 Q-1 1 -9 0 Q-1 -1 0 -11Z")
 var puff = ui.MustParsePath("M0 0 Q-2 -10 15 -10 C19 -34 49 -31 54 -14 Q72 -19 75 -6 Q88 -7 90 0Z")
 
-func drawLake(p *ui.Painter, w float32, dark bool, t, gx, gy, tilt, jump float32) {
+func drawLake(p *ui.Painter, w float32, dark bool, t, gx, gy, tilt, jump float32, face friendFace) {
 	c := lakeMix(t)
 	glass := mixColor(c.haze, s.Hex("#ffffff"), .54)
 	if dark {
@@ -271,7 +328,7 @@ func drawLake(p *ui.Painter, w float32, dark bool, t, gx, gy, tilt, jump float32
 	}
 	p.FillGradient(r, ui.LinearGradient{From: glass, To: s.RGBA(glass.R, glass.G, glass.B, 0), Angle: 90, Start: .16, End: .56}, 0)
 	cx := w*.765 + gx*5
-	p.Transform(ui.Translation(cx-150, 5-9*jump-2*tilt), func() { drawLogoFriend(p, c, gx, gy, tilt, jump) })
+	p.Transform(ui.Translation(cx-150, 5-9*jump-2*tilt), func() { drawLogoFriend(p, c, gx, gy, tilt, jump, face) })
 	for i := 0; i < 35; i++ {
 		px := w*(.48+float32((i*37)%53)/100) - gx*12
 		py := float32(244 + (i*i*7+i*13)%22)

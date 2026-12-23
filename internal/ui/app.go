@@ -253,7 +253,6 @@ type App struct {
 	progressLabelSig *myui.Signal[string]
 	updateSig        *myui.Signal[uint64]
 	railRevealSig    *myui.Signal[int]
-	reducedMotionSig *myui.Signal[bool]
 	lastPillY        float32
 	hasLastPillY     bool
 	postUI           func(func())
@@ -740,7 +739,6 @@ func (a *App) ensureSignals() {
 		a.progressLabelSig = myui.NewSignal(plabel)
 		a.updateSig = myui.NewSignal(uint64(0))
 		a.railRevealSig = myui.NewSignal(a.railRevealTool)
-		a.reducedMotionSig = myui.NewSignal(a.Settings.UIReducedMotion)
 	})
 }
 
@@ -833,7 +831,6 @@ func (a *App) scrollState(key string) *myui.ScrollState {
 func (a *App) Sync() {
 	a.ensureSignals()
 	a.applyPendingSettings()
-	motionReduced = a.Settings.UIReducedMotion
 
 	a.pickerMu.Lock()
 	pending := a.pendingDone
@@ -871,9 +868,6 @@ func (a *App) Sync() {
 	}
 	if a.fileFilter != a.fileFilterSig.Peek() {
 		a.fileFilterSig.Set(a.fileFilter)
-	}
-	if a.Settings.UIReducedMotion != a.reducedMotionSig.Peek() {
-		a.reducedMotionSig.Set(a.Settings.UIReducedMotion)
 	}
 	if s := a.StatusLine(); s != a.statusSig.Peek() {
 		a.statusSig.Set(s)
@@ -930,23 +924,6 @@ func (a *App) View() {
 	// installed, so signal writes stay out of the build's reactive owner.
 	c.Post(a.drainPosted)
 	c.SetThemes(brandTheme(false), brandTheme(true))
-	// Let the engine's own transitions (hover states, scroll glides, Enter/Exit)
-	// follow the app's 减弱动效 switch and the desktop's reduced-motion preference.
-	// Without this, engine-level motion only followed the desktop and the app's
-	// setting had to be re-implemented at every call site.
-	applyMotionSetting := func(reduced bool) {
-		if reduced {
-			c.SetMotion(myui.MotionReduced)
-		} else {
-			c.SetMotion(myui.MotionSystem)
-		}
-	}
-	applyMotionSetting(a.Settings.UIReducedMotion)
-	myui.Watch(func() bool { return a.reducedMotionSig.Get() }, func(reduced, previous bool) {
-		if reduced != previous {
-			applyMotionSetting(reduced)
-		}
-	})
 	myui.Shortcut(myui.Cmd, myui.KeyK, func() {
 		if !a.ShowHome {
 			a.ShowHome = true
@@ -965,7 +942,6 @@ func (a *App) View() {
 	myui.DynamicOn(func() bool { return c.Theme().Dark }, func(dark bool) {
 		// Set the frame theme before building child styles.
 		a.darkMode.Store(dark)
-		motionReduced = a.Settings.UIReducedMotion
 		st := newStyle(dark)
 
 		myui.Column().Style(
@@ -987,18 +963,7 @@ func (a *App) View() {
 				}
 				return railWidth
 			}
-			var railWidthFn func() float32
-			if a.Settings.UIReducedMotion {
-				railWidthFn = railTargetFn
-			} else {
-				railWidthAnim := myui.AnimateTo(railTargetFn, railWidthSpring)
-				railWidthFn = func() float32 {
-					if a.reducedMotionSig.Get() {
-						return railTargetFn()
-					}
-					return railWidthAnim.Get()
-				}
-			}
+			railWidthFn := myui.AnimateTo(railTargetFn, railWidthSpring).Get
 			root.Children(func() {
 				a.rail(st, railWidthFn)
 				pageBox := myui.Row().Style(
@@ -1009,9 +974,14 @@ func (a *App) View() {
 				pageBox.Children(func() {
 					// 在切换工具时保留队列的高度动画，连续切页从当前高度接续。
 					queueHeight := a.queueHeightBinding()
-					myui.DynamicOn(func() string { return a.pageKeyOf(a.showSettingsSig.Get(), a.showHomeSig.Get(), a.activeSig.Get()) }, func(curKey string) {
-						showSettings, showHome, activeIdx := a.showSettingsSig.Peek(), a.showHomeSig.Peek(), a.activeSig.Peek()
-						enterAttr := a.nextPageEnterAttr(curKey, showSettings, showHome, activeIdx)
+					// 工具共用工作区，切换时保留参数卡的边框、阴影和裁剪区域。
+					myui.DynamicOn(func() string {
+						return pageKind(a.showSettingsSig.Get(), a.showHomeSig.Get())
+					}, func(curKey string) {
+						enterAttr := mygostyle.Attr{}
+						if curKey != "workbench" {
+							enterAttr = a.nextPageEnterAttr(curKey, a.activeSig.Peek())
+						}
 						page := myui.Row().Style(
 							mygostyle.Width(mygostyle.Fill),
 							mygostyle.Height(mygostyle.Fill),
@@ -1021,20 +991,20 @@ func (a *App) View() {
 							enterAttr,
 						).Key(curKey)
 						page.Children(func() {
-							if showSettings {
+							if curKey == "page-settings" {
 								a.settingsPage(st)
 								return
 							}
-							if showHome {
+							if curKey == "page-home" {
 								a.homePage(st)
 								return
 							}
-							tool := a.ActiveTool()
-							if tool == nil {
-								return
-							}
-							a.inputCardWithQueue(st, queueHeight)
-							a.settingsCard(st, tool)
+							myui.DynamicOn(a.activeSig.Get, func(_ int) {
+								if a.ActiveTool() != nil {
+									a.inputCardWithQueue(st, queueHeight)
+								}
+							})
+							a.settingsCard(st)
 						})
 					})
 				})
@@ -1043,20 +1013,14 @@ func (a *App) View() {
 	})
 }
 
-// pageKey names what the content area is showing. Changing it is what makes the
-// page hand over with an animation instead of swapping in place.
-func (a *App) pageKey() string {
-	return a.pageKeyOf(a.ShowSettings, a.ShowHome, a.Active)
-}
-
-func (a *App) pageKeyOf(showSettings, showHome bool, active int) string {
+func pageKind(showSettings, showHome bool) string {
 	if showSettings {
 		return "page-settings"
 	}
 	if showHome {
 		return "page-home"
 	}
-	return fmt.Sprintf("page-tool-%d", active)
+	return "workbench"
 }
 
 var pageSwapCurve = myui.Animation{
@@ -1071,11 +1035,11 @@ var pageSwap = myui.Transition{
 	Shadow:    true,
 }
 
-func (a *App) nextPageEnterAttr(curKey string, showSettings, showHome bool, active int) mygostyle.Attr {
+func (a *App) nextPageEnterAttr(curKey string, active int) mygostyle.Attr {
 	if curKey != a.lastPageKey || a.lastPageKey == "" {
 		a.pageEnter = a.computePageEnter(curKey, active)
 		a.lastPageKey = curKey
-		if !showHome && !showSettings {
+		if curKey != "page-home" && curKey != "page-settings" {
 			a.lastPagePos = a.railToolOrdinal(active)
 		}
 	}
@@ -1084,7 +1048,7 @@ func (a *App) nextPageEnterAttr(curKey string, showSettings, showHome bool, acti
 
 func (a *App) computePageEnter(curKey string, active int) mygostyle.Attr {
 	a.pageEnterY = 0
-	if a.lastPageKey == "" || a.Settings.UIReducedMotion {
+	if a.lastPageKey == "" || motionReduced() {
 		return mygostyle.Attr{}
 	}
 	if curKey == "page-home" || a.lastPageKey == "page-home" {
@@ -1385,27 +1349,8 @@ func (a *App) railList(st style, labelAlphaFn func() float32) {
 			}
 			return 0
 		}
-		var pillTopFn func() float32
-		var pillAlphaFn func() float32
-		if a.Settings.UIReducedMotion {
-			pillTopFn = pillTargetY
-			pillAlphaFn = pillTargetAlpha
-		} else {
-			pillY := myui.AnimateTo(pillTargetY, railPillCurve)
-			pillAlpha := myui.AnimateTo(pillTargetAlpha, shellCurve)
-			pillTopFn = func() float32 {
-				if a.reducedMotionSig.Get() {
-					return pillTargetY()
-				}
-				return pillY.Get()
-			}
-			pillAlphaFn = func() float32 {
-				if a.reducedMotionSig.Get() {
-					return pillTargetAlpha()
-				}
-				return pillAlpha.Get()
-			}
-		}
+		pillTopFn := myui.AnimateTo(pillTargetY, railPillCurve).Get
+		pillAlphaFn := myui.AnimateTo(pillTargetAlpha, shellCurve).Get
 		myui.Row().Style(
 			mygostyle.Width(mygostyle.Fill),
 			mygostyle.Height(railRowHeight),
@@ -1481,7 +1426,7 @@ func (a *App) railGroupHeader(st style, key string, labelAlphaFn func() float32)
 				icon = icons.ChevronRight()
 			}
 			chev := icons.View(icon).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.TextColor(st.TextDim))
-			if !motionReduced {
+			if !motionReduced() {
 				chev.ContentTransition(fadeMotion)
 			}
 		})
@@ -1703,13 +1648,6 @@ func (a *App) railFooterItem(st style, key string, icon *icons.Glyph, text strin
 	var highlightFn func() float32
 	if activeFn == nil {
 		highlightFn = func() float32 { return 0 }
-	} else if a.Settings.UIReducedMotion {
-		highlightFn = func() float32 {
-			if activeFn() {
-				return 1
-			}
-			return 0
-		}
 	} else {
 		highlight := myui.AnimateTo(func() float32 {
 			if activeFn() {
@@ -1717,15 +1655,7 @@ func (a *App) railFooterItem(st style, key string, icon *icons.Glyph, text strin
 			}
 			return 0
 		}, shellCurve)
-		highlightFn = func() float32 {
-			if a.reducedMotionSig.Get() {
-				if activeFn() {
-					return 1
-				}
-				return 0
-			}
-			return highlight.Get()
-		}
+		highlightFn = highlight.Get
 	}
 
 	item := myui.ButtonBase().Key(key).Style(
@@ -2032,9 +1962,6 @@ func (a *App) queueHeightBinding() func() float32 {
 	}
 	height := myui.AnimateTo(target, myui.Animation{Duration: 220 * time.Millisecond, Ease: myui.EaseInOut})
 	return func() float32 {
-		if a.reducedMotionSig.Get() {
-			return target()
-		}
 		return min(height.Get(), max(144, size.Get().Height-260))
 	}
 }
@@ -2238,7 +2165,18 @@ func (a *App) dropArea(st style) {
 	})
 }
 
-func (a *App) settingsCard(st style, tool Tool) {
+// 先保留旧内容作为底色，再让新内容覆盖它，避免两个半透明面板同时露出白底。
+const panelSwapDuration = 150 * time.Millisecond
+
+var panelSwap = myui.Transition{
+	Animation:    myui.Animation{Duration: panelSwapDuration, Ease: myui.EaseInOut},
+	Opacity:      true,
+	ExitDelay:    panelSwapDuration / 2,
+	ExitDuration: panelSwapDuration / 2,
+	ExitEase:     myui.EaseIn,
+}
+
+func (a *App) settingsCard(st style) {
 	c := myui.Current()
 	sizeReader := c.Size()
 	panelPadFn := func() float32 {
@@ -2269,6 +2207,24 @@ func (a *App) settingsCard(st style, tool Tool) {
 		mygostyle.Shadow(mygostyle.BoxShadow{X: 0, Y: 2, Blur: 12, Spread: 0, Color: mygostyle.RGBA(0, 0, 0, 0.04)}),
 		mygostyle.Overflow(mygostyle.Clip),
 	).Label("参数卡")
+	card.Children(func() {
+		myui.DynamicOn(a.activeSig.Get, func(active int) {
+			tool := a.ActiveTool()
+			if tool == nil {
+				return
+			}
+			a.nextPageEnterAttr(tool.ID(), active)
+			content := myui.Column().Style(
+				mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill),
+				mygostyle.Background(st.Card),
+				motionAttr(mygostyle.Of(myui.Animate(&panelSwap), mygostyle.Enter(mygostyle.Opacity(0)), mygostyle.Exit(mygostyle.Opacity(0)))),
+			)
+			a.settingsContent(st, tool, content, headerPadAttr, bodyPadAttr)
+		})
+	})
+}
+
+func (a *App) settingsContent(st style, tool Tool, card myui.Element, headerPadAttr, bodyPadAttr mygostyle.Attr) {
 	myui.Shortcut(myui.Cmd, myui.KeyEnter, func() {
 		if a.IsRunning() || a.IsImporting() {
 			return
@@ -2379,7 +2335,14 @@ func (a *App) settingsCard(st style, tool Tool) {
 	presetBarOpen := myui.NewSignal(false)
 	card.Children(func() {
 		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.MinHeight(52), headerPadAttr, mygostyle.Gap(8), mygostyle.Align(mygostyle.Center)).Children(func() {
-			myui.Row().Style(mygostyle.Width(28), mygostyle.Height(28), mygostyle.Radius(st.RadiusPill), mygostyle.NoShrink(true), mygostyle.Justify(mygostyle.Center), mygostyle.Align(mygostyle.Center), mygostyle.Background(featureTintPlate(a.Active, st))).Children(func() {
+			// 只让图标提示切换方向，文字和控件始终对齐像素。
+			slide := mygostyle.Attr{}
+			if a.pageEnterY != 0 && !motionReduced() {
+				offset := myui.NewAnimated(a.pageEnterY, pageSwapCurve)
+				offset.Set(0)
+				slide = myui.LivePose(myui.AnimatedPose{Y: offset})
+			}
+			myui.Row().Style(mygostyle.Width(28), mygostyle.Height(28), mygostyle.Radius(st.RadiusPill), mygostyle.NoShrink(true), mygostyle.Justify(mygostyle.Center), mygostyle.Align(mygostyle.Center), mygostyle.Background(featureTintPlate(a.Active, st)), slide).Children(func() {
 				if icon := tool.Icon(); icon != nil {
 					icons.View(icon).Style(mygostyle.Width(15), mygostyle.Height(15), mygostyle.TextColor(featureTint(a.Active, st)))
 				}
@@ -2404,17 +2367,10 @@ func (a *App) settingsCard(st style, tool Tool) {
 		})
 		myui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(1), mygostyle.Background(st.DividerTop))
 		a.toolState.renderPresetBar(a, st, tool, presetBarOpen)
-		// 只移动参数内容。外框、滚动条和底部操作始终停在原位。
-		slide := mygostyle.Attr{}
-		if a.pageEnterY != 0 && !a.Settings.UIReducedMotion {
-			offset := myui.NewAnimated(a.pageEnterY, pageSwapCurve)
-			offset.Set(0)
-			slide = myui.LivePose(func() mygostyle.Transform { return mygostyle.Transform{Y: offset.Get()} })
-		}
 		myui.ScrollView().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Grow(1), mygostyle.MinHeight(0)).
 			TrackScroll(a.scrollState("panel-" + tool.ID())).
 			Key(fmt.Sprintf("panel-%d", a.Active)).Children(func() {
-			myui.Column().Style(mygostyle.Width(mygostyle.Fill), bodyPadAttr, mygostyle.Gap(12), slide).Label("参数内容").Children(func() {
+			myui.Column().Style(mygostyle.Width(mygostyle.Fill), bodyPadAttr, mygostyle.Gap(12)).Label("参数内容").Children(func() {
 				scope := &controlScope{onChange: func() {
 					if h, ok := tool.(historyTool); ok {
 						h.RecordHistory()

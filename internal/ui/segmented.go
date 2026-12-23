@@ -55,13 +55,8 @@ func segmentedSwitchSized(selected *int, options []string, onSelect func(int), c
 	}, segmentSlide)
 
 	myui.Effect(func() {
-		v := selSig.Get()
-		target := float32(max(0, v))
-		if motionReduced {
-			posAnim.Jump(target)
-		} else {
-			posAnim.Get()
-		}
+		selSig.Get()
+		posAnim.Get()
 		if trackEl.Valid() {
 			trackEl.Repaint()
 		}
@@ -89,10 +84,7 @@ func segmentedSwitchSized(selected *int, options []string, onSelect func(int), c
 		if pill <= 0 {
 			return
 		}
-		cur := float32(selSig.Peek())
-		if !motionReduced {
-			cur = posAnim.Peek()
-		}
+		cur := posAnim.Peek()
 		x := r.X + pad + cur*pill
 		pillRect := myui.Rect{X: x, Y: r.Y + pad, W: pill, H: r.H - pad*2}
 		p.Shadow(pillRect, st.RadiusPill, 0, 1, 3, 0, s.RGBA(0, 0, 0, 0.08))

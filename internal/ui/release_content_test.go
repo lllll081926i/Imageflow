@@ -62,8 +62,7 @@ func TestReleaseImportRemoveAndKeyboard(t *testing.T) {
 	app := newTestApp(t)
 	defer app.CancelStudioWork()
 	paths := seedInputs(t, app, 2)
-	app.Settings.UIReducedMotion = true
-	tester := myui.NewTester(app.View, 1440, 900)
+	tester := myui.NewTesterWith(app.View, 1440, 900, myui.TesterOptions{ReduceMotion: true})
 	if err := tester.Click("预览 " + app.Session.Snapshot()[0].Name); err != nil {
 		t.Fatal(err)
 	}

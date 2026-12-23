@@ -220,14 +220,7 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 	// animated value belongs to this mounted stage; a rebuild starts from the
 	// current target.
 	zoomAnim := myui.NewAnimated(float32(v.zoom), previewZoomSpring)
-	setZoom := func(z float32) {
-		if a.Settings.UIReducedMotion {
-			zoomAnim.Jump(z)
-			v.viewZoom = float64(z)
-		} else {
-			zoomAnim.Set(z)
-		}
-	}
+	setZoom := zoomAnim.Set
 	v.zoomAnim = zoomAnim
 	v.viewZoom = v.zoom
 	viewRev := myui.NewSignal(0)

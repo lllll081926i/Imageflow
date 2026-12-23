@@ -55,8 +55,7 @@ func TestPressPoseAnimates(t *testing.T) {
 // feedback too: the button is built neutral and asks for no frames.
 func TestPressPoseIsAbsentWithReducedMotion(t *testing.T) {
 	a := newTestApp(t)
-	a.Settings.UIReducedMotion = true
-	tt := myui.NewTester(a.View, 1440, 900)
+	tt := myui.NewTesterWith(a.View, 1440, 900, myui.TesterOptions{ReduceMotion: true})
 	tt.Frame()
 
 	info, ok := tt.AccessNamed("选择输出位置")

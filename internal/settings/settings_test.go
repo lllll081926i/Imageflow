@@ -1,10 +1,33 @@
 package settings
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestLegacyMotionSettingIsIgnored(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	t.Setenv("IMAGEFLOW_SETTINGS_FILE", path)
+	if err := os.WriteFile(path, []byte(`{"output_prefix":"IMG","ui_reduced_motion":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Load()
+	if cfg.OutputPrefix != "IMG" {
+		t.Fatal("读取旧配置丢失输出前缀")
+	}
+	if err := Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("ui_reduced_motion")) {
+		t.Fatal("仍在保存废弃的动效配置")
+	}
+}
 
 func TestLoadReturnsDefaultsWhenMissing(t *testing.T) {
 	dir := t.TempDir()

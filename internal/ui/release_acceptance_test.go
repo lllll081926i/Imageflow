@@ -30,8 +30,7 @@ func acceptanceTypeSearch(t *testing.T, tester *myui.Tester, query string) {
 func TestReleaseSearchAndNavigateEveryTool(t *testing.T) {
 	app := newTestApp(t)
 	app.ShowHome = true
-	app.Settings.UIReducedMotion = true
-	tester := myui.NewTester(app.View, 1440, 900)
+	tester := myui.NewTesterWith(app.View, 1440, 900, myui.TesterOptions{ReduceMotion: true})
 	for _, tool := range app.Tools {
 		if err := tester.Click("首页"); err != nil {
 			t.Fatal(err)
@@ -70,9 +69,8 @@ func TestReleaseResponsivePages(t *testing.T) {
 		for _, dark := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%dx%d-dark-%t", size.width, size.height, dark), func(t *testing.T) {
 				app := newTestApp(t)
-				app.Settings.UIReducedMotion = true
 				defer app.CancelStudioWork()
-				tester := myui.NewTester(app.View, float32(size.width), float32(size.height))
+				tester := myui.NewTesterWith(app.View, float32(size.width), float32(size.height), myui.TesterOptions{ReduceMotion: true})
 				tester.SetDark(dark)
 				for index, tool := range app.Tools {
 					app.Active = index

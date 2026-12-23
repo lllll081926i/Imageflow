@@ -33,7 +33,6 @@ type Settings struct {
 	OpenOutputOnComplete    bool             `json:"open_output_folder_on_complete"`
 	RememberWindowState     bool             `json:"remember_window_state"`
 	UITransparency          bool             `json:"ui_transparency"`
-	UIReducedMotion         bool             `json:"ui_reduced_motion"`
 	BackgroundRunning       bool             `json:"background_running"`
 	AIEnginePath            string           `json:"ai_engine_path"`
 	AIModelsDir             string           `json:"ai_models_dir"`

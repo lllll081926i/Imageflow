@@ -53,10 +53,6 @@ func TestSegmentedPillTravels(t *testing.T) {
 // TestSegmentedReducedMotionLandsAtOnce pins the reduced-motion path: with the
 // setting on, the pill is at its new place in the frame that changed it.
 func TestSegmentedReducedMotionLandsAtOnce(t *testing.T) {
-	old := motionReduced
-	motionReduced = true
-	t.Cleanup(func() { motionReduced = old })
-
 	selected := 0
 	scope := &controlScope{}
 	view := func() {
@@ -65,7 +61,7 @@ func TestSegmentedReducedMotionLandsAtOnce(t *testing.T) {
 			segmented(&selected, []string{"甲", "乙"})
 		})
 	}
-	tt := myui.NewTester(view, 400, 160)
+	tt := myui.NewTesterWith(view, 400, 160, myui.TesterOptions{ReduceMotion: true})
 	tt.Frame()
 	selected = 1
 	scope.syncAll()

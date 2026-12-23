@@ -48,11 +48,10 @@ func TestUpscaleHidesManualInstallationControls(t *testing.T) {
 
 func TestActiveStudioGroupCanFoldAndReopen(t *testing.T) {
 	app := newTestApp(t)
-	app.Settings.UIReducedMotion = true
 	app.openTool(app.toolIndex(ToolGrade))
 	app.toggleGroup(GroupCore)
 	app.toggleGroup(GroupCreator)
-	tester := myui.NewTester(app.View, 1440, 900)
+	tester := myui.NewTesterWith(app.View, 1440, 900, myui.TesterOptions{ReduceMotion: true})
 	if err := tester.Click("专业图像"); err != nil {
 		t.Fatal(err)
 	}
@@ -105,8 +104,7 @@ func TestHomeCardsAreLarger(t *testing.T) {
 
 func TestRailWheelNavigationWithoutScrollbar(t *testing.T) {
 	app := newTestApp(t)
-	app.Settings.UIReducedMotion = true
-	tester := myui.NewTester(app.View, 1440, 900)
+	tester := myui.NewTesterWith(app.View, 1440, 900, myui.TesterOptions{ReduceMotion: true})
 	for attempt := 0; attempt < 40; attempt++ {
 		button, found := tester.AccessByRole(myui.RoleButton, "转 PDF")
 		if found && !button.Offscreen && button.Bounds.Y > 20 && button.Bounds.Y+button.Bounds.H < 720 {

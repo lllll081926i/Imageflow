@@ -20,13 +20,104 @@ var (
 	glimmer   = ui.MustParsePath("M0 -14 Q2 -2 12 0 Q2 2 0 14 Q-2 2 -12 0 Q-2 -2 0 -14Z")
 )
 
-func drawLogoFriend(p *ui.Painter, c lakePalette, gx, gy, tilt, jump float32) {
+type friendMood int
+
+const (
+	friendIdle friendMood = iota
+	friendHappy
+	friendCozy
+	friendWinkLeft
+	friendWinkRight
+	friendSurprised
+	friendLaugh
+)
+
+// 使用插画的 260 高度坐标系。左右以观看者视角为准。
+func friendHit(r ui.Rect, px, py, gaze, jump, tilt float32) friendMood {
+	if r.H <= 0 || px < 0 || px >= r.W || py < 0 || py >= r.H {
+		return friendIdle
+	}
+	x := (px-r.W*.765)*260/r.H - gaze*5
+	y := py*260/r.H - (5 - 9*jump - 2*tilt)
+	switch {
+	case x < -115 || x > 115 || y < 12:
+		return friendIdle
+	case y < 137:
+		return friendCozy
+	case y >= 198 && x >= -82 && x <= 82:
+		return friendLaugh
+	case y > 205 || x < -80 || x > 80:
+		return friendIdle
+	case x < -23:
+		return friendWinkLeft
+	case x > 23:
+		return friendWinkRight
+	default:
+		return friendSurprised
+	}
+}
+
+// 各部位共用一个进度，连点时从当前表情接续。
+type friendFace struct {
+	left, right, curve, grin, round, blush float32
+}
+
+var friendFaces = [...]friendFace{
+	friendIdle:      {},
+	friendHappy:     {left: 1, right: 1, curve: -10, grin: .55, blush: .5},
+	friendCozy:      {left: 1, right: 1, curve: 8, blush: 1},
+	friendWinkLeft:  {left: 1, curve: -11, grin: .65, blush: .7},
+	friendWinkRight: {right: 1, curve: -11, grin: .65, blush: .7},
+	friendSurprised: {round: 1, blush: .35},
+	friendLaugh:     {left: 1, right: 1, curve: -14, grin: 1, blush: 1},
+}
+
+func (f friendFace) toward(to friendFace, t float32) friendFace {
+	mix := func(a, b float32) float32 { return a + (b-a)*t }
+	return friendFace{
+		left: mix(f.left, to.left), right: mix(f.right, to.right), curve: mix(f.curve, to.curve),
+		grin: mix(f.grin, to.grin), round: mix(f.round, to.round), blush: mix(f.blush, to.blush),
+	}
+}
+
+func (f friendFace) draw(p *ui.Painter, ink s.Color, gx, gy float32) {
+	black := s.RGB(0, 0, 0)
+	for i, closed := range [...]float32{f.left, f.right} {
+		side := float32(2*i - 1)
+		x, y := 150+side*42+gx*5, 164+gy*4
+		w := 10 + 3*f.blush
+		p.Fill(ui.Rect{X: 150 + side*55 - w + gx*2, Y: 177 + gy*2, W: 2 * w, H: 8 + 2*f.blush},
+			mixColor(s.Hex("#ffc4cb"), s.Hex("#ff929f"), f.blush), 5)
+		// 眼睛先眯成细线，再弯成弧线。惊讶时变圆，保留纯黑瞳色。
+		bend := max(float32(0), closed*2-1)
+		if bend == 0 {
+			h := 4 + (20-5*f.round)*(1-2*closed)
+			w := 14 + (6*f.round-1)*(1-2*closed)
+			p.Fill(ui.Rect{X: x - w/2, Y: y - h/2, W: w, H: h}, black, min(w, h)/2)
+		} else {
+			var eye ui.Path
+			eye.MoveTo(x-7, y).QuadTo(x, y+f.curve*bend, x+7, y)
+			p.StrokePath(&eye, 4, black)
+		}
+	}
+	x, y := 150+gx*3, 179+gy*2-3*f.grin
+	w := 7 + 4*f.grin - 2*f.round
+	open := 14*f.grin + 15*f.round
+	var mouth ui.Path
+	mouth.MoveTo(x-w, y).QuadTo(x, y+7-open, x+w, y)
+	if open > 0 {
+		mouth.QuadTo(x, y+7+open*.75, x-w, y).Close()
+		p.FillPath(&mouth, s.Hex("#ff9aa6"))
+	}
+	p.StrokePath(&mouth, 2.5, ink)
+}
+
+func drawLogoFriend(p *ui.Painter, c lakePalette, gx, gy, tilt, jump float32, face friendFace) {
 	ink := s.Hex("#43578e")
 	white := s.Hex("#fcfdff")
 	blue := s.Hex("#779df4")
 	shadow := s.Hex("#c9d3f4")
 	skin := s.Hex("#fff0ec")
-	eyes := s.RGB(0, 0, 0)
 	paint := func(path *ui.Path, fill s.Color) { p.FillPath(path, fill); p.StrokePath(path, 4, ink) }
 	mirrored := func(fn func()) {
 		fn()
@@ -55,21 +146,7 @@ func drawLogoFriend(p *ui.Painter, c lakePalette, gx, gy, tilt, jump float32) {
 				p.Border(pin, s.Hex("#5373c3"), 1.4, 4)
 			})
 		}
-		for _, side := range []float32{-1, 1} {
-			x, y := 150+side*42+gx*5, 164+gy*4
-			p.Fill(ui.Rect{X: 150 + side*55 - 10 + gx*2, Y: 177 + gy*2, W: 20, H: 8}, s.Hex("#ffc4cb"), 4)
-			h := max(float32(2), 24*(1-1.06*jump))
-			if h > 5 {
-				p.Fill(ui.Rect{X: x - 6.5, Y: y - h/2, W: 13, H: h}, eyes, 6.5)
-			} else {
-				var smile ui.Path
-				smile.MoveTo(x-8, y).QuadTo(x, y-9, x+8, y)
-				p.StrokePath(&smile, 4, eyes)
-			}
-		}
-		var mouth ui.Path
-		mouth.MoveTo(143+gx*3, 179+gy*2-3*jump).QuadTo(150+gx*3, 186+gy*2+2*jump, 157+gx*3, 179+gy*2-3*jump)
-		p.StrokePath(&mouth, 2.5, ink)
+		face.draw(p, ink, gx, gy)
 	})
 	p.Transform(ui.Rotation(-7+7*jump+tilt*3).Around(150, 224).Then(ui.Translation(0, -5*tilt-4*jump)), func() {
 		photo := ui.Rect{X: 79, Y: 196, W: 142, H: 103}

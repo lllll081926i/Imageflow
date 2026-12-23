@@ -1,12 +1,95 @@
 package ui
 
 import (
+	"image"
 	"testing"
 	"time"
 
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lllll081926i/imageflow-go/internal/engine"
 )
+
+// 分别检查空队列下右栏的标题、参数、底部操作，防止其中任何一块直接跳到终帧。
+func TestParameterCardHandover(t *testing.T) {
+	for _, dark := range []bool{false, true} {
+		a := newTestApp(t)
+		defer a.CancelStudioWork()
+		a.openTool(a.toolIndex(ToolConvert))
+		tt := myui.NewTesterWith(a.View, 1440, 848, myui.TesterOptions{Dark: dark})
+		tt.Advance(time.Second)
+		card, ok := tt.Find("参数卡")
+		if !ok {
+			t.Fatal("缺少参数卡")
+		}
+		before := tt.Image()
+		if err := tt.Click("尺寸调整"); err != nil {
+			t.Fatal(err)
+		}
+		frames := make([]*image.RGBA, 15)
+		for i := range frames {
+			if r, ok := tt.Find("参数卡"); !ok || r != card {
+				t.Fatalf("第 %d 帧参数卡跳动 %v -> %v", i, card, r)
+			}
+			frames[i] = tt.Image()
+			tt.Frame()
+		}
+		tt.Advance(time.Second)
+		after := tt.Image()
+		x, y := int(card.X), int(card.Y)
+		right, bottom := x+int(card.W), y+int(card.H)
+		for _, area := range []image.Rectangle{
+			image.Rect(x, y, right, y+53),
+			image.Rect(x, y+53, right, bottom-74),
+			image.Rect(x, bottom-74, right, bottom),
+		} {
+			total := frameDifference(before, after, area)
+			if total == 0 {
+				t.Fatalf("区域 %v 没有切换工具", area)
+			}
+			prev := before
+			for i, frame := range frames {
+				step := frameDifference(prev, frame, area)
+				if step*3 > total || i == 0 && step*10 > total {
+					t.Fatalf("区域 %v 第 %d 帧突变 %d/%d", area, i, step, total)
+				}
+				prev = frame
+			}
+			if frameDifference(prev, after, area) != 0 {
+				t.Fatalf("区域 %v 过渡结束后仍有变化", area)
+			}
+		}
+		// 在上一次过渡尚未结束时反复点击，共用的预设按钮应始终清晰。
+		preset, ok := tt.Find("参数预设")
+		if !ok {
+			t.Fatal("缺少参数预设按钮")
+		}
+		button := image.Rect(int(preset.X), int(preset.Y), int(preset.X+preset.W), int(preset.Y+preset.H))
+		for i := range 8 {
+			if err := tt.Click([]string{"格式转换", "尺寸调整"}[i%2]); err != nil {
+				t.Fatal(err)
+			}
+			tt.Frame()
+			if frameDifference(tt.Image(), after, button) > button.Dx()*button.Dy()*3 {
+				t.Fatalf("快速切换时第 %d 次点击后预设按钮闪动", i+1)
+			}
+		}
+		tt.Advance(time.Second)
+		if frameDifference(tt.Image(), after, image.Rect(x, y, right, bottom)) != 0 {
+			t.Fatal("连续切换后参数卡仍有旧内容")
+		}
+	}
+}
+
+func frameDifference(a, b *image.RGBA, r image.Rectangle) int {
+	diff := 0
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			u, v := a.RGBAAt(x, y), b.RGBAAt(x, y)
+			diff += int(max(u.R, v.R)-min(u.R, v.R)) + int(max(u.G, v.G)-min(u.G, v.G)) + int(max(u.B, v.B)-min(u.B, v.B))
+		}
+	}
+	return diff
+}
 
 func TestToolSwitchKeepsWorkspaceStable(t *testing.T) {
 	for _, dark := range []bool{false, true} {
@@ -159,11 +242,10 @@ func TestWatermarkPreviewScale(t *testing.T) {
 func TestWorkspaceMotionInterrupted(t *testing.T) {
 	for _, reduced := range []bool{true, false} {
 		a := newTestApp(t)
-		a.Settings.UIReducedMotion = reduced
 		paths := seedInputs(t, a, 4)
 		waitForPreview(t, a, paths[0])
 		a.openTool(a.toolIndex(ToolConvert))
-		tt := myui.NewTester(a.View, 960, 620)
+		tt := myui.NewTesterWith(a.View, 960, 620, myui.TesterOptions{ReduceMotion: reduced})
 		tt.Frame()
 		for _, id := range []string{ToolCrop, ToolGrid, ToolCompare, ToolStitch, ToolFilter, ToolConvert} {
 			a.openTool(a.toolIndex(id))
@@ -174,7 +256,7 @@ func TestWorkspaceMotionInterrupted(t *testing.T) {
 				}
 			}
 			if reduced && a.pageEnterY != 0 {
-				t.Fatal("减弱动效时参数仍在滑动")
+				t.Fatal("系统要求减少动态效果时图标仍在滑动")
 			}
 			tt.Advance(40 * time.Millisecond)
 		}

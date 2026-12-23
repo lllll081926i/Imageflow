@@ -65,8 +65,7 @@ func TestRailCollapseKeepsCardsInStep(t *testing.T) {
 // shell slower, not instant.
 func TestReducedMotionSettlesAtOnce(t *testing.T) {
 	a := newTestApp(t)
-	a.Settings.UIReducedMotion = true
-	tt := myui.NewTester(a.View, 1440, 900)
+	tt := myui.NewTesterWith(a.View, 1440, 900, myui.TesterOptions{ReduceMotion: true})
 	tt.Frame()
 
 	open, ok := tt.AccessNamed("工具卡")

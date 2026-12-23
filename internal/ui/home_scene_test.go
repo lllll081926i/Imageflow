@@ -1,20 +1,79 @@
 package ui
 
 import (
+	"image"
 	"testing"
 	"time"
 
 	myui "github.com/egoist/mygo/ui"
 )
 
+func TestPostcardFaceResponses(t *testing.T) {
+	for _, reduced := range []bool{false, true} {
+		a := newTestApp(t)
+		defer a.CancelStudioWork()
+		a.ShowHome = true
+		height := float32(900)
+		if reduced {
+			height = 620
+		}
+		tt := myui.NewTesterWith(a.View, 1200, height, myui.TesterOptions{ReduceMotion: reduced})
+		r, ok := tt.Find("和看板娘打招呼")
+		if !ok {
+			t.Fatal("缺少首页插画")
+		}
+		cx, scale := r.X+r.W*.765, r.H/260
+		for _, hit := range []struct {
+			x, y  float32
+			reply string
+		}{
+			{0, 85, "再摸一下嘛～"},
+			{-48, 169, "好痒呀！"},
+			{48, 169, "好痒呀！"},
+			{0, 169, "咦？怎么啦？"},
+			{0, 227, "咔嚓，合个影！"},
+		} {
+			tt.ClickAt(myui.Point{X: cx + hit.x*scale, Y: r.Y + hit.y*scale})
+			tt.Advance(45 * time.Millisecond)
+			if !tt.HasText(hit.reply) {
+				t.Fatalf("点击 %v 未收到对应回应", hit)
+			}
+		}
+		tt.Advance(2 * time.Second)
+		if tt.HasText("咔嚓，合个影！") || tt.FrameRequested() {
+			t.Fatal("连续点击后没有恢复静止")
+		}
+		if err := tt.Focus("和看板娘打招呼"); err != nil {
+			t.Fatal(err)
+		}
+		// 在同一指针位置用键盘轮换，逐一比较脸部像素。
+		face := image.Rect(int(cx-65*scale), int(r.Y+145*scale), int(cx+65*scale), int(r.Y+194*scale))
+		seen := []*image.RGBA{tt.Image()}
+		for i := friendHappy; i <= friendLaugh; i++ {
+			tt.Key(0, myui.KeySpace)
+			tt.Advance(750 * time.Millisecond)
+			frame := tt.Image()
+			for j, prev := range seen {
+				if frameDifference(frame, prev, face) == 0 {
+					t.Fatalf("表情 %d 和 %d 相同", i, j)
+				}
+			}
+			seen = append(seen, frame)
+		}
+		tt.Advance(2 * time.Second)
+		if frameDifference(tt.Image(), seen[0], face) != 0 {
+			t.Fatal("最后一次回应结束后表情未复位")
+		}
+	}
+}
+
 func TestHomePostcardInteraction(t *testing.T) {
 	for _, reduced := range []bool{false, true} {
 		a := newTestApp(t)
 		a.ShowHome = true
-		a.Settings.UIReducedMotion = reduced
 		a.Sync()
 		clock := time.Date(2026, 6, 2, 16, 59, 55, 0, time.FixedZone("本地", 8*3600))
-		tt := myui.NewTester(func() { a.homePostcardAt(newStyle(false), func() time.Time { return clock }) }, 960, 620)
+		tt := myui.NewTesterWith(func() { a.homePostcardAt(newStyle(false), func() time.Time { return clock }) }, 960, 620, myui.TesterOptions{ReduceMotion: reduced})
 		tt.Frame()
 		r, ok := tt.Find("和看板娘打招呼")
 		if !ok || r.H < 180 {

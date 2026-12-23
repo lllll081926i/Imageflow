@@ -128,16 +128,13 @@ func TestScrollStateSurvivesPageSwitch(t *testing.T) {
 	}
 }
 
-// TestScrollStateSmoothAndReducedMotion pins both halves of the scroll motion:
-// with motion on, ScrollTo glides across frames; with the app's 减弱动效 on,
-// Context.SetMotion(MotionReduced) makes the same call land at once.
+// 滚动默认平滑推进。系统要求减少动态效果时，直接到达目标。
 func TestScrollStateSmoothAndReducedMotion(t *testing.T) {
 	run := func(reduced bool) (mid, final, target float32, frames int) {
 		a := newTestApp(t)
-		a.Settings.UIReducedMotion = reduced
 		a.ShowHome = true
 		a.Sync()
-		tt := myui.NewTester(a.View, 1440, 900)
+		tt := myui.NewTesterWith(a.View, 1440, 900, myui.TesterOptions{ReduceMotion: reduced})
 		tt.Frame()
 		state := a.scrollState("home")
 		target = state.MaxY() / 2

@@ -77,9 +77,12 @@ var (
 	// Inputs animate hover/focus colors and the focus shadow instead of snapping
 	// between two resolved styles on the same frame.
 	fieldFocusMotion = myui.Animate(&myui.Transition{Animation: controlCurve, Colors: true, Shadow: true})
-
-	motionReduced bool
 )
+
+// 动效只跟随当前窗口的系统偏好，不保存应用级开关。
+func motionReduced() bool {
+	return myui.Untrack(func() bool { return myui.Current().Preferences().ReduceMotion })
+}
 
 type syncerEntry struct {
 	id int
@@ -193,21 +196,21 @@ func onScopeChanged() func() {
 }
 
 func motionAttr(attr s.Attr) s.Attr {
-	if motionReduced {
+	if motionReduced() {
 		return s.Attr{}
 	}
 	return attr
 }
 
 func motionPressedScale(scale float32) s.Attr {
-	if motionReduced {
+	if motionReduced() {
 		return s.Attr{}
 	}
 	return s.Pressed(s.Scale(scale))
 }
 
 func hoverPoseAttr(y, scale float32) s.Attr {
-	if motionReduced {
+	if motionReduced() {
 		return s.Attr{}
 	}
 	return s.Of(
@@ -435,12 +438,7 @@ func sliderWithSignalOn(sig *myui.Signal[float64], value *float64, lo, hi, step 
 
 	myui.Effect(func() {
 		sig.Get()
-		if motionReduced {
-			hovered.Get()
-			pressed.Get()
-		} else {
-			emphasis.Get()
-		}
+		emphasis.Get()
 		if trackEl.Valid() {
 			trackEl.Repaint()
 		}
@@ -471,16 +469,9 @@ func sliderWithSignalOn(sig *myui.Signal[float64], value *float64, lo, hi, step 
 			p.Fill(myui.Rect{X: tx, Y: cy - h/2, W: trackW * frac, H: h}, st.Brand, h/2)
 		}
 		kx := tx + trackW*frac
-		emph := float32(0)
-		if motionReduced {
-			if hovered.Peek() || pressed.Peek() {
-				emph = 1
-			}
-		} else {
-			emph = emphasis.Peek()
-		}
+		emph := emphasis.Peek()
 		dk := knob
-		if !motionReduced {
+		if !p.ReduceMotion() {
 			dk = knob + 1.8*emph
 		}
 		if emph > 0 {
@@ -533,7 +524,7 @@ func sliderRowOn(text string, value *float64, lo, hi, step float64, format strin
 					}
 					return fmt.Sprintf(format, sig.Get())
 				}).Style(s.FontSize(11), s.FontWeight(600), s.TextColor(st.Text), s.NoWrap(true))
-				if !motionReduced {
+				if !motionReduced() {
 					valText.ContentTransition(numericMotion)
 				}
 			})
@@ -956,10 +947,6 @@ func warnAlert(text string) {
 }
 
 func loadingIcon(size float32, tint s.Color) {
-	if motionReduced {
-		icons.View(icons.LoaderCircle()).Style(s.Width(size), s.Height(size), s.TextColor(tint))
-		return
-	}
 	rot := myui.Loop(900*time.Millisecond, myui.Linear)
 	icons.View(icons.LoaderCircle()).Style(
 		s.Width(size),

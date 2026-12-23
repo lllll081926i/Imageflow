@@ -17,10 +17,9 @@ import (
 func TestQueuePartialRunAndNavigation(t *testing.T) {
 	a := newTestApp(t)
 	defer a.CancelStudioWork()
-	a.Settings.UIReducedMotion = true
 	inputs := seedInputs(t, a, 3)
 	waitForPreview(t, a, inputs[0])
-	tt := myui.NewTester(a.View, 960, 620)
+	tt := myui.NewTesterWith(a.View, 960, 620, myui.TesterOptions{ReduceMotion: true})
 	tt.Frame()
 	a.Start()
 	waitForRun(t, a)
@@ -54,10 +53,9 @@ func TestQueuePartialRunAndNavigation(t *testing.T) {
 func TestQueueLiveRetryAndFilter(t *testing.T) {
 	a := newTestApp(t)
 	defer a.CancelStudioWork()
-	a.Settings.UIReducedMotion = true
 	inputs := seedInputs(t, a, 2)
 	waitForPreview(t, a, inputs[0])
-	tt := myui.NewTester(a.View, 1440, 900)
+	tt := myui.NewTesterWith(a.View, 1440, 900, myui.TesterOptions{ReduceMotion: true})
 	tt.Frame()
 	if err := os.Rename(inputs[1], inputs[1]+".bak"); err != nil {
 		t.Fatal(err)
