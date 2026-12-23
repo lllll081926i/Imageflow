@@ -14,12 +14,11 @@
 | 系统 | 下载选择 |
 | --- | --- |
 | Windows | `imageflow-setup-版本号-架构.exe` 安装包；也可下载便携 ZIP，解压后运行 `ImageFlow.exe` |
-| macOS | 下载对应架构的 `.tar.gz`，解压后将 `ImageFlow.app` 放入“应用程序” |
 | Linux | 下载对应架构的 `.deb` 或 `.tar.gz`；压缩包中提供 `install.sh` |
 
 Windows x64 已内置 PNG 压缩引擎。其他平台使用 PNG 压缩前，需安装 [OxiPNG](https://github.com/oxipng/oxipng) 并将其加入 `PATH`。
 
-macOS 构建未经过 Apple 开发者签名和公证，系统可能要求在“隐私与安全性”中允许打开。各平台的实际构建和验证范围以发布说明为准。
+从 v3.3.3 起暂停 macOS 云端构建。Mac 用户仍可下载 [v3.3.2 的 Intel 或 Apple Silicon 版本](https://github.com/lllll081926i/Imageflow/releases/tag/v3.3.2)。该版本未经 Apple 开发者签名和公证，系统可能要求在“隐私与安全性”中允许打开。
 
 ## 功能
 
