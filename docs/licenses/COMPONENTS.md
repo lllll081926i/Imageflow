@@ -75,7 +75,7 @@
 
 ## 5. 模型权重（不随包分发）
 
-`internal/upscale` 的 `UpscaylModels()` 登记 7 个模型的固定 SHA256（对齐 Upscayl v2.15.0）。基础安装包**不包含**任何 AI 权重与推理引擎：
+`internal/upscale` 的 `UpscaylModels()` 登记 8 个模型的固定 SHA256（Upscayl v2.15.0 的七个模型和 NomosUni Compact）。基础安装包**不包含**任何 AI 权重与推理引擎：
 
 - 用户点击「一键下载」后，下载器从固定 HTTPS 资源获取引擎与模型，先核验固定 SHA256 再安装；哈希不符拒绝安装。页面不提供手动可信清单。
 - 固定哈希只用于校验下载结果，不表示基础包内已包含权重。
@@ -90,6 +90,9 @@
 | `ultramix-balanced-4x` | 照片 / 均衡增强 | 4× | 同上 | 同上 | 下载器已登记固定哈希 | 不随安装包分发 |
 | `ultrasharp-4x` | 照片 / 锐化细节 | 4× | 同上 | 同上 | 下载器已登记固定哈希 | 不随安装包分发 |
 | `digital-art-4x` | 插画 / 动漫 | 4× | 同上 | 同上 | 下载器已登记固定哈希 | 不随安装包分发 |
+| `nomosuni-compact-2x` | 照片与大图 | 2× | Philip Hofmann，[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | 同上 | 原始与转换后双重 SHA256 校验 | 不随安装包分发 |
+
+[2xNomosUni_compact_otf_medium](https://github.com/Phhofm/models/releases/tag/2xNomosUni_compact_otf_medium) 由 Philip Hofmann 发布。ImageFlow 使用 [nesaorg 的 ONNX 导出](https://huggingface.co/nesaorg/2xNomosUni_compact_otf_medium_fp32_opset17/tree/3c01813dc1fc92e43f3a8eed0471a579ccb55104)，在本地重排浮点权重、适配输入输出名称，将末端像素裁定交给 Upscayl。原始摘要为 `69c5d780acf2fa5814ef6eaa76822ab8c5439641d21f2c80be16c0ff5e9c1992`，生成文件按参数、权重顺序合并摘要为 `9789d2ebbe35ad85c24e046748c6b070681fd4535fc7346ab2bd713281424d08`。
 
 引擎源码位于 Upscayl 固定提交 `4f39acfc6f88260d105920a64deff8431d5e1544`。项目许可证不替代对具体权重的授权核对，不在此声称已取得权重再分发许可。
 
@@ -130,7 +133,7 @@ models/
 
 ### 6.2 模型权重
 
-四个模型对应四个档位。哈希全部来自本机官方 HTTPS 下载实测（2026-12）。
+五个模型对应五个档位。哈希全部来自本机官方 HTTPS 下载实测（2026-12）。
 
 | 档位 | 模型 | 用途 | 输入 | 文件大小 | SHA256 | 权重许可证 |
 |---|---|---|---|---|---|---|
@@ -138,8 +141,9 @@ models/
 | 均衡 | `silueta` | 通用 / 默认推荐 | 320×320 | 44,173,029 | `75da6c8d2f8096ec743d071951be73b4a8bc7b3e51d9a6625d63644f90ffeedb` | Apache-2.0（U-2-Net 系列） |
 | 高精度 | `birefnet-lite` | 通用 / 复杂背景 / 镂空物体 | 1024×1024 | 224,005,088 | `5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333` | MIT（BiRefNet） |
 | 人像 | `u2net-human-seg` | 人像 / 头发与皮肤边缘 | 320×320 | 175,997,641 | `01eb6a29a5c4d8edb30b56adad9bb3a2a0535338e480724a213e0acfd2d1c73c` | Apache-2.0（U-2-Net 系列） |
+| 超精细 | `ben3` | 细枝和镂空 | 1024×1024 | 434,057,333 | `798ff57f5cd8eef08eb8475f663369644ace44af14e2f3f261146e2322379af2` | MIT 及 DINOv3 许可 |
 
-ONNX 导出均来自 danielgatis/rembg（MoDelNet 除外，见下文）；BiRefNet-lite 来自 onnx-community 的 Hugging Face 仓库。项目许可证不替代对具体权重的授权核对，不在此声称已取得权重再分发许可。
+[PramaLLC BEN3](https://huggingface.co/PramaLLC/BEN3) 使用 [Crealika 单蒙版 ONNX](https://huggingface.co/Crealika/BEN3-ONNX/tree/39eec8b229faabf547c4952993288dcf81dc3309)。该模型使用 Meta DINOv3 编码器，适用 [DINOv3 许可](https://github.com/facebookresearch/dinov3/blob/6876159a11b4df116f30f667f8c9888617df0751/LICENSE.md) 的分发、贸易管制与用途限制。用户从上游按需下载。若再分发需遵守上述条款并附带协议。U²-Net 系列来自 danielgatis/rembg，BiRefNet-lite 来自 onnx-community。项目许可证不替代对具体权重的授权核对，不在此声称已取得权重再分发许可。
 
 #### 实测的输入与输出规格
 
@@ -151,12 +155,13 @@ ONNX 导出均来自 danielgatis/rembg（MoDelNet 除外，见下文）；BiRefN
 | `silueta` | `[1,3,320,320]` | `[1,1,320,320]` | `[0,1]` | 直读 | U²-Net |
 | `birefnet-lite` | `[1,3,1024,1024]` | `[1,1,1024,1024]` | `[-23.3, 19.0]` | sigmoid | ImageNet |
 | `u2net-human-seg` | `[1,3,320,320]` | `[1,1,320,320]` | `[0,1]` | 直读 | U²-Net |
+| `ben3` | `[1,3,1024,1024]` | `[1,1,1024,1024]` | `[0,1]` | 已选择候选并做 sigmoid，直读 | ImageNet |
 
 实测耗时（本机 CPU，480×360 输入，带默认羽化与去白边）：轻量 0.21 s、均衡 0.45 s、人像 0.59 s、高精度 9.7–10.4 s。高精度档慢一个数量级，因为 1024 输入的运算量是 320 的十倍以上。
 
 内存约束：抠图每像素需要同时持有原图 NRGBA、结果 NRGBA、Alpha 蒙版与羽化缓冲，峰值超过 17 B/px。因此单张输入上限为 2000 万像素（约 5500×3600，峰值约 340 MB），明显低于项目共用的 6400 万像素输出预算（那个预算在抠图上会是 1.1 GB）。超限时直接报出实际尺寸与上限，不静默降采样。
 
-会话缓存只保留当前模型：BiRefNet-lite 在 1024 输入下的会话会常驻几百 MB，四个档位都摸过之后同时留着是 1 GB 量级。切换档位后旧档位被重新选中时要重新加载（几百毫秒）。
+切换模型时释放空闲会话。实测 BEN3 和 BiRefNet-lite 的推理峰值均可达到数 GB。
 
 #### 评估过但未采用的模型
 

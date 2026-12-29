@@ -21,8 +21,8 @@ package onnxrt
 
 import (
 	"fmt"
-	"strings"
 	"strconv"
+	"strings"
 	"sync"
 	"unsafe"
 )
@@ -32,7 +32,7 @@ import (
 // 成员索引来自 1.20 系列的头文件。其它版本即使只差一个补丁也可能新增成员，
 // 而新增成员只会追加在末尾，因此同 minor 的补丁版本可以接受；跨 minor 一律拒绝。
 const (
-	PinnedORMajor = 1
+	PinnedORMajor  = 1
 	PinnedORMMinor = 20
 )
 
@@ -94,10 +94,10 @@ const (
 	idxReleaseStatus          = 93
 	idxReleaseSession         = 95
 	idxReleaseValue           = 96
+	idxReleaseRunOptions      = 97
 	idxReleaseTypeInfo        = 98
 	idxReleaseShapeInfo       = 99
 	idxReleaseSessionOptions  = 100
-	idxReleaseRunOptions      = 101
 )
 
 // graphOptimizationAll 是 ORT_ENABLE_ALL。
@@ -400,7 +400,3 @@ func cString(p *byte) string {
 		out = append(out, c)
 	}
 }
-
-
-
-

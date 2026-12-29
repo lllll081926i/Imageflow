@@ -3606,6 +3606,7 @@ type UpscaleTool struct {
 	resultPreview                         studioJob[upscalePair]
 	comparisonHandle                      myui.Element
 	comparisonPath                        string
+	splitOffset                           float32
 	zoom, split, centerX, centerY         float64
 	draggingComparison, panningComparison bool
 	pointerX, pointerY                    float64
@@ -3764,9 +3765,10 @@ func (t *UpscaleTool) Panel(a *App) {
 					if t.useCustomWidth {
 						customWidth = int(t.customWidth)
 					}
-					width, height, err := upscale.ExpectedOutputSize(item.Width, item.Height, t.scale, customWidth, t.double)
+					native := t.nativeScale()
+					width, height, err := upscale.PlanSize(item.Width, item.Height, int(factor), customWidth, t.double, native)
 					if err != nil {
-						warnAlert("当前图片的输出尺寸超限，请降低倍率或宽度")
+						warnAlert(err.Error())
 					} else {
 						metricRow(st, "选中图片预计输出", fmt.Sprintf("%d × %d px", width, height))
 					}
@@ -3809,8 +3811,14 @@ func (t *UpscaleTool) Run(a *App) {
 		req.CustomWidth = int(t.customWidth)
 	}
 	batchSize := a.Session.Len()
+	native := t.nativeScale()
 	t.runState.start("")
 	a.runOutputBatchWithConcurrency("AI 放大", 1, func(index int, item batch.Item) (string, engine.Result) {
+		if item.Width > 0 && item.Height > 0 {
+			if _, _, err := upscale.PlanSize(item.Width, item.Height, req.Scale, req.CustomWidth, req.Double, native); err != nil {
+				return "", engine.Fail("BAD_REQUEST", err.Error())
+			}
+		}
 		out, skipped := a.outputPathFor(item, "upscale", extOf(format), index+1)
 		if skipped {
 			return "", engine.Skip("目标已存在")

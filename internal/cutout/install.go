@@ -146,15 +146,17 @@ func Inspect(modelsDir string) State {
 // Verify 在运行前重算模型文件的 SHA256。与 Open 的大小校验互补：大小对但内容被
 // 换过的文件也会被拒绝。
 func Verify(modelsDir string, spec Spec) error {
-	path := ModelPath(modelsDir, spec.Name)
+	return verifyModelFile(ModelPath(modelsDir, spec.Name), spec)
+}
+
+func verifyModelFile(path string, spec Spec) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return newError(CodeModelMissing, "未找到模型文件：%s", spec.Name)
 	}
 	defer file.Close()
 	hash := sha256.New()
-	// 上限取「登记的准确大小」而不是全局天花板：模型是固定字节数的，多读或少读
-	// 一个字节都说明文件不对；而用 320 MB 的天花板会让篡改成更大的文件也能算完。
+	// 按登记的准确字节数校验，多读或少读一个字节都拒绝。
 	limit := spec.Size
 	if limit <= 0 {
 		limit = maxModelBytes
@@ -172,4 +174,3 @@ func Verify(modelsDir string, spec Spec) error {
 	}
 	return nil
 }
-

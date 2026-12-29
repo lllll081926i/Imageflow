@@ -619,6 +619,7 @@ func (t *CutoutTool) ImportParams(raw json.RawMessage) error {
 }
 
 func (t *CutoutTool) ResetDefaults() {
+	t.editor = maskEditor{}
 	t.model = ""
 	t.feather = 0
 	t.despill = 0

@@ -169,6 +169,7 @@ type CutoutRequest struct {
 	Despill float64
 	// Threshold 是蒙版二值化分界，0 表示保留软边。
 	Threshold int
+	Strokes   []cutout.Stroke
 	// Style 配置纯 Go 换底、证件照尺寸、自动裁边、贴纸白边与投影（可选）。
 	Style CutoutStyleOptions
 	// Preview 为真时不写盘。
@@ -199,6 +200,7 @@ func CutoutContext(ctx context.Context, request CutoutRequest) Result {
 		Feather:   request.Feather,
 		Despill:   request.Despill,
 		Threshold: request.Threshold,
+		Strokes:   request.Strokes,
 	}
 	if request.Preview {
 		result, processErr := cutout.PreviewFileShared(ctx, request.LibraryPath, request.ModelPath, spec, request.InputPath, options)
@@ -209,16 +211,12 @@ func CutoutContext(ctx context.Context, request CutoutRequest) Result {
 			Message: cutoutMessage(result.Coverage)}
 	}
 	if request.Style.active() {
-		opened, oerr := codec.OpenSRGB(request.InputPath)
-		if oerr != nil {
-			return Fail("READ_FAILED", oerr.Error())
-		}
-		result, err := cutout.ProcessShared(ctx, request.LibraryPath, request.ModelPath, spec, opened.Image, options)
+		result, err := cutout.ExportFileShared(ctx, request.LibraryPath, request.ModelPath, spec, request.InputPath, options)
 		if err != nil {
 			return cutoutFailure(err)
 		}
 		styled := StyleCutoutImage(result.Image, request.Style)
-		if err := codec.Save(styled, request.OutputPath, codec.SaveOptions{Quality: 95, SRGB: true}); err != nil {
+		if err := codec.SaveContext(ctx, styled, request.OutputPath, codec.SaveOptions{Quality: 95, SRGB: true}); err != nil {
 			return Fail("WRITE_FAILED", err.Error())
 		}
 		info, statErr := os.Stat(request.OutputPath)
@@ -260,7 +258,7 @@ func CutoutPreview(ctx context.Context, request CutoutRequest) (image.Image, flo
 		return nil, 0, cutoutError("BAD_REQUEST", "未知抠图模型："+request.ModelName)
 	}
 	result, err := cutout.PreviewFileShared(ctx, request.LibraryPath, request.ModelPath, spec, request.InputPath, cutout.Options{
-		Feather: request.Feather, Despill: request.Despill, Threshold: request.Threshold,
+		Feather: request.Feather, Despill: request.Despill, Threshold: request.Threshold, Strokes: request.Strokes,
 	})
 	if err != nil {
 		return nil, 0, err

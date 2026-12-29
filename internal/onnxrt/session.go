@@ -271,7 +271,9 @@ func (s *Session) RunContext(ctx context.Context, input []float32, dims []int64)
 			defer cancelWG.Done()
 			select {
 			case <-ctx.Done():
-				call(apiField(rt.api, idxRunOptionsSetTerminate), opts)
+				if status := call(apiField(rt.api, idxRunOptionsSetTerminate), opts); status != 0 {
+					call(apiField(rt.api, idxReleaseStatus), status)
+				}
 			case <-cancelDone:
 			}
 		}(runOpts)
@@ -425,6 +427,3 @@ func (s *Session) destroy() {
 		s.options = 0
 	}
 }
-
-
-

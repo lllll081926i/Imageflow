@@ -23,8 +23,10 @@ type previewViewport struct {
 	centerY          float64
 	split            float64
 	splitMode        bool
+	splitReady       bool
 	showOriginal     bool
 	draggingSplit    bool
+	splitOffset      float32
 	panning          bool
 	lastX, lastY     float32
 	lastPath         string
@@ -40,7 +42,7 @@ func (v *previewViewport) ensure() {
 	if v.zoom < 1 {
 		v.zoom = 1
 	}
-	if v.split <= 0 || v.split >= 1 {
+	if (v.centerX == 0 && v.centerY == 0) || v.split < 0 || v.split > 1 {
 		v.split = 0.5
 	}
 	if v.centerX == 0 && v.centerY == 0 {
@@ -58,6 +60,7 @@ func (v *previewViewport) resetView() {
 
 func (v *previewViewport) syncContext(path, toolID string) {
 	if v.lastPath != path || v.lastTool != toolID {
+		v.splitReady = false
 		v.lastPath = path
 		v.lastTool = toolID
 		v.resetView()
@@ -112,10 +115,14 @@ func (v *previewViewport) onPointer(ev myui.PointerEvent, rect myui.Rect, canSpl
 			return true
 		}
 		if canSplit && v.splitMode && ev.Button == 0 {
+			if ev.X < rect.X || ev.Y < rect.Y || ev.X > rect.X+rect.W || ev.Y > rect.Y+rect.H {
+				return false
+			}
 			boundary := rect.X + rect.W*float32(v.split)
 			if v.zoom <= 1.01 || math.Abs(float64(ev.X-boundary)) <= 28 {
 				v.draggingSplit = true
-				v.split = max(0.04, min(0.96, float64(ev.X-rect.X)/float64(rect.W)))
+				v.splitOffset = dividerOffset(ev.X, rect, v.split)
+				v.split = dividerPosition(ev.X, v.splitOffset, rect)
 				return true
 			}
 		}
@@ -126,7 +133,7 @@ func (v *previewViewport) onPointer(ev myui.PointerEvent, rect myui.Rect, canSpl
 		}
 	case myui.PointerMove:
 		if v.draggingSplit {
-			v.split = max(0.04, min(0.96, float64(ev.X-rect.X)/float64(rect.W)))
+			v.split = dividerPosition(ev.X, v.splitOffset, rect)
 			return true
 		}
 		if v.panning {
@@ -191,6 +198,8 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 	}
 
 	src := a.SourcePreview()
+	cut, isCut := a.ActiveTool().(*CutoutTool)
+	editing := isCut && cut.editor.mode != 0
 	canOriginal := src != nil && src != img && toolID != ToolStudio && toolID != ToolRichText
 	canSplit := false
 	if canOriginal {
@@ -205,8 +214,20 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 	if !canOriginal {
 		v.showOriginal = false
 	}
+	if isCut && !cut.editor.maskOnly && !editing && (cut.autoTrim || cut.idPreset != 0 || cut.shadow || cut.outlineWidth > 0) {
+		canSplit = false
+	}
+	if editing {
+		canSplit = false
+	}
 	if !canSplit {
 		v.splitMode = false
+		if isCut {
+			v.splitReady = false
+		}
+	} else if toolID == ToolCutout && !v.splitReady {
+		v.splitReady = true
+		v.splitMode = true
 	}
 
 	resultBmp, sourceBmp := a.ensurePreviewBitmaps(img, src)
@@ -279,6 +300,9 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 		}).OnFocusLeave(func() { holdingOriginal = false; repaintStage() })
 	}
 	box.OnScroll(func(ev myui.ScrollEvent) bool {
+		if editing && cut.editor.pending != nil {
+			return true
+		}
 		bb, sb := boxHandle.Bounds(), v.stageHandle.Bounds()
 		v.anchorX, v.anchorY = zoomAnchor(ev.X+bb.X-sb.X, ev.Y+bb.Y-sb.Y, previewFitRect(myui.Rect{W: sb.W, H: sb.H}, imgW, imgH))
 		if v.onScroll(ev) {
@@ -309,6 +333,10 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 		}
 		prevZoom := v.zoom
 		rect := previewFitRect(myui.Rect{W: sb.W, H: sb.H}, imgW, imgH)
+		if editing && canOriginal && !v.showOriginal && !holdingOriginal && !v.panning && cut.editor.pointer(a, localEv, rect, v.visibleRegion()) {
+			repaintStage()
+			return
+		}
 		if v.onPointer(localEv, rect, canSplit) {
 			if v.zoom != prevZoom {
 				setZoom(float32(v.zoom))
@@ -413,7 +441,11 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 				})
 			})
 			myui.Row().Style(s.NoShrink(true), s.Padding(2, 7, 2, 7), s.Radius(6), s.Background(st.Card), s.BorderWidth(1), s.BorderColor(st.DividerTop)).Children(func() {
-				myui.Textf("%d × %d", b.Dx(), b.Dy()).Style(s.FontSize(10.5), s.FontWeight(500), s.TextColor(st.TextSub), s.NoWrap(true))
+				w, h := b.Dx(), b.Dy()
+				if isCut && cut.preview != nil && cut.preview.image == img {
+					w, h = cut.preview.width, cut.preview.height
+				}
+				myui.Textf("%d × %d", w, h).Style(s.FontSize(10.5), s.FontWeight(500), s.TextColor(st.TextSub), s.NoWrap(true))
 			})
 		})
 
@@ -438,17 +470,13 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 			}),
 		).Label("预览图像").Ref(&v.stageHandle)
 
+		hover := dividerHover(stage)
 		stage.Draw(func(p *myui.Painter, bounds myui.Rect) {
 			p.Fill(bounds, st.Recessed, 0)
 			if resultBmp == nil || imgW <= 0 || imgH <= 0 {
 				return
 			}
-			displayZoom := v.viewZoom
-			if displayZoom < 1 {
-				displayZoom = v.zoom
-			}
-			offset := 1/v.zoom - 1/displayZoom
-			region := normalizedRegion(v.centerX+offset*v.anchorX, v.centerY+offset*v.anchorY, displayZoom)
+			region := v.visibleRegion()
 			drawBmpIn := func(bmp *myui.Bitmap, target myui.Rect) {
 				if bmp == nil || target.W <= 0 || target.H <= 0 {
 					return
@@ -484,22 +512,29 @@ func (a *App) renderInteractivePreview(st style, img image.Image, caption string
 				return
 			}
 			if canSplit && v.splitMode && sourceBmp != nil {
-				drawBmpIn(sourceBmp, rect)
 				boundary := rect.X + rect.W*float32(v.split)
-				p.Clip(myui.Rect{X: boundary, Y: rect.Y, W: rect.X + rect.W - boundary, H: rect.H}, 0, func() {
-					drawBmpIn(resultBmp, rect)
-				})
-				p.Fill(myui.Rect{X: boundary - 1, Y: rect.Y, W: 2, H: rect.H}, st.Brand, 0)
-				handle := myui.Rect{X: boundary - 13, Y: rect.Y + rect.H/2 - 18, W: 26, H: 36}
-				p.Fill(myui.Rect{X: handle.X, Y: handle.Y + 2, W: handle.W, H: handle.H}, s.RGBA(0, 0, 0, 0.20), 13)
-				p.Fill(handle, st.Card, 13)
-				p.Border(handle, st.Brand, 1.5, 13)
-				for _, dx := range []float32{-3.5, 0, 3.5} {
-					p.Fill(myui.Rect{X: boundary + dx - 0.75, Y: handle.Y + 11, W: 1.5, H: 14}, st.Brand, 1)
+				if v.split > 0 {
+					p.Clip(myui.Rect{X: rect.X, Y: rect.Y, W: boundary - rect.X, H: rect.H}, 0, func() { drawBmpIn(sourceBmp, rect) })
 				}
+				if v.split < 1 {
+					p.Clip(myui.Rect{X: boundary, Y: rect.Y, W: rect.X + rect.W - boundary, H: rect.H}, 0, func() {
+						drawBmpIn(resultBmp, rect)
+					})
+				}
+				label := "处理后"
+				if toolID == ToolCutout {
+					label = "抠图后"
+					if cut.editor.maskOnly {
+						label = "蒙版"
+					}
+				}
+				drawImageDivider(p, st, rect, boundary, hover.Peek(), v.draggingSplit, label)
 				return
 			}
 			drawBmpIn(resultBmp, rect)
+			if editing {
+				cut.editor.draw(p, rect, region)
+			}
 			a.drawSliceGuides(p, rect, region, imgW, imgH)
 			if stitched, ok := img.(*stitchPreview); ok {
 				for _, y := range stitched.seams {
@@ -546,6 +581,15 @@ func previewToolChip(st style, text string, icon *icons.Glyph, active bool, tip 
 		}
 		myui.Text(text).Style(s.FontSize(10.5), s.FontWeight(500), s.TextColor(fg), s.NoWrap(true))
 	})
+}
+
+func (v *previewViewport) visibleRegion() myui.Rect {
+	z := v.viewZoom
+	if z < 1 {
+		z = v.zoom
+	}
+	offset := 1/v.zoom - 1/z
+	return normalizedRegion(v.centerX+offset*v.anchorX, v.centerY+offset*v.anchorY, z)
 }
 
 // 缩放按累计位移计算，同一手势拆分为多次事件时保持目标倍率一致。

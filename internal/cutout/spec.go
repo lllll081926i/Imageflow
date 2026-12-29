@@ -73,6 +73,7 @@ const (
 	TierQuality
 	// TierPortrait 是人像专用档。
 	TierPortrait
+	TierFine
 )
 
 // Label 返回档位在界面上的名字。
@@ -84,6 +85,8 @@ func (t Tier) Label() string {
 		return "均衡"
 	case TierQuality:
 		return "高精度"
+	case TierFine:
+		return "超精细"
 	case TierPortrait:
 		return "人像"
 	}
@@ -184,6 +187,16 @@ var specs = []Spec{
 		Output:        OutputUnitRange,
 		Note:          "只对人像有效，商品与动物会退化",
 	},
+	{
+		Name: "ben3", Label: "BEN3", Tier: TierFine,
+		Purpose: "精细轮廓 / 细枝与镂空",
+		Size:    434057333,
+		SHA256:  "798ff57f5cd8eef08eb8475f663369644ace44af14e2f3f261146e2322379af2",
+		URL:     "https://huggingface.co/Crealika/BEN3-ONNX/resolve/39eec8b229faabf547c4952993288dcf81dc3309/ben3.onnx",
+		License: "PramaLLC BEN3，Crealika 单蒙版导出，MIT 及 Meta DINOv3 许可",
+		Side:    1024, Normalization: NormalizeSimple, Output: OutputUnitRange,
+		Note: "使用 DINOv3 编码器，适用其许可与用途限制",
+	},
 }
 
 // Models 返回全部模型规格的副本，避免调用方改到注册表。
@@ -259,4 +272,3 @@ func ByTier(tier Tier) []Spec {
 	}
 	return out
 }
-

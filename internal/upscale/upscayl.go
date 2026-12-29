@@ -35,7 +35,9 @@ func UpscaylModels() []Model {
 			Scale: 4, SHA256: entry.hash, Purpose: entry.purpose, Backend: "upscayl",
 			License: "来源：Upscayl v2.15.0；组件 AGPL-3.0；权重许可见上游模型说明"})
 	}
-	return models
+	return append(models, Model{Name: Nomos2x, ParamFile: Nomos2x + ".param", BinFile: Nomos2x + ".bin", Scale: 2, Backend: "upscayl",
+		Purpose: "原生 2× / 照片与大图", License: "Philip Hofmann · CC BY 4.0 · nesaorg ONNX 转 NCNN",
+		SHA256: "9789d2ebbe35ad85c24e046748c6b070681fd4535fc7346ab2bd713281424d08"})
 }
 
 // ComponentBytes 汇总 UpscaylCommit 对应的运行组件和两个模型文件的字节数。
@@ -49,6 +51,7 @@ func ComponentBytes(name string) int64 {
 		"ultramix-balanced-4x": 33424520 + 140295,
 		"ultrasharp-4x":        33424520 + 116029,
 		"digital-art-4x":       8943500 + 30290,
+		Nomos2x:                nomosBytes,
 	}[name]
 	if size == 0 || !ComponentDownloadSupported() {
 		return 0
@@ -91,6 +94,9 @@ func upscaylEngineResources() ([]pinnedResource, error) {
 
 func resourceURL(path string, options DownloadOptions) (string, error) {
 	address := "https://github.com/upscayl/upscayl/raw/" + UpscaylCommit + "/resources/" + path
+	if path == nomosURL {
+		address = nomosURL
+	}
 	return netdl.ValidateMirrorURL(options.Source, options.Mirror, DefaultModelMirror, address)
 }
 
@@ -179,9 +185,15 @@ func downloadUpscayl(ctx context.Context, root string, model Model, options Down
 		}
 	}
 	modelNames := []string{model.ParamFile, model.BinFile}
-	for _, name := range modelNames {
-		if err := downloadResource(ctx, client, filepath.Join(modelStage, name), pinnedResource{path: "models/" + name}, options, progress); err != nil {
+	if model.Name == Nomos2x {
+		if err := downloadNomos(ctx, client, modelStage, model, options, progress); err != nil {
 			return model, err
+		}
+	} else {
+		for _, name := range modelNames {
+			if err := downloadResource(ctx, client, filepath.Join(modelStage, name), pinnedResource{path: "models/" + name}, options, progress); err != nil {
+				return model, err
+			}
 		}
 	}
 	actual, err := dirHashContext(ctx, modelStage, modelNames...)

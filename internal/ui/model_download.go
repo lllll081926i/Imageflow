@@ -143,6 +143,18 @@ func (t *UpscaleTool) applyModelDownload(a *App) {
 	}
 }
 
+func (t *UpscaleTool) nativeScale() int {
+	if scale := t.selectedModelStatus().Scale; scale > 0 {
+		return scale
+	}
+	for _, m := range upscale.DownloadableModels() {
+		if m.Name == t.downloadModel {
+			return m.Scale
+		}
+	}
+	return 4
+}
+
 func (t *UpscaleTool) downloadPanel(a *App, st style) {
 	sectionCard("AI 模型", func() {
 		if t.downloadModel == "" {
@@ -171,12 +183,6 @@ func (t *UpscaleTool) downloadPanel(a *App, st style) {
 			_ = t.modelImport.changed()
 			_ = t.probe.changed()
 			_ = a.runningSig.Get()
-			for _, choice := range choices {
-				if choice.Label == current {
-					t.downloadModel = choice.Name
-					break
-				}
-			}
 			t.modelName = t.downloadModel
 			model, downloading, downloadErr := t.modelDownload.snapshot()
 			_, importing, _ := t.modelImport.snapshot()
@@ -186,6 +192,35 @@ func (t *UpscaleTool) downloadPanel(a *App, st style) {
 			}
 			canDownload := t.canDownloadModel()
 			status := t.selectedModelStatus()
+			if t.downloadModel == upscale.Nomos2x {
+				myui.Text("NomosUni Compact · Philip Hofmann · CC BY 4.0").Style(s.FontSize(11), s.TextColor(st.TextSub))
+			} else if t.nativeScale() > 2 && !a.IsRunning() && !downloading && !importing {
+				_ = a.previewPathSig.Get()
+				_ = a.itemsRevSig.Get()
+				recommended := t.scale == 2 && !t.useCustomWidth
+				if path := a.selectedPreviewPath(); path != "" {
+					_, item := a.previewBatchItem(path)
+					if item.Width > 0 && item.Height > 0 {
+						custom := 0
+						if t.useCustomWidth {
+							custom = int(t.customWidth)
+							recommended = custom <= 2*item.Width
+						}
+						_, _, originalErr := upscale.PlanSize(item.Width, item.Height, t.scale, custom, t.double, t.nativeScale())
+						_, _, nativeErr := upscale.PlanSize(item.Width, item.Height, t.scale, custom, t.double, 2)
+						recommended = (recommended || originalErr != nil) && nativeErr == nil
+					}
+				}
+				if recommended {
+					compactGhostButton(st, "切换到原生 2×，减少中间图开销", icons.Sparkles(), func() {
+						current = modelLabel(upscale.Nomos2x)
+						t.downloadModel, t.modelName = upscale.Nomos2x, upscale.Nomos2x
+						a.syncPanelControls()
+					})
+				} else if t.downloadModel == "upscayl-standard-4x" {
+					myui.Text("文字截图推荐 Remacri，插画推荐 Digital Art").Style(s.FontSize(11), s.TextColor(st.TextSub))
+				}
+			}
 			disabled := downloading || importing || a.IsRunning() || !canDownload || status.Installed && status.HashOK && t.env.Available
 			myui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
 				caption := "一键下载"

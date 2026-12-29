@@ -30,7 +30,7 @@ type sharedEntry struct {
 }
 
 var (
-	sharedMu    sync.Mutex
+	sharedMu       sync.Mutex
 	sharedEntryMap = map[string]*sharedEntry{}
 )
 
@@ -46,7 +46,7 @@ func cacheKey(libraryPath, modelPath string) string {
 // 但效果没变」。
 func acquireShared(libraryPath, modelPath string, spec Spec) (*sharedEntry, error) {
 	stamp := fileStamp(libraryPath) + "/" + fileStamp(modelPath)
-	key := cacheKey(spec.Name, modelPath) + "\x00" + stamp
+	key := cacheKey(libraryPath, modelPath) + "\x00" + spec.Name + "\x00" + spec.SHA256 + "\x00" + stamp
 	sharedMu.Lock()
 	entry, ok := sharedEntryMap[key]
 	if ok {
@@ -152,8 +152,8 @@ func SharedModels() []string {
 	sharedMu.Lock()
 	defer sharedMu.Unlock()
 	names := make([]string, 0, len(sharedEntryMap))
-	for key := range sharedEntryMap {
-		names = append(names, key)
+	for _, entry := range sharedEntryMap {
+		names = append(names, entry.engine.spec.Name)
 	}
 	sort.Strings(names)
 	return names
@@ -173,6 +173,9 @@ type previewMaskCache struct {
 
 var lastPreviewMask previewMaskCache
 
+// 同一时间只允许一次文件推理。预览进行时点击导出，等待后直接复用它的蒙版。
+var fileInference = make(chan struct{}, 1)
+
 // ClearPreviewCache 释放缓存的抠图预览源图与蒙版，避免离开工具后常驻大图像内存。
 func ClearPreviewCache() {
 	lastPreviewMask.mu.Lock()
@@ -187,6 +190,21 @@ func ClearPreviewCache() {
 
 // PreviewFileShared 预览或滑块微调时复用最近一次推理蒙版与解码原图，仅重跑轻量化后处理。
 func PreviewFileShared(ctx context.Context, libraryPath, modelPath string, spec Spec, inputPath string, options Options) (*Result, error) {
+	return fileShared(ctx, libraryPath, modelPath, spec, inputPath, options, true)
+}
+
+// ExportFileShared 优先读预览缓存，批处理中的其他图片不挤掉当前选中图片。
+func ExportFileShared(ctx context.Context, libraryPath, modelPath string, spec Spec, inputPath string, options Options) (*Result, error) {
+	return fileShared(ctx, libraryPath, modelPath, spec, inputPath, options, false)
+}
+
+func fileShared(ctx context.Context, libraryPath, modelPath string, spec Spec, inputPath string, options Options, preview bool) (*Result, error) {
+	select {
+	case fileInference <- struct{}{}:
+		defer func() { <-fileInference }()
+	case <-ctx.Done():
+		return nil, newError(CodeCancelled, "已取消")
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, newError(CodeCancelled, "已取消")
 	}
@@ -194,13 +212,13 @@ func PreviewFileShared(ctx context.Context, libraryPath, modelPath string, spec 
 		return nil, newError(CodeModelInvalid, "%s", err.Error())
 	}
 	inStamp := fileStamp(inputPath)
-	mKey := spec.Name + "\x00" + modelPath + "\x00" + fileStamp(modelPath)
+	mKey := cacheKey(libraryPath, modelPath) + "\x00" + fileStamp(libraryPath) + "\x00" + fileStamp(modelPath)
 
 	lastPreviewMask.mu.Lock()
 	if inStamp != "" &&
 		lastPreviewMask.inputPath == inputPath &&
 		lastPreviewMask.inputStamp == inStamp &&
-		lastPreviewMask.modelKey == mKey &&
+		lastPreviewMask.modelKey == mKey && lastPreviewMask.spec == spec &&
 		lastPreviewMask.source != nil &&
 		len(lastPreviewMask.mask) >= spec.Side*spec.Side {
 		src := lastPreviewMask.source
@@ -213,8 +231,11 @@ func PreviewFileShared(ctx context.Context, libraryPath, modelPath string, spec 
 	}
 	lastPreviewMask.mu.Unlock()
 
-	opened, err := codec.Open(inputPath)
+	opened, err := codec.OpenSRGBContext(ctx, inputPath)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, newError(CodeCancelled, "已取消")
+		}
 		return nil, newError(CodeInputFailed, "读取图片失败：%v", err)
 	}
 	entry, err := acquireShared(libraryPath, modelPath, spec)
@@ -228,7 +249,10 @@ func PreviewFileShared(ctx context.Context, libraryPath, modelPath string, spec 
 	if err != nil {
 		return nil, err
 	}
-	if inStamp != "" {
+	if ctx.Err() != nil {
+		return nil, newError(CodeCancelled, "已取消")
+	}
+	if preview && inStamp != "" && inStamp == fileStamp(inputPath) {
 		lastPreviewMask.mu.Lock()
 		lastPreviewMask.inputPath = inputPath
 		lastPreviewMask.inputStamp = inStamp
@@ -257,15 +281,18 @@ func ProcessShared(ctx context.Context, libraryPath, modelPath string, spec Spec
 
 // ProcessFileShared 用共享引擎处理一个文件并写出透明 PNG。
 func ProcessFileShared(ctx context.Context, libraryPath, modelPath string, spec Spec, inputPath, outputPath string, options Options) (*Result, error) {
-	entry, err := acquireShared(libraryPath, modelPath, spec)
+	result, err := ExportFileShared(ctx, libraryPath, modelPath, spec, inputPath, options)
 	if err != nil {
 		return nil, err
 	}
-	defer releaseShared(entry)
-	entry.runMu.Lock()
-	defer entry.runMu.Unlock()
-	return entry.engine.ProcessFile(ctx, inputPath, outputPath, options)
+	if ctx.Err() != nil {
+		return nil, newError(CodeCancelled, "已取消")
+	}
+	if err := codec.SaveContext(ctx, result.Image, outputPath, codec.SaveOptions{Quality: 100, SRGB: true}); err != nil {
+		if ctx.Err() != nil {
+			return nil, newError(CodeCancelled, "已取消")
+		}
+		return nil, newError(CodeOutputFailed, "写入结果失败：%v", err)
+	}
+	return result, nil
 }
-
-// 编译期确认 image 包被引用（Result.Image 的类型在 engine 包里使用）。
-var _ = image.Rect

@@ -69,7 +69,10 @@ func TestLiveEveryModelKeepsSubjectAndClearsCorners(t *testing.T) {
 				t.Fatalf("加载失败：%v", err)
 			}
 			defer engine.Close()
-			result, err := engine.Process(context.Background(), source, Options{})
+			// 桌面预览使用可取消上下文，必须覆盖 RunOptions 的创建与释放。
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			result, err := engine.Process(ctx, source, Options{})
 			if err != nil {
 				t.Fatalf("推理失败：%v", err)
 			}

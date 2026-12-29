@@ -32,16 +32,15 @@ func TestRegistryEntriesAreCoherent(t *testing.T) {
 		if len(spec.SHA256) != 64 {
 			t.Errorf("%s 的 SHA256 长度是 %d，期望 64", spec.Name, len(spec.SHA256))
 		}
-		if spec.Size <= 0 {
-			t.Errorf("%s 没有登记文件大小", spec.Name)
+		if spec.Size <= 0 || spec.Size > maxModelBytes {
+			t.Errorf("%s 登记的文件大小超出下载范围", spec.Name)
 		}
 	}
 	// 「模型数量要少」是明确要求：超过 5 个说明档位在堆同质候选。
 	if len(models) > 5 {
 		t.Errorf("模型数量为 %d，档位设计应保持克制", len(models))
 	}
-	// 通用三档 + 人像一档必须齐全。
-	for _, tier := range []Tier{TierLight, TierBalanced, TierQuality, TierPortrait} {
+	for _, tier := range []Tier{TierLight, TierBalanced, TierQuality, TierFine, TierPortrait} {
 		if tiers[tier] == 0 {
 			t.Errorf("档位 %s 没有模型", tier.Label())
 		}
@@ -56,6 +55,7 @@ func TestSpecsMatchMeasuredInputSides(t *testing.T) {
 		"u2netp":          320,
 		"silueta":         320,
 		"birefnet-lite":   1024,
+		"ben3":            1024,
 		"u2net-human-seg": 320,
 	}
 	for name, side := range expected {
@@ -432,4 +432,3 @@ func TestTransparentSourceCompositesOnWhite(t *testing.T) {
 		t.Fatalf("全透明像素被读成 %d,%d,%d，期望 255,255,255", red, green, blue)
 	}
 }
-

@@ -135,6 +135,9 @@ func (t *UpscaleTool) PreviewPanel(a *App) {
 				t.resetComparison()
 			}
 			zoomSig := myui.NewSignal(t.zoom)
+			displayZoom := myui.NewAnimated(float32(t.zoom/100), previewZoomSpring)
+			var anchorX, anchorY float64
+			myui.Watch(displayZoom.Get, func(_, _ float32) { t.comparisonHandle.Repaint() })
 			heading := "原图"
 			if pair.after != nil {
 				heading = fmt.Sprintf("%d × %d → %d × %d", pair.width, pair.height, result.report.Width, result.report.Height)
@@ -176,10 +179,12 @@ func (t *UpscaleTool) PreviewPanel(a *App) {
 				old := t.zoom
 				t.comparisonScroll(ev)
 				ax, ay := zoomAnchor(ev.X, ev.Y, rect)
+				anchorX, anchorY = ax, ay
 				half := 50 / t.zoom
 				t.centerX = max(half, min(1-half, t.centerX+ax*(100/old-100/t.zoom)))
 				t.centerY = max(half, min(1-half, t.centerY+ay*(100/old-100/t.zoom)))
 				zoomSig.Set(t.zoom)
+				displayZoom.Set(float32(t.zoom / 100))
 				t.comparisonHandle.Repaint()
 				return true
 			})
@@ -190,14 +195,20 @@ func (t *UpscaleTool) PreviewPanel(a *App) {
 					return
 				}
 				if t.comparisonPointer(ev, rect) {
+					if t.zoom != zoomSig.Peek() {
+						anchorX, anchorY = 0, 0
+						displayZoom.Set(float32(t.zoom / 100))
+					}
 					zoomSig.Set(t.zoom)
 					t.comparisonHandle.Repaint()
 				}
 			})
+			hover := dividerHover(canvas)
 			canvas.Draw(func(painter *myui.Painter, bounds myui.Rect) {
-				zoom, split, centerX, centerY := t.zoom/100, t.split, t.centerX, t.centerY
+				zoom, split := max(1, float64(displayZoom.Peek())), t.split
+				offset := 100/t.zoom - 1/zoom
 				rect := previewFitRect(bounds, pair.width, pair.height)
-				region := normalizedRegion(centerX, centerY, zoom)
+				region := normalizedRegion(t.centerX+offset*anchorX, t.centerY+offset*anchorY, zoom)
 				draw := func(bitmap *myui.Bitmap, source myui.Rect, target myui.Rect) {
 					if bitmap == nil {
 						bitmap = pair.before
@@ -205,30 +216,20 @@ func (t *UpscaleTool) PreviewPanel(a *App) {
 					width, height := bitmap.Size()
 					painter.ImageRegion(bitmap, myui.Rect{X: source.X * float32(width), Y: source.Y * float32(height), W: source.W * float32(width), H: source.H * float32(height)}, target, myui.ImageOptions{})
 				}
-				draw(pair.before, region, rect)
+				drawCheckerboard(painter, rect, st.Dark)
 				if pair.after == nil {
+					draw(pair.before, region, rect)
 					return
 				}
 				boundary := rect.X + rect.W*float32(split)
-				painter.Clip(myui.Rect{X: boundary, Y: rect.Y, W: rect.W * (1 - float32(split)), H: rect.H}, 0, func() { draw(pair.after, region, rect) })
-				painter.Fill(myui.Rect{X: boundary - 1, Y: rect.Y, W: 2, H: rect.H}, st.Brand, 0)
-				handle := myui.Rect{X: boundary - 16, Y: rect.Y + rect.H/2 - 22, W: 32, H: 44}
-				painter.Fill(myui.Rect{X: handle.X, Y: handle.Y + 2, W: handle.W, H: handle.H}, s.RGBA(0, 0, 0, 0.22), 16)
-				painter.Fill(handle, st.Card, 16)
-				painter.Border(handle, st.Brand, 1.5, 16)
-				for _, dx := range []float32{-4, 0, 4} {
-					painter.Fill(myui.Rect{X: boundary + dx - 1, Y: handle.Y + 14, W: 2, H: 16}, st.Brand, 1)
+				if split > 0 {
+					painter.Clip(myui.Rect{X: rect.X, Y: rect.Y, W: boundary - rect.X, H: rect.H}, 0, func() { draw(pair.before, region, rect) })
 				}
+				if split < 1 {
+					painter.Clip(myui.Rect{X: boundary, Y: rect.Y, W: rect.X + rect.W - boundary, H: rect.H}, 0, func() { draw(pair.after, region, rect) })
+				}
+				drawImageDivider(painter, st, rect, boundary, hover.Peek(), t.draggingComparison && !t.panningComparison, "放大后")
 			})
-			if pair.after != nil {
-				canvas.Children(func() {
-					myui.Row().Style(s.Width(s.Fill), s.Padding(8)).Children(func() {
-						statusPill("原图", st.TextSub)
-						myui.Spacer().Style(s.Grow(1))
-						statusPill("放大后", st.Brand)
-					})
-				})
-			}
 		})
 	})
 }
@@ -237,7 +238,7 @@ func loadUpscalePair(ctx context.Context, path string, result upscaleResult) (up
 	if ctx.Err() != nil || path == "" {
 		return upscalePair{}, ctx.Err()
 	}
-	before, err := loadPreviewImage(path)
+	before, err := openSRGBContext(ctx, path)
 	if err != nil {
 		return upscalePair{}, err
 	}
@@ -256,7 +257,7 @@ func loadUpscalePair(ctx context.Context, path string, result upscaleResult) (up
 	if err != nil || info.Size() != result.sourceSize || info.ModTime().UnixNano() != result.sourceMod {
 		return pair, fmt.Errorf("原图已变化，请重新处理")
 	}
-	after, err := loadPreviewImage(result.report.OutputPath)
+	after, err := openSRGBContext(ctx, result.report.OutputPath)
 	if err != nil {
 		return pair, err
 	}
@@ -273,6 +274,7 @@ func normalizedRegion(centerX, centerY, zoom float64) myui.Rect {
 }
 
 func (t *UpscaleTool) resetComparison() {
+	t.draggingComparison, t.panningComparison = false, false
 	t.zoom, t.split, t.centerX, t.centerY = 100, .5, .5, .5
 }
 
@@ -291,6 +293,9 @@ func (t *UpscaleTool) comparisonPointer(event myui.PointerEvent, rect myui.Rect)
 	x, y := math.Max(0, math.Min(1, float64((event.X-rect.X)/rect.W))), math.Max(0, math.Min(1, float64((event.Y-rect.Y)/rect.H)))
 	switch event.Kind {
 	case myui.PointerPress:
+		if event.X < rect.X || event.Y < rect.Y || event.X > rect.X+rect.W || event.Y > rect.Y+rect.H {
+			return false
+		}
 		if event.Button == 0 && event.Clicks == 2 {
 			t.resetComparison()
 			return true
@@ -298,16 +303,18 @@ func (t *UpscaleTool) comparisonPointer(event myui.PointerEvent, rect myui.Rect)
 		t.draggingComparison, t.panningComparison = true, event.Button != 0
 		t.pointerX, t.pointerY = x, y
 		if !t.panningComparison {
-			t.split = x
+			t.splitOffset = dividerOffset(event.X, rect, t.split)
+			t.split = dividerPosition(event.X, t.splitOffset, rect)
 		}
 		return true
 	case myui.PointerMove:
 		if t.draggingComparison {
 			if t.panningComparison {
-				t.centerX = max(0, min(1, t.centerX-(x-t.pointerX)/(t.zoom/100)))
-				t.centerY = max(0, min(1, t.centerY-(y-t.pointerY)/(t.zoom/100)))
+				half := 50 / t.zoom
+				t.centerX = max(half, min(1-half, t.centerX-(x-t.pointerX)/(t.zoom/100)))
+				t.centerY = max(half, min(1-half, t.centerY-(y-t.pointerY)/(t.zoom/100)))
 			} else {
-				t.split = x
+				t.split = dividerPosition(event.X, t.splitOffset, rect)
 			}
 			t.pointerX, t.pointerY = x, y
 		}

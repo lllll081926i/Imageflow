@@ -10,10 +10,12 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"maps"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 	"github.com/lllll081926i/imageflow-go/internal/icons"
@@ -25,6 +27,7 @@ import (
 
 // CutoutTool 是智能抠图页。
 type CutoutTool struct {
+	editor maskEditor
 	// model 是注册表里的稳定标识。
 	model string
 	// feather 是边缘羽化半径，单位原图像素。
@@ -63,8 +66,6 @@ type CutoutTool struct {
 	previewBusy  bool
 	previewErr   string
 	previewKey   string
-	// verifiedModel 记住已通过哈希校验的模型路径，避免每张图重算一遍。
-	verifiedModel string
 
 	// 纯 Go 后期换底与证件照造型参数（复用 lastPreviewMask 毫秒级刷新，无需重跑 ONNX）。
 	bgMode       int // 0=透明, 1=纯色, 2=渐变
@@ -102,6 +103,7 @@ func (t *CutoutTool) ensure() {
 		t.model = cutout.DefaultModel().Name
 	}
 	if !t.initialised {
+		t.editor.size = 4
 		defaults := cutout.DefaultOptions()
 		t.feather = defaults.Feather
 		t.despill = defaults.Despill
@@ -142,10 +144,13 @@ func (t *CutoutTool) spec() (cutout.Spec, bool) { return cutout.Find(t.model) }
 func (t *CutoutTool) Panel(a *App) {
 	t.ensure()
 	st := styles()
-	myui.Watch(func() uint64 {
-		_ = a.previewPathSig.Get()
-		return t.libraryDownload.changed() + t.modelDownload.changed() + t.probe.changed() + uint64(a.panelRev()) + a.itemsRevSig.Get()
-	}, func(_, _ uint64) {
+	type previewWatch struct {
+		path       string
+		rev, items uint64
+	}
+	myui.Watch(func() previewWatch {
+		return previewWatch{a.previewPathSig.Get(), t.libraryDownload.changed() + t.modelDownload.changed() + t.probe.changed() + uint64(a.panelRev()) + uint64(a.settingsRevSig.Get()), a.itemsRevSig.Get()}
+	}, func(_, _ previewWatch) {
 		t.refreshState(a)
 		t.applyDownloads(a)
 		t.applyPreview(a)
@@ -159,7 +164,7 @@ func (t *CutoutTool) Panel(a *App) {
 		}
 		// 按档位分组展示：用户选模型时想的是「要多快」或「要多准」，而不是模型
 		// 文件名。每组一行分段控件，档位名在前，模型名在后。
-		for _, tier := range []cutout.Tier{cutout.TierLight, cutout.TierBalanced, cutout.TierQuality, cutout.TierPortrait} {
+		for _, tier := range []cutout.Tier{cutout.TierLight, cutout.TierBalanced, cutout.TierQuality, cutout.TierFine, cutout.TierPortrait} {
 			group := cutout.ByTier(tier)
 			if len(group) == 0 {
 				continue
@@ -202,7 +207,7 @@ func (t *CutoutTool) Panel(a *App) {
 				})
 				button.Children(func() {
 					myui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
-						scene := map[cutout.Tier]string{cutout.TierLight: "批量商品图", cutout.TierBalanced: "通用照片", cutout.TierQuality: "复杂边缘", cutout.TierPortrait: "人物肖像"}[tier]
+						scene := map[cutout.Tier]string{cutout.TierLight: "批量商品图", cutout.TierBalanced: "通用照片", cutout.TierQuality: "复杂边缘", cutout.TierFine: "超精细轮廓", cutout.TierPortrait: "人物肖像"}[tier]
 						myui.Text(scene).Style(
 							s.FontSize(12.5),
 							s.FontWeight(600),
@@ -259,11 +264,22 @@ func (t *CutoutTool) Panel(a *App) {
 	})
 
 	sectionCard("边缘", func() {
+		myui.Dynamic(func() {
+			_ = t.probe.changed()
+			_ = a.panelRev()
+			_ = a.previewPathSig.Get()
+			if t.previewErr != "" {
+				warnAlert(t.previewErr)
+			} else if t.previewBusy {
+				myui.Text("正在生成蒙版…").Style(s.FontSize(11), s.TextColor(st.TextSub))
+			}
+		})
+		t.editor.controls(a, st)
 		sliderRow("羽化", &t.feather, 0, 4, 0.5, "%.1f px")
 		switchField(&t.advanced, "高级选项")
 		myui.Show(func() bool { _ = a.panelRev(); return t.advanced }, func() {
 			revealBlock("cutout-advanced", func() {
-				sliderRow("去白边", &t.despill, 0, 100, 5, "%.0f%%")
+				sliderRow("边缘去色", &t.despill, 0, 100, 5, "%.0f%%")
 				sliderRow("二值化阈值", &t.threshold, 0, 255, 1, "%.0f")
 				myui.Show(func() bool { _ = a.panelRev(); return t.threshold > 0 }, func() {
 					warnAlert("非零阈值会硬化边缘")
@@ -339,6 +355,14 @@ func (t *CutoutTool) Panel(a *App) {
 
 // statusCard 画安装状态与一键下载。
 func (t *CutoutTool) statusCard(a *App, st style, spec cutout.Spec) {
+	if spec.Name == "ben3" {
+		myui.Text("建议预留 5 GB 可用内存").Style(s.FontSize(11), s.TextColor(st.TextSub))
+		compactGhostButton(st, "查看 DINOv3 使用限制", icons.Info(), func() {
+			if err := mygo.Shell.OpenExternal("https://github.com/facebookresearch/dinov3/blob/6876159a11b4df116f30f667f8c9888617df0751/LICENSE.md"); err != nil {
+				a.SetStatus(err.Error())
+			}
+		})
+	}
 	library, libraryErr := cutout.LibraryFor()
 	_, libraryBusy, libraryErrDownload := t.libraryDownload.snapshot()
 	_, modelBusy, modelErr := t.modelDownload.snapshot()
@@ -366,6 +390,10 @@ func (t *CutoutTool) statusCard(a *App, st style, spec cutout.Spec) {
 			message += " / " + humanSize(total)
 		}
 		myui.Text(message).Style(s.FontSize(11), s.TextColor(st.TextSub))
+		compactGhostButton(st, "取消下载", icons.X(), func() {
+			t.libraryDownload.cancelRequest()
+			t.modelDownload.cancelRequest()
+		})
 		return
 	}
 
@@ -447,7 +475,14 @@ func (t *CutoutTool) download(_ string, a *App, spec cutout.Spec) {
 	t.downloadProgress = modelDownloadProgress{}
 	t.libraryVersion++
 	version := t.libraryVersion
+	libraryPath := ""
+	if t.state.LibraryReady {
+		libraryPath = t.libraryPath(a)
+	}
 	t.libraryDownload.request(a, fmt.Sprint(version), func(ctx context.Context) (string, error) {
+		if libraryPath != "" {
+			return libraryPath, nil
+		}
 		return cutout.DownloadLibrary(ctx, modelsDir, options, t.reportProgress(a))
 	})
 }
@@ -512,7 +547,6 @@ func (t *CutoutTool) applyDownloads(a *App) {
 			t.stateLoaded = false
 			// 模型刚换过，旧会话必须失效；否则新文件会被旧会话继续使用。
 			t.previewKey = ""
-			t.verifiedModel = ""
 			a.SetStatus("抠图组件已就绪")
 		}
 	}
@@ -573,21 +607,41 @@ func (t *CutoutTool) applyPreview(a *App) {
 	ready := libraryPath != "" && t.state.LibraryReady && t.state.Models[spec.Name]
 	source := a.selectedPreviewPath()
 	styleOpts := t.styleOptions()
+	_, item := a.previewBatchItem(source)
+	id := editID(item)
+	if t.editor.id != id {
+		t.editor.id = id
+		t.editor.pending = nil
+		t.preview = nil
+	}
+	strokes := t.editor.edits[id]
+	maskOnly := t.editor.maskOnly
+	if maskOnly || t.editor.mode != 0 {
+		styleOpts = engine.CutoutStyleOptions{}
+	}
 	key := fmt.Sprintf("%s|%s|%s|%.3f|%.1f|%.0f|%t|%#v",
 		source, libraryPath, modelPath, t.feather, t.despill, t.threshold, ready, styleOpts)
+	key += fmt.Sprintf("|%d|%d|%t|%d", item.Size, item.ModTimeNS, maskOnly, t.editor.revision)
 
 	// key 只决定「要不要开一个新任务」。取结果必须每帧都做：旧实现在 key 相同时
 	// 直接返回，于是任务完成后永远没有人去读它的结果——预览永远停在「正在计算」。
 	if key != t.previewKey {
 		t.previewKey = key
+		t.previewErr = ""
 		if !ready || source == "" {
+			t.probe.reset()
+			a.setStudioPreview(ToolCutout, nil)
 			t.preview, t.previewErr = nil, ""
 			t.previewBusy = false
 			return
 		}
+		if t.preview == nil {
+			a.setStudioPreview(ToolCutout, nil)
+		}
 		feather, despill, threshold := t.feather, t.despill, int(t.threshold)
 		if _, _, err := t.probe.request(a, key, func(ctx context.Context) (cutoutPreviewResult, error) {
 			image, coverage, previewErr := engine.CutoutPreview(ctx, engine.CutoutRequest{
+				Strokes:     strokes,
 				InputPath:   source,
 				LibraryPath: libraryPath,
 				ModelPath:   modelPath,
@@ -601,6 +655,10 @@ func (t *CutoutTool) applyPreview(a *App) {
 				return cutoutPreviewResult{}, previewErr
 			}
 			bounds := image.Bounds()
+			image = fitForPreview(image)
+			if maskOnly {
+				image = alphaView(image)
+			}
 			return cutoutPreviewResult{
 				image:    image,
 				coverage: coverage,
@@ -621,6 +679,8 @@ func (t *CutoutTool) applyPreview(a *App) {
 	t.previewBusy = busy
 	if err != nil {
 		t.previewErr = err.Error()
+		t.preview = nil
+		a.setStudioPreview(ToolCutout, nil)
 		return
 	}
 	if result.image != nil {
@@ -652,11 +712,6 @@ func (t *CutoutTool) Run(a *App) {
 		return
 	}
 	modelPath := t.modelPath(a, spec)
-	if err := cutout.Verify(a.Settings.AIModelsDir, spec); err != nil {
-		a.SetStatus(err.Error())
-		a.finishRun()
-		return
-	}
 	// 抠图是内存与算力密集的推理，批处理固定并发 1：多个会话同时跑会把内存峰值
 	// 推向不可控，而串行在整批上并不慢多少。
 	request := engine.CutoutRequest{
@@ -673,6 +728,7 @@ func (t *CutoutTool) Run(a *App) {
 		exts := []string{"png", "jpg", "webp"}
 		ext = exts[t.outFormat%len(exts)]
 	}
+	edits := maps.Clone(t.editor.edits)
 	a.runOutputBatchWithConcurrency("抠图", 1, func(index int, item batch.Item) (string, engine.Result) {
 		out, skipped := a.outputPathFor(item, "cutout", ext, index+1)
 		if skipped {
@@ -681,6 +737,7 @@ func (t *CutoutTool) Run(a *App) {
 		return out, engine.OK()
 	}, func(ctx context.Context, _ int, item batch.Item, out string) engine.Result {
 		one := request
+		one.Strokes = edits[editID(item)]
 		one.InputPath, one.OutputPath = item.Path, out
 		return engine.CutoutContext(ctx, one)
 	})

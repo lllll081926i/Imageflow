@@ -20,8 +20,8 @@ const (
 	DefaultMirror = "https://ghfast.top/"
 	// DefaultProxy 是系统代理探测不到时的备用地址，与设置页默认值一致。
 	DefaultProxy = "http://127.0.0.1:7890"
-	// maxModelBytes 是单个模型文件的上限。最大的内置模型 BiRefNet-lite 约 224 MB。
-	maxModelBytes int64 = 320 << 20
+	// 最大模型为 BEN3，下载时还要按各自登记的字节数单独限流。
+	maxModelBytes int64 = 434057333
 	// maxLibraryBytes 是 ONNX Runtime 压缩包的上限，实测 1.20.0 的 nupkg 约 104 MiB。
 	maxLibraryBytes int64 = 320 << 20
 )
@@ -163,7 +163,7 @@ func DownloadModel(ctx context.Context, modelsDir, name string, options Download
 	}
 	defer os.RemoveAll(stage)
 	tempPath := filepath.Join(stage, "download.part")
-	hash, size, err := fetch(ctx, client, address, tempPath, spec.Size, maxModelBytes, progress)
+	hash, size, err := fetch(ctx, client, address, tempPath, spec.Size, min(spec.Size, maxModelBytes), progress)
 	if err != nil {
 		return "", err
 	}

@@ -23,15 +23,15 @@ func (e *Error) Error() string { return e.Message }
 
 // 错误码。与 onnxrt 的分类保持同名，界面只需一套映射。
 const (
-	CodeEngineMissing  = "ENGINE_MISSING"
-	CodeEngineFailed   = "ENGINE_FAILED"
-	CodeModelMissing   = "MODEL_MISSING"
-	CodeModelInvalid   = "MODEL_INVALID"
+	CodeEngineMissing   = "ENGINE_MISSING"
+	CodeEngineFailed    = "ENGINE_FAILED"
+	CodeModelMissing    = "MODEL_MISSING"
+	CodeModelInvalid    = "MODEL_INVALID"
 	CodeVersionMismatch = "VERSION_MISMATCH"
-	CodeInputFailed    = "INPUT_FAILED"
-	CodeOutputFailed   = "OUTPUT_FAILED"
-	CodeCancelled      = "CANCELLED"
-	CodeBadRequest     = "BAD_REQUEST"
+	CodeInputFailed     = "INPUT_FAILED"
+	CodeOutputFailed    = "OUTPUT_FAILED"
+	CodeCancelled       = "CANCELLED"
+	CodeBadRequest      = "BAD_REQUEST"
 )
 
 func newError(code, format string, args ...any) *Error {
@@ -67,6 +67,9 @@ func Open(libraryPath, modelPath string, spec Spec) (*Engine, error) {
 	} else if info.Size() != spec.Size {
 		return nil, newError(CodeModelInvalid,
 			"模型文件大小为 %d 字节，规格要求 %d 字节，请重新下载", info.Size(), spec.Size)
+	}
+	if err := verifyModelFile(modelPath, spec); err != nil {
+		return nil, err
 	}
 	runtime_, err := onnxrt.Load(libraryPath)
 	if err != nil {

@@ -83,8 +83,8 @@ func TestLegacyMigrationArchivesManifestWhenOnlyLegacyModelsRemain(t *testing.T)
 		t.Fatal(err)
 	}
 	models, err := Models(root)
-	if err != nil || len(models) != 7 {
-		t.Fatalf("迁移后没有正常加载七个新模型：%v %v", models, err)
+	if err != nil || len(models) != len(UpscaylModels()) {
+		t.Fatalf("迁移后没有正常加载全部内置模型：%v %v", models, err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "imageflow-models.json")); !os.IsNotExist(err) {
 		t.Fatalf("只含旧模型的清单未移出：%v", err)
@@ -119,7 +119,7 @@ func TestCatalogueDoesNotOfferLegacyModelsEvenWithOldManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	models, err := Models(root)
-	if err != nil || len(models) != 7 {
+	if err != nil || len(models) != len(UpscaylModels()) {
 		t.Fatalf("目录仍提供旧模型：%v %v", models, err)
 	}
 	if _, err := DownloadComponent(context.Background(), root, legacy.Name, DownloadOptions{}, nil); err == nil {

@@ -15,6 +15,7 @@ type Options struct {
 	Despill float64
 	// Threshold 是蒙版二值化的分界值，0–255。0 表示不做二值化，保留软边。
 	Threshold int
+	Strokes   []Stroke
 }
 
 // DefaultOptions 是界面首次打开时的参数：轻度羽化、去白边，不二值化。
@@ -93,6 +94,7 @@ func Apply(source image.Image, mask []uint8, spec Spec, side int, options Option
 	if options.Threshold > 0 {
 		binarize(alpha, options.Threshold)
 	}
+	retouch(alpha, width, height, options.Strokes)
 	if options.Feather > 0 {
 		featherInto(alpha, alpha, width, height, options.Feather)
 	}

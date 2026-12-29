@@ -37,6 +37,35 @@ func ExpectedOutputSize(width, height, scale, customWidth int, double bool) (int
 	return targetSize(width, height, scale, customWidth)
 }
 
+// PlanSize 同时校验每一轮的原生画布和最终尺寸，预检与实际执行共用。
+func PlanSize(w, h, scale, customWidth int, double bool, native int) (int, int, error) {
+	if native < 2 || native > 4 {
+		return 0, 0, newError(CodeBadRequest, "无效的模型原生倍率")
+	}
+	if scale == 0 {
+		scale = native
+	}
+	tw, th, err := ExpectedOutputSize(w, h, scale, customWidth, double)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := output.CheckSize(w*native, h*native); err != nil {
+		if native > 2 && output.CheckSize(w*2, h*2) == nil {
+			return 0, 0, newError(CodeBadRequest, "%d× 原生输出超限，请选原生 2× 模型", native)
+		}
+		return 0, 0, newError(CodeBadRequest, "原生输出超限，请先缩小原图：%v", err)
+	}
+	if double {
+		if _, _, err := targetSize(w, h, scale, 0); err != nil {
+			return 0, 0, err
+		}
+		if err := output.CheckSize(w*scale*native, h*scale*native); err != nil {
+			return 0, 0, newError(CodeBadRequest, "第二次推理原生输出超限，请降低首轮倍率或关闭双重放大")
+		}
+	}
+	return tw, th, nil
+}
+
 func runDouble(ctx context.Context, req Request) (*Report, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, newError(CodeCancelled, "已取消")
@@ -46,15 +75,6 @@ func runDouble(ctx context.Context, req Request) (*Report, error) {
 		return nil, newError(CodeBadRequest, "输入图像无效：%v", err)
 	}
 	scale := req.Scale
-	if scale == 0 {
-		scale = 4
-	}
-	if scale < 1 || scale > 16 {
-		return nil, newError(CodeBadRequest, "倍率必须介于 1 与 16")
-	}
-	if _, _, err := ExpectedOutputSize(width, height, scale, req.CustomWidth, true); err != nil {
-		return nil, err
-	}
 	models, err := Models(req.ModelsRoot)
 	if err != nil {
 		return nil, newError(CodeModelMissing, "模型清单无效：%v", err)
@@ -63,8 +83,12 @@ func runDouble(ctx context.Context, req Request) (*Report, error) {
 	for _, model := range models {
 		if model.Name == req.Model {
 			found = true
-			if err := output.CheckSize(width*scale*model.Scale, height*scale*model.Scale); err != nil {
-				return nil, newError(CodeBadRequest, "第二次推理原生输出超限：%v", err)
+			if scale == 0 {
+				scale = model.Scale
+				req.Scale = scale
+			}
+			if _, _, err := PlanSize(width, height, scale, req.CustomWidth, true, model.Scale); err != nil {
+				return nil, err
 			}
 		}
 	}

@@ -444,7 +444,7 @@ func Run(ctx context.Context, req Request) (*Report, error) {
 	if scale < 1 || scale > 16 || model.Scale < 2 || model.Scale > 4 {
 		return nil, newError(CodeBadRequest, "倍率必须介于 1 与 16")
 	}
-	targetWidth, targetHeight, err := targetSize(inputWidth, inputHeight, scale, req.CustomWidth)
+	targetWidth, targetHeight, err := PlanSize(inputWidth, inputHeight, scale, req.CustomWidth, false, model.Scale)
 	if err != nil {
 		return nil, err
 	}
@@ -454,12 +454,6 @@ func Run(ctx context.Context, req Request) (*Report, error) {
 	gpuIDs, err := validateGPUIds(req.GPUs)
 	if err != nil {
 		return nil, err
-	}
-	if err := output.CheckSize(inputWidth*model.Scale, inputHeight*model.Scale); err != nil {
-		return nil, newError(CodeBadRequest, "原生输出超限：%v", err)
-	}
-	if err := output.CheckSize(targetWidth, targetHeight); err != nil {
-		return nil, newError(CodeBadRequest, "目标输出超限：%v", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(req.OutputPath), 0o755); err != nil {
 		return nil, newError(CodeBadRequest, "输出目录不可用：%v", err)
@@ -477,7 +471,12 @@ func Run(ctx context.Context, req Request) (*Report, error) {
 	if removeInput {
 		defer os.Remove(inputPath)
 	}
-	temporary, err := os.CreateTemp(filepath.Dir(req.OutputPath), ".imageflow-upscale-*."+format)
+	// 需要二次缩放、恢复透明度或设置质量时，只在最终保存时做一次有损编码。
+	engineFormat := format
+	if targetWidth != inputWidth*model.Scale || targetHeight != inputHeight*model.Scale || req.Compression > 0 || (!inputOpaque && format != "jpg") {
+		engineFormat = "png"
+	}
+	temporary, err := os.CreateTemp(filepath.Dir(req.OutputPath), ".imageflow-upscale-*."+engineFormat)
 	if err != nil {
 		return nil, newError(CodeEngineFailed, "创建临时输出失败：%v", err)
 	}
@@ -506,7 +505,7 @@ func Run(ctx context.Context, req Request) (*Report, error) {
 		"-o", temporaryPath,
 		"-m", model.Dir(req.ModelsRoot),
 		"-n", model.engineName(),
-		"-f", format,
+		"-f", engineFormat,
 	}
 	// The scale flag is the model's native factor: passing anything else makes the
 	// engine fail or silently use its own, so it is never mapped from the UI.
@@ -570,7 +569,7 @@ func Run(ctx context.Context, req Request) (*Report, error) {
 	}
 	width, height := cfg.Width, cfg.Height
 	if err != nil || width != inputWidth*model.Scale || height != inputHeight*model.Scale ||
-		!strings.EqualFold(strings.TrimPrefix(actualFormat, "."), format) && !(format == "jpg" && strings.EqualFold(actualFormat, "jpeg")) {
+		!strings.EqualFold(strings.TrimPrefix(actualFormat, "."), engineFormat) && !(engineFormat == "jpg" && strings.EqualFold(actualFormat, "jpeg")) {
 		return nil, newError(CodeVerifyFailed, "引擎输出格式或尺寸不正确：%dx%d %s（%v）", width, height, actualFormat, err)
 	}
 	needsAlphaRestore := format != "jpg" && !inputOpaque
@@ -591,7 +590,11 @@ func Run(ctx context.Context, req Request) (*Report, error) {
 		if resized {
 			finalImage = imaging.Resize(finalImage, targetWidth, targetHeight, imaging.Lanczos)
 		}
-		if resized || alphaRestored || req.Compression > 0 {
+		if resized || alphaRestored || req.Compression > 0 || engineFormat != format {
+			if engineFormat != format {
+				temporaryPath = strings.TrimSuffix(temporaryPath, ".png") + "." + format
+				defer os.Remove(temporaryPath)
+			}
 			if err := codec.SaveContext(runCtx, finalImage, temporaryPath, codec.SaveOptions{Quality: max(1, 100-req.Compression), SRGB: true}); err != nil {
 				if runCtx.Err() != nil {
 					return nil, newError(CodeCancelled, "已取消")
@@ -667,9 +670,7 @@ var (
 	Registry = defaultRegistry()
 )
 
-// defaultRegistry is the shipping catalogue: the seven Upscayl v2.15.0 models with
-// their fixed download hashes. The app ships no weights; a model is only usable
-// after its installed files match the recorded SHA256.
+// 内置清单仅登记模型，下载并校验成功后才可用。
 func defaultRegistry() []Model {
 	return UpscaylModels()
 }
