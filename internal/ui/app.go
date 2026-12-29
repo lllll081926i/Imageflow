@@ -79,6 +79,7 @@ type App struct {
 	// searchQuery 保存首页工具搜索，不改变侧栏导航。
 	searchQuery string
 	recentTools []string
+	homeOutfit  int // 本次启动选用的装扮，零值随时段变化。
 	// collapsedGroups holds the sidebar groups the user folded away, keyed by
 	// group. A missing key means open.
 	collapsedGroups map[string]bool

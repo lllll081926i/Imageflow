@@ -8,7 +8,7 @@
 
 | 模块 | 版本 | 用途 | 许可证（上游仓库） | 是否随包分发 | 备注 |
 |---|---|---|---|---|---|
-| `github.com/egoist/mygo` | v1.0.0-beta.14 | 原生 GUI、窗口、对话框、shell、更新 | 见上游仓库 LICENSE | 是（编译进主程序） | 版本由 `go.mod` 锁定；升级必须同步本表 |
+| `github.com/egoist/mygo` | v1.0.0-beta.18 | 原生 GUI、窗口、对话框、shell、更新 | 见上游仓库 LICENSE | 是（编译进主程序） | 版本由 `go.mod` 锁定；升级必须同步本表 |
 | `github.com/disintegration/imaging` | v1.6.2 | 缩放、裁剪、旋转、翻转、模糊 | MIT | 是 | 几何内核主力 |
 | `github.com/ebitengine/purego` | v0.11.3 | 加载 jpegli / webp / avif / heic / onnxruntime 动态库 | Apache-2.0 | 是 | 直接依赖；不引入 cgo |
 | `golang.org/x/image` | v0.47.0 | `draw` 插值、`bmp`/`tiff` 编解码、`font`/`opentype`/`sfnt` 字体渲染 | BSD-3-Clause | 是 | 字体渲染路径 |
@@ -37,7 +37,7 @@
 | `github.com/cloudflare/circl` | v1.6.2 | mygo 构建工具（不编译进主程序） | BSD-3-Clause |
 | `github.com/go-text/typesetting` | v0.3.5 | pdfcpu | MIT / BSD 混合 |
 | `github.com/hhrutter/tiff` | v1.0.7 | pdfcpu | BSD-3-Clause |
-| `github.com/klauspost/compress` | v1.18.6 | mygo 构建工具（不编译进主程序） | BSD-3-Clause |
+| `github.com/klauspost/compress` | v1.20.5 | mygo 构建工具（不编译进主程序） | BSD-3-Clause |
 | `github.com/mattn/go-runewidth` | v0.0.31 | pdfcpu | MIT |
 | `github.com/phpdave11/gofpdi` | v1.0.14-0.20211212211723-1f10f9844311 | gopdf | MIT |
 | `github.com/pkg/errors` | v0.8.1 | pdfcpu | BSD-2-Clause |
@@ -58,7 +58,7 @@
 
 ## 3.1 内嵌图标资源（Kubai Icons）
 
-界面图标来自 [Kubai Icons](https://icons.kubai.design/) 线性风格。上游 MyGo 包 v0.30.0（`github.com/kubai087/kubai-icons/packages/mygo/line`）针对 MyGo 1.0 之前 API，与当前 MyGo 1.0 beta.14 不兼容，因此将运行时（`bend.go`、`cut.go`、`icon.go`、`line.go`、`motion.go`）与所用 89 个图标的压缩数据（`icons_gen.go`）内嵌到 `internal/kubai/`，仅重写视图接入层（`internal/icons/`）。不新增 Go 模块依赖。
+界面图标来自 [Kubai Icons](https://icons.kubai.design/) 线性风格。上游 MyGo 包 v0.30.0（`github.com/kubai087/kubai-icons/packages/mygo/line`）针对 MyGo 1.0 之前 API，与当前 MyGo 1.0 beta.18 不兼容，因此将运行时（`bend.go`、`cut.go`、`icon.go`、`line.go`、`motion.go`）与所用 89 个图标的压缩数据（`icons_gen.go`）内嵌到 `internal/kubai/`，仅重写视图接入层（`internal/icons/`）。不新增 Go 模块依赖。
 
 | 文件 | 来源 | 许可证 | 备注 |
 |---|---|---|---|

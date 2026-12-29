@@ -88,16 +88,22 @@ func TestActiveStudioGroupCanFoldAndReopen(t *testing.T) {
 	}
 }
 
-func TestHomeCardsAreLarger(t *testing.T) {
-	for _, width := range []int{960, 1440} {
+func TestHomeQuickToolsFitOneRow(t *testing.T) {
+	for _, width := range []int{960, 1080, 1440} {
 		app := newTestApp(t)
 		app.windowWidth = float32(width)
 		tester := myui.NewTester(func() {
 			app.homePage(newStyle(false))
 		}, float32(width), 900)
-		card, found := tester.AccessByRole(myui.RoleButton, "图片压缩")
-		if !found || card.Bounds.H < 132 || card.Bounds.W < 240 {
-			t.Fatalf("宽度 %d：首页卡片过小：%+v", width, card)
+		var top float32
+		for i, id := range homeFavourites {
+			card, found := tester.AccessByRole(myui.RoleButton, app.Tools[app.toolIndex(id)].Name())
+			if i == 0 {
+				top = card.Bounds.Y
+			}
+			if !found || card.Bounds.Y != top || card.Bounds.H < 100 || card.Bounds.W < 110 {
+				t.Fatalf("宽度 %d 的常用入口布局错误：%+v", width, card)
+			}
 		}
 	}
 }

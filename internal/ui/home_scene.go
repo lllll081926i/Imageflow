@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"math"
 	"time"
 
@@ -9,7 +10,9 @@ import (
 	"github.com/lllll081926i/imageflow-go/internal/icons"
 )
 
-var lakeTitles = [...]string{"把晴天装进相框", "捡一片橘子晚霞", "今晚，星星很近"}
+const lakeHeight = 260
+
+var lakeTitles = [...]string{"日光", "晚霞", "星夜"}
 
 var expressionCurve = ui.Animation{Duration: 185 * time.Millisecond, Ease: ui.EaseInOut}
 
@@ -26,12 +29,17 @@ func lakeSceneAt(now time.Time) int {
 	}
 }
 
-func (a *App) homePostcard(st style) {
-	a.homePostcardAt(st, time.Now)
+func (a *App) homePostcard(st style, h *homeSearch) {
+	a.homePostcardAt(st, h, time.Now)
 }
 
-// 按本地时钟整分校准，系统休眠或手动调时后不累计偏差。
-func (a *App) homePostcardAt(st style, now func() time.Time) {
+// 限制角色宽度，给搜索区和纸船留出独立的命中范围。
+func friendScale(r ui.Rect) float32 { return min(r.H/lakeHeight, r.W/852) }
+
+const friendCenter = .798
+const boatCenter = .551
+
+func (a *App) homePostcardAt(st style, h *homeSearch, now func() time.Time) {
 	current := now()
 	initial := lakeSceneAt(current)
 	selected := ui.NewSignal(initial)
@@ -66,10 +74,25 @@ func (a *App) homePostcardAt(st style, now func() time.Time) {
 		})
 	}
 	schedule(current)
+
 	var from, to friendFace
 	blend := ui.NewAnimated(1, expressionCurve)
-	response := ui.NewSignal(friendIdle)
+	response := ui.NewSignal("")
+	look := ui.NewSignal(a.homeOutfit)
+	outfit := ui.NewMemo(func() int {
+		if id := look.Get(); id != 0 {
+			return id
+		}
+		return selected.Get() + 1
+	})
 	var banner ui.Element
+	var reset func()
+	ui.OnCleanup(func() {
+		cancel()
+		if reset != nil {
+			reset()
+		}
+	})
 	express := func(mood friendMood) {
 		from, to = from.toward(to, blend.Peek()), friendFaces[mood]
 		if reduced() {
@@ -80,69 +103,23 @@ func (a *App) homePostcardAt(st style, now func() time.Time) {
 		blend.Jump(0)
 		blend.Set(1)
 	}
+	var effect friendEffect
 	var hit friendMood
 	nextGreeting := friendHappy
-	var reset func()
-	ui.OnCleanup(func() {
-		cancel()
+	lastHit := friendIdle
+	repeats := 0
+	var lastTouch time.Time
+	respond := func(mood friendMood, fx friendEffect, message string) {
 		if reset != nil {
 			reset()
 		}
-	})
-	banner = ui.ButtonBase().Group().Key("home-postcard").Label("和看板娘打招呼").FocusRingColor(st.Brand).FocusRingOffset(3).Style(
-		s.Width(s.Fill), s.Height(func() float32 {
-			if size.Get().Height < 720 {
-				return 204
-			}
-			return 258
-		}),
-		s.Radius(20), s.Overflow(s.Clip), s.Cursor(s.CursorPointer), s.Align(s.Center), s.Justify(s.Start),
-		s.Padding(0, 32), s.Background(st.Recessed))
-	banner.OnPointerMove(func(px, py float32) {
-		if reduced() {
-			return
-		}
-		r := banner.Bounds()
-		if r.W <= 0 || r.H <= 0 {
-			return
-		}
-		x.Set(max(-1, min(1, (px/r.W-.76)*3)))
-		y.Set(max(-1, min(1, (py/r.H-.52)*2)))
-	}).OnHover(func(inside bool) {
-		if reduced() {
-			return
-		}
-		if inside {
-			tilt.Set(1)
-		} else {
-			x.Set(0)
-			y.Set(0)
-			tilt.Set(0)
-		}
-	}).OnPointer(func(ev ui.PointerEvent) {
-		if ev.Kind == ui.PointerRelease && ev.Button == 0 {
-			hit = friendHit(banner.Bounds(), ev.X, ev.Y, x.Peek(), bounce.Peek(), tilt.Peek())
-		}
-	}).OnClick(func() {
-		if reset != nil {
-			reset()
-		}
-		mood := hit
-		hit = friendIdle
-		if mood == friendIdle {
-			// 点击问候按钮和键盘激活都能看到全部表情。
-			mood = nextGreeting
-			nextGreeting++
-			if nextGreeting > friendLaugh {
-				nextGreeting = friendHappy
-			}
-			response.Set(friendHappy)
-		} else {
-			response.Set(mood)
-		}
+		effect = fx
+		lastTouch = ctx.Now()
+		response.Set(message)
 		express(mood)
+		banner.Repaint()
 		reset = ctx.After(greetingDuration, func() {
-			response.Set(friendIdle)
+			response.Set("")
 			express(friendIdle)
 		})
 		if reduced() {
@@ -150,10 +127,12 @@ func (a *App) homePostcardAt(st style, now func() time.Time) {
 		}
 		amplitude := float32(1)
 		switch mood {
-		case friendCozy:
-			amplitude = -.36
-		case friendWinkLeft, friendWinkRight:
+		case friendCozy, friendSleepy:
+			amplitude = -.38
+		case friendWinkLeft, friendWinkRight, friendShy:
 			amplitude = .48
+		case friendPout:
+			amplitude = .24
 		}
 		bounce.Play([]ui.Keyframe{
 			{At: 0, Value: bounce.Peek()},
@@ -162,71 +141,193 @@ func (a *App) homePostcardAt(st style, now func() time.Time) {
 			{At: 515 * time.Millisecond, Value: -.055 * amplitude, Ease: ui.EaseInOut},
 			{At: 680 * time.Millisecond, Value: 0, Ease: ui.EaseOut},
 		})
-	})
+	}
+	greet := func() {
+		mood := hit
+		hit = friendIdle
+		if mood == friendIdle {
+			mood = nextGreeting
+			nextGreeting++
+			if nextGreeting > friendCurious {
+				nextGreeting = friendHappy
+			}
+			lastHit = friendIdle
+		} else {
+			if lastHit == mood && ctx.Now().Sub(lastTouch) < greetingDuration {
+				repeats++
+			} else {
+				repeats = 0
+			}
+			lastHit = mood
+			mood = repeatMood(mood, repeats)
+		}
+		reaction := friendReactions[mood]
+		if mood == friendHappy {
+			reaction.text = [...]string{"今天也要开心呀！", "一起看晚霞吧！", "今晚有颗星给你！"}[selected.Peek()]
+		}
+		respond(mood, reaction.fx, reaction.text)
+	}
+	start := ctx.Now()
+	dragging := ui.NewSignal(false)
+	var photo *ui.Bitmap
+	// 仅在预览或队列变化时读取已有缩略图，重绘时不解码原图。
 	ui.Effect(func() {
-		scene.Get()
-		x.Get()
-		y.Get()
-		tilt.Get()
-		bounce.Get()
-		blend.Get()
+		path := a.previewPathSig.Get()
+		_ = a.itemsRevSig.Get()
+		photo = nil
+		if path != "" {
+			if item, ok := a.Session.ItemByPath(path); ok {
+				photo = a.fileThumbs.bitmap(&item)
+			}
+		}
 		if banner.Valid() {
 			banner.Repaint()
 		}
 	})
-	banner.Draw(func(p *ui.Painter, r ui.Rect) {
-		if r.W < 1 || r.H < 1 {
+	lastCount := a.Session.Len()
+	ui.Watch(a.itemsRevSig.Get, func(uint64, uint64) {
+		total := a.Session.Len()
+		if total > lastCount && banner.Valid() && ctx.Now().Sub(lastTouch) > greetingDuration {
+			respond(friendCheer, fxStars, "收到新照片啦！")
+		}
+		lastCount = total
+	})
+	wrap := ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Height(func() float32 {
+		height := size.Get().Height
+		return max(210, min(height*.51, height-345, 520))
+	}), s.Radius(st.RadiusCard), s.Overflow(s.Clip), s.Align(s.Center))
+	wrap.OnFileDragOver(dragging.Set).OnFileDrop(func(files []string) { a.AddPaths(files) }).OnPointerMove(func(px, py float32) {
+		if reduced() {
 			return
 		}
-		p.Clip(r, 20, func() {
-			k := r.H / 260
-			p.Transform(ui.Scaling(k, k).Then(ui.Translation(r.X, r.Y)), func() {
-				drawLake(p, r.W/k, st.Dark, scene.Peek(), x.Peek(), y.Peek(), tilt.Peek(), bounce.Peek(), from.toward(to, blend.Peek()))
+		r := wrap.Bounds()
+		if r.W <= 0 || r.H <= 0 {
+			return
+		}
+		x.Set(max(-1, min(1, (px/r.W-friendCenter)*4)))
+		y.Set(max(-1, min(1, (py/r.H-.56)*2)))
+	}).OnHover(func(inside bool) {
+		if !inside {
+			x.Set(0)
+			y.Set(0)
+		}
+	})
+	wrap.Children(func() {
+		banner = ui.ButtonBase().Key("home-postcard").Label("和看板娘打招呼").FocusRingColor(st.Brand).Style(
+			s.Position(s.Absolute), s.Left(0), s.Top(0), s.Width(s.Fill), s.Height(s.Fill), s.Cursor(s.CursorPointer)).
+			OnHover(func(on bool) {
+				if on && !reduced() {
+					tilt.Set(1)
+				} else {
+					tilt.Set(0)
+				}
+			}).
+			OnPointer(func(ev ui.PointerEvent) {
+				if ev.Kind == ui.PointerRelease && ev.Button == 0 {
+					hit = friendHit(banner.Bounds(), ev.X, ev.Y, x.Peek(), bounce.Peek(), tilt.Peek())
+				}
+			}).OnClick(greet)
+		ui.Effect(func() {
+			scene.Get()
+			x.Get()
+			y.Get()
+			tilt.Get()
+			bounce.Get()
+			blend.Get()
+			outfit.Get()
+			if banner.Valid() {
+				banner.Repaint()
+			}
+		})
+		banner.Draw(func(p *ui.Painter, r ui.Rect) {
+			if r.W < 1 || r.H < 1 {
+				return
+			}
+			k := r.H / lakeHeight
+			frame := friendFrame{face: from.toward(to, blend.Peek()), outfit: outfit.Peek(), scale: friendScale(r) / k, photo: photo}
+			if !p.ReduceMotion() {
+				frame.seconds = p.Now().Sub(start).Seconds()
+				if age := p.Now().Sub(lastTouch); age >= 0 && age < greetingDuration {
+					frame.fx = effect
+					frame.progress = float32(age) / float32(greetingDuration)
+				}
+				// 空闲时仅更新插画，交互期间按显示器刷新率绘制。
+				if frame.fx != fxNone {
+					p.AnimationFrame()
+				} else {
+					p.RepaintAfter(time.Second / 30)
+				}
+			}
+			p.Clip(r, st.RadiusCard, func() {
+				p.Transform(ui.Scaling(k, k).Then(ui.Translation(r.X, r.Y)), func() {
+					drawLake(p, r.W/k, st.Dark, scene.Peek(), x.Peek(), y.Peek(), tilt.Peek(), bounce.Peek(), frame)
+				})
 			})
 		})
-	})
-	banner.Children(func() {
-		myColor := s.Hex("#233966")
-		if st.Dark {
-			myColor = s.Hex("#f3f7ff")
-		}
-		ui.Column().Style(s.Gap(14), s.Align(s.Start)).Children(func() {
-			ui.Row().Style(s.Gap(7), s.Align(s.Center)).Children(func() {
-				icons.View(icons.Image()).Style(s.Width(16), s.Height(16), s.TextColor(myColor))
-				ui.Text(func() string {
-					return "湖畔相册   ·   " + [...]string{"日光", "晚霞", "星夜"}[selected.Get()]
-				}).Style(s.FontSize(12), s.LetterSpacing(.6), s.FontWeight(600), s.TextColor(myColor))
-			})
-			ui.DynamicOn(selected.Get, func(i int) {
-				ui.Text(lakeTitles[i]).Style(s.FontSize(func() float32 {
-					if size.Get().Width < 1200 {
-						return 26
+		ui.ButtonBase().Label("摇一摇纸船").Style(s.Position(s.Absolute), s.Left(s.Percent(50)), s.Width(s.Percent(10)), s.Top(s.Percent(68)), s.Height(s.Percent(25)), s.Cursor(s.CursorPointer), s.Radius(16)).
+			OnClick(func() { respond(friendHappy, fxBoat, "小船出发啦！") })
+		ui.Box().Style(s.Width(s.Percent(4))).IgnoreInput(true)
+		ui.Column().Style(s.Width(s.Percent(48)), s.Gap(func() float32 { return min(26, size.Get().Height*.025) })).Children(func() {
+			ui.Text("今天想做点什么？").Style(s.FontSize(func() float32 { return min(44, max(28, size.Get().Width*.026)) }), s.FontWeight(700), s.TextColor(func() s.Color {
+				if st.Dark || selected.Get() == 2 {
+					return s.Hex("#f5f8ff")
+				}
+				if selected.Get() == 1 {
+					return s.Hex("#402e5b")
+				}
+				return s.Hex("#193961")
+			}), motionAttr(springSoftAttr))
+			a.homeSearchField(st, h)
+			ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Center)).Children(func() {
+				primaryButton(st, "打开图片", icons.Plus(), false, false, a.pickFiles).Disabled(a.runningSig.Get)
+				ghostButtonSized(st, "打开工程", icons.FolderOpen(), false, false, 42, 16, 16, 13.5, func() {
+					if idx := a.toolIndex(ToolStudio); idx >= 0 {
+						studio := a.Tools[idx].(*CollageStudioTool)
+						studio.ensure()
+						studio.projectAction(a, false, nil)
 					}
-					return 32
-				}), s.FontWeight(700), s.TextColor(myColor), motionAttr(s.Of(ui.Animate(&pageSwap), s.Enter(s.Y(4), s.Opacity(.45)))))
+				}).Style(s.Radius(st.RadiusControl))
+				ui.Text(func() string {
+					_ = a.itemsRevSig.Get()
+					if a.importingSig.Get() {
+						return "正在导入…"
+					}
+					if n := a.Session.Len(); n > 0 {
+						return fmt.Sprintf("已选 %d 张", n)
+					}
+					return "或直接拖入图片"
+				}).Style(s.SingleLine(true), s.FontSize(12.5), s.TextColor(func() s.Color {
+					if st.Dark || selected.Get() == 2 {
+						return s.Hex("#f2f6ff")
+					}
+					return s.Hex("#39486a")
+				}))
 			})
-			ui.Row().Style(s.Gap(12), s.Align(s.Center)).Children(func() {
-				ui.Row().Style(s.Padding(9, 16), s.Gap(8), s.Radius(20), s.Align(s.Center), s.Background(st.Card), s.Shadow(s.BoxShadow{Y: 3, Blur: 9, Color: s.RGBA(17, 52, 108, .10)}), motionAttr(springTapAttr), motionAttr(s.GroupHover(s.Y(-2)))).Children(func() {
-					icons.View(icons.Sparkles()).Style(s.Width(14), s.Height(14), s.TextColor(st.BrandText))
-					ui.Text("打个招呼").Style(s.FontSize(13), s.FontWeight(600), s.TextColor(st.BrandText))
-				})
-				ui.Show(func() bool { return response.Get() != friendIdle }, func() {
-					ui.Text(func() string {
-						switch response.Get() {
-						case friendCozy:
-							return "再摸一下嘛～"
-						case friendWinkLeft, friendWinkRight:
-							return "好痒呀！"
-						case friendSurprised:
-							return "咦？怎么啦？"
-						case friendLaugh:
-							return "咔嚓，合个影！"
-						}
-						return [...]string{"今天也要开心呀！", "一起看晚霞吧！", "今晚有颗星给你！"}[selected.Get()]
-					}).Style(
-						s.FontSize(13), s.FontWeight(600), s.TextColor(myColor), s.NoWrap(true),
-						motionAttr(s.Of(ui.Animate(&pageSwap), s.Enter(s.X(-5), s.Opacity(0)), s.Exit(s.Y(-3), s.Opacity(0)))))
-				})
+		})
+		ui.Show(func() bool { return response.Get() != "" }, func() {
+			ui.Row().Style(s.Position(s.Absolute), s.Left(s.Percent(54)), s.Top(s.Percent(31)), s.Padding(9, 14),
+				s.Radius(16), s.Background(st.Card), s.Shadow(s.BoxShadow{Y: 4, Blur: 12, Color: st.CardShadow}),
+				motionAttr(s.Of(ui.Animate(&pageSwap), s.Enter(s.Y(8), s.Opacity(0)), s.Exit(s.Y(-4), s.Opacity(0))))).IgnoreInput(true).Children(func() {
+				ui.Text(response.Get).Style(s.FontSize(13), s.FontWeight(600), s.TextColor(st.BrandText), s.NoWrap(true))
+			})
+		})
+		ui.ButtonBase().Label("看板娘装扮").Tooltip(func() string { return lakeTitles[selected.Get()] + " · " + friendLooks[outfit.Get()] }).
+			Style(s.Position(s.Absolute), s.Top(16), s.Right(18), s.Width(36), s.Height(36), s.Radius(18), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
+				s.Background(s.RGBA(st.Card.R, st.Card.G, st.Card.B, .82)), s.Hover(s.Background(st.Card)), motionAttr(springTapAttr), motionPressedScale(.95)).
+			Menu(func(m *ui.Menu) {
+				for id, label := range friendLooks {
+					m.Item(label).Checked(look.Peek() == id).OnClick(func() {
+						a.homeOutfit = id
+						look.Set(id)
+						respond(friendLaugh, fxStars, "换好啦！")
+					})
+				}
+			}).Children(func() { icons.View(icons.Palette()).Style(s.Width(18), s.Height(18), s.TextColor(st.BrandText)) })
+		ui.Show(dragging.Get, func() {
+			ui.Row().Style(s.Position(s.Absolute), s.Left(6), s.Top(6), s.Right(6), s.Bottom(6),
+				s.Align(s.Center), s.Justify(s.Center), s.Radius(st.RadiusCard), s.Background(s.RGBA(st.Card.R, st.Card.G, st.Card.B, .9)), s.BorderColor(st.Brand), s.BorderWidth(2), homeEnter()).
+				IgnoreInput(true).Children(func() {
+				ui.Text("松开以添加图片").Style(s.FontSize(20), s.FontWeight(600), s.TextColor(st.BrandText))
 			})
 		})
 	})
@@ -261,26 +362,32 @@ var paperBend = ui.MustParsePath("M-38 -15 L0 -5 L-20 3Z")
 var glint = ui.MustParsePath("M0 -11 Q1 -1 9 0 Q1 1 0 11 Q-1 1 -9 0 Q-1 -1 0 -11Z")
 var puff = ui.MustParsePath("M0 0 Q-2 -10 15 -10 C19 -34 49 -31 54 -14 Q72 -19 75 -6 Q88 -7 90 0Z")
 
-func drawLake(p *ui.Painter, w float32, dark bool, t, gx, gy, tilt, jump float32, face friendFace) {
+func drawLake(p *ui.Painter, w float32, dark bool, t, gx, gy, tilt, jump float32, frame friendFrame) {
 	c := lakeMix(t)
 	glass := mixColor(c.haze, s.Hex("#ffffff"), .54)
+	night := max(float32(0), 1-float32(math.Abs(math.Remainder(float64(t)-2, 3))))
 	if dark {
 		glass = s.Hex("#202e54")
+	} else {
+		glass = mixColor(glass, s.Hex("#172957"), night)
 	}
 	white := s.RGB(255, 255, 255)
 	r := ui.Rect{W: w, H: 260}
 	p.FillGradient(r, ui.LinearGradient{From: c.sky, To: c.haze, Angle: 180, End: .60}, 0)
-	sunX := w*.524 + gx*3
-	sunY := float32(65+15*math.Cos(float64(t-1)*math.Pi*2/3)) + gy*2
-	dot(p, sunX, sunY, 45, s.RGBA(255, 250, 222, .17))
+	wave := func(period, offset float64) float32 {
+		return float32(math.Sin(frame.seconds*2*math.Pi/period + offset))
+	}
+	sunX := w*.602 + gx*3
+	sunY := float32(51+12*math.Cos(float64(t-1)*math.Pi*2/3)) + gy*2
+	dot(p, sunX, sunY, 45+wave(6, 0)*3, s.RGBA(255, 250, 222, .17))
 	dot(p, sunX, sunY, 33, s.RGBA(255, 251, 224, .3))
 	dot(p, sunX, sunY, 25, c.light)
 	for i, v := range [][3]float32{{.31, 64, .95}, {.55, 90, .62}, {.84, 45, .7}, {.935, 97, 1.2}, {.37, 99, .48}} {
-		p.Transform(ui.Scaling(v[2], v[2]).Then(ui.Translation(w*v[0]-gx*float32(4+i), v[1])), func() { p.FillPath(puff, s.RGBA(255, 255, 255, .50)) })
+		p.Transform(ui.Scaling(v[2], v[2]).Then(ui.Translation(w*v[0]-gx*float32(4+i)+wave(31, float64(i))*19, v[1])), func() { p.FillPath(puff, s.RGBA(255, 255, 255, .48-.32*night)) })
 	}
 	for i := 0; i < 18; i++ {
 		x, y := w*float32((i*67+3)%100)/100, float32(14+(i*43)%98)
-		k := float32(.24) + float32(i%4)*.08 + max(0, jump)*.28
+		k := float32(.24) + float32(i%4)*.08 + max(0, jump)*.28 + wave(4.6, float64(i)*1.4)*.12
 		p.Transform(ui.Scaling(k, k).Then(ui.Translation(x+gx*3, y+gy*3)), func() { p.FillPath(glint, white) })
 	}
 	for i, col := range []s.Color{c.back, c.front} {
@@ -297,27 +404,16 @@ func drawLake(p *ui.Painter, w float32, dark bool, t, gx, gy, tilt, jump float32
 	}
 	p.FillGradient(ui.Rect{Y: 157, W: w, H: 104}, ui.LinearGradient{From: c.water, To: c.deep, Angle: 180}, 0)
 	for i := 0; i < 27; i++ {
-		px := w*float32((i*41+13)%100)/100 + gx*6
+		px := w*float32((i*41+13)%100)/100 + gx*6 + wave(6, float64(i))*7
 		py := float32(161 + (i*13)%88)
 		p.Fill(ui.Rect{X: px, Y: py, W: float32(14 + (i*17)%51), H: 2}, s.RGBA(255, 255, 255, .42), 1)
 	}
 	for i := 0; i < 9; i++ {
-		length := float32(8 + (i*19)%41)
+		length := float32(8+(i*19)%41) + wave(3.6, float64(i))*6
 		p.Fill(ui.Rect{X: sunX - length/2 + float32((i*7)%13) - 6, Y: 161 + float32(i)*6, W: length, H: 2.6}, c.light, 2)
 	}
-	// 折纸船和倒影随视差轻轻摆动。
-	boatX, boatY := w*.414+gx*15, 200+gy*2-3*jump
-	p.Transform(ui.Rotation(gx*4+tilt*3-2).Around(boatX, boatY), func() {
-		p.Fill(ui.Rect{X: boatX - 28, Y: boatY + 7, W: 66, H: 3}, s.RGBA(255, 255, 255, .65), 2)
-		p.Transform(ui.Translation(boatX, boatY), func() {
-			p.FillPath(paperSail, white)
-			p.FillPath(paperFold, c.back)
-			p.FillPath(paperHull, white)
-			p.FillPath(paperBend, c.haze)
-		})
-	})
 	var shore ui.Path
-	shore.MoveTo(w*.40, 263).QuadTo(w*.62, 203, w*.74, 221).QuadTo(w*.94, 228, w+10, 153).LineTo(w+10, 265).Close()
+	shore.MoveTo(w*.58, 263).QuadTo(w*.67, 203, w*.74, 221).QuadTo(w*.94, 228, w+10, 153).LineTo(w+10, 265).Close()
 	p.FillPath(&shore, c.shore)
 	for i := 0; i < 13; i++ {
 		x := w*(.9+float32(i)*.01) - gx*9
@@ -326,13 +422,15 @@ func drawLake(p *ui.Painter, w float32, dark bool, t, gx, gy, tilt, jump float32
 		tree.MoveTo(x, y).LineTo(x-17, y+49).LineTo(x-9, y+46).LineTo(x-25, y+83).LineTo(x+25, y+83).LineTo(x+9, y+46).LineTo(x+17, y+49).Close()
 		p.FillPath(&tree, c.shore)
 	}
-	p.FillGradient(r, ui.LinearGradient{From: glass, To: s.RGBA(glass.R, glass.G, glass.B, 0), Angle: 90, Start: .16, End: .56}, 0)
-	cx := w*.765 + gx*5
-	p.Transform(ui.Translation(cx-150, 5-9*jump-2*tilt), func() { drawLogoFriend(p, c, gx, gy, tilt, jump, face) })
+	p.FillGradient(r, ui.LinearGradient{From: glass, To: s.RGBA(glass.R, glass.G, glass.B, 0), Angle: 90, Start: .17, End: .57}, 0)
+	sway := wave(7.3, 0)
+	boatX, boatY := w*boatCenter+gx*4+sway*5, 218+gy*2-2*wave(3.6, 0)
+	frame.drawBoat(p, boatX, boatY, sway, c)
+	frame.draw(p, w*friendCenter, c, gx, gy, tilt, jump)
 	for i := 0; i < 35; i++ {
-		px := w*(.48+float32((i*37)%53)/100) - gx*12
+		px := w*(.62+float32((i*37)%39)/100) - gx*12
 		py := float32(244 + (i*i*7+i*13)%22)
-		if px > w*.65 && px < w*.86 {
+		if px > w*.65 && px < w*.91 {
 			py += 20
 		}
 		radius := float32(8 + (i*i*7+i*3)%17)

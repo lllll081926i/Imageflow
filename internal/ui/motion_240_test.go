@@ -96,6 +96,8 @@ func TestPreviewZoomGlidesAndSettles(t *testing.T) {
 func TestScrollStateSurvivesPageSwitch(t *testing.T) {
 	a := newTestApp(t)
 	a.ShowHome = true
+	// 默认入口收在首屏，用长搜索结果验证滚动位置恢复。
+	a.searchQuery = "图"
 	a.Sync()
 	tt := myui.NewTester(a.View, 1440, 900)
 	tt.Frame()
@@ -104,7 +106,7 @@ func TestScrollStateSurvivesPageSwitch(t *testing.T) {
 		t.Fatalf("首页内容不可滚动：MaxY=%v", state.MaxY())
 	}
 	// 新版本提供的 SendScroll 可以按真实滚轮的精度与相位注入事件。
-	tt.SendScroll(myui.Point{X: 800, Y: 500}, myui.ScrollEvent{DY: 240, Precise: true})
+	tt.SendScroll(myui.Point{X: 800, Y: 620}, myui.ScrollEvent{DY: 240, Precise: true})
 	tt.Frame()
 	scrolled := state.Y()
 	if scrolled <= 0 {
@@ -133,6 +135,7 @@ func TestScrollStateSmoothAndReducedMotion(t *testing.T) {
 	run := func(reduced bool) (mid, final, target float32, frames int) {
 		a := newTestApp(t)
 		a.ShowHome = true
+		a.searchQuery = "图"
 		a.Sync()
 		tt := myui.NewTesterWith(a.View, 1440, 900, myui.TesterOptions{ReduceMotion: reduced})
 		tt.Frame()

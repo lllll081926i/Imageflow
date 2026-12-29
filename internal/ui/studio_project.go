@@ -169,6 +169,7 @@ func (t *CollageStudioTool) projectAction(a *App, save bool, refresh func()) {
 		return
 	}
 	window := a.Window
+	fromHome := !save && a.ShowHome
 	original := t.snapshotStudio()
 	filters := []mygo.FileFilter{{Name: "ImageFlow 画布工程", Extensions: []string{"iflow"}}}
 	t.projectJob.requestWithApply(a, fmt.Sprint(time.Now().UnixNano()), func(ctx context.Context) (studioSnapshot, error) {
@@ -203,7 +204,7 @@ func (t *CollageStudioTool) projectAction(a *App, save bool, refresh func()) {
 			a.SetStatus("已保存工程和图片素材")
 			return
 		}
-		if a.ActiveTool() != t || a.ShowHome || a.ShowSettings || !studioSnapshotsEqual(original, t.snapshotStudio()) {
+		if a.ShowHome != fromHome || (!fromHome && a.ActiveTool() != t) || a.ShowSettings || !studioSnapshotsEqual(original, t.snapshotStudio()) {
 			a.SetStatus("画布已变化，请重新打开工程")
 			return
 		}
@@ -211,8 +212,12 @@ func (t *CollageStudioTool) projectAction(a *App, save bool, refresh func()) {
 		t.applyStudioSnapshot(snap)
 		t.preset = ""
 		t.recordHistory()
-		refresh()
-		a.syncPanelControls()
+		if fromHome {
+			a.openTool(a.toolIndex(ToolStudio))
+		} else {
+			refresh()
+			a.syncPanelControls()
+		}
 		a.SetStatus("已打开工程，可撤销返回原画布")
 	})
 }

@@ -30,6 +30,12 @@ const (
 	friendWinkRight
 	friendSurprised
 	friendLaugh
+	friendShy
+	friendPout
+	friendSleepy
+	friendKiss
+	friendCheer
+	friendCurious
 )
 
 // 使用插画的 260 高度坐标系。左右以观看者视角为准。
@@ -37,8 +43,9 @@ func friendHit(r ui.Rect, px, py, gaze, jump, tilt float32) friendMood {
 	if r.H <= 0 || px < 0 || px >= r.W || py < 0 || py >= r.H {
 		return friendIdle
 	}
-	x := (px-r.W*.765)*260/r.H - gaze*5
-	y := py*260/r.H - (5 - 9*jump - 2*tilt)
+	k := friendScale(r)
+	x := (px-r.W*friendCenter)/k - gaze*5
+	y := lakeHeight - (r.H-py)/k - (5 - 9*jump - 2*tilt)
 	switch {
 	case x < -115 || x > 115 || y < 12:
 		return friendIdle
@@ -59,7 +66,7 @@ func friendHit(r ui.Rect, px, py, gaze, jump, tilt float32) friendMood {
 
 // 各部位共用一个进度，连点时从当前表情接续。
 type friendFace struct {
-	left, right, curve, grin, round, blush float32
+	left, right, curve, grin, round, blush, pout, kiss, brow float32
 }
 
 var friendFaces = [...]friendFace{
@@ -70,13 +77,19 @@ var friendFaces = [...]friendFace{
 	friendWinkRight: {right: 1, curve: -11, grin: .65, blush: .7},
 	friendSurprised: {round: 1, blush: .35},
 	friendLaugh:     {left: 1, right: 1, curve: -14, grin: 1, blush: 1},
+	friendShy:       {left: .29, right: .29, blush: 1, brow: .8},
+	friendPout:      {pout: 1, blush: .95, brow: -1, left: .18, right: .18},
+	friendSleepy:    {left: 1, right: 1, curve: 5, round: .85},
+	friendKiss:      {left: 1, right: 1, curve: -8, kiss: 1, blush: 1},
+	friendCheer:     {left: .43, right: .43, grin: 1, blush: .9, brow: .45},
+	friendCurious:   {left: .2, right: .05, round: .68, brow: 1},
 }
 
 func (f friendFace) toward(to friendFace, t float32) friendFace {
 	mix := func(a, b float32) float32 { return a + (b-a)*t }
 	return friendFace{
 		left: mix(f.left, to.left), right: mix(f.right, to.right), curve: mix(f.curve, to.curve),
-		grin: mix(f.grin, to.grin), round: mix(f.round, to.round), blush: mix(f.blush, to.blush),
+		grin: mix(f.grin, to.grin), round: mix(f.round, to.round), blush: mix(f.blush, to.blush), pout: mix(f.pout, to.pout), kiss: mix(f.kiss, to.kiss), brow: mix(f.brow, to.brow),
 	}
 }
 
@@ -85,6 +98,10 @@ func (f friendFace) draw(p *ui.Painter, ink s.Color, gx, gy float32) {
 	for i, closed := range [...]float32{f.left, f.right} {
 		side := float32(2*i - 1)
 		x, y := 150+side*42+gx*5, 164+gy*4
+		if f.brow != 0 {
+			lift := f.brow * side * 4
+			p.Line(x-6, 144-lift, x+6, 144+lift, 2, s.RGBA(ink.R, ink.G, ink.B, max(f.brow, -f.brow)))
+		}
 		w := 10 + 3*f.blush
 		p.Fill(ui.Rect{X: 150 + side*55 - w + gx*2, Y: 177 + gy*2, W: 2 * w, H: 8 + 2*f.blush},
 			mixColor(s.Hex("#ffc4cb"), s.Hex("#ff929f"), f.blush), 5)
@@ -101,10 +118,13 @@ func (f friendFace) draw(p *ui.Painter, ink s.Color, gx, gy float32) {
 		}
 	}
 	x, y := 150+gx*3, 179+gy*2-3*f.grin
-	w := 7 + 4*f.grin - 2*f.round
+	w := 7 + 4*f.grin - 2*f.round - 3*f.kiss
 	open := 14*f.grin + 15*f.round
 	var mouth ui.Path
-	mouth.MoveTo(x-w, y).QuadTo(x, y+7-open, x+w, y)
+	mouth.MoveTo(x-w, y).QuadTo(x, y+7-open-14*f.pout-10*f.kiss, x+w, y)
+	if f.kiss > 0 {
+		mouth.QuadTo(x-6*f.kiss, y+3*f.kiss, x+w, y+6*f.kiss)
+	}
 	if open > 0 {
 		mouth.QuadTo(x, y+7+open*.75, x-w, y).Close()
 		p.FillPath(&mouth, s.Hex("#ff9aa6"))
@@ -112,11 +132,12 @@ func (f friendFace) draw(p *ui.Painter, ink s.Color, gx, gy float32) {
 	p.StrokePath(&mouth, 2.5, ink)
 }
 
-func drawLogoFriend(p *ui.Painter, c lakePalette, gx, gy, tilt, jump float32, face friendFace) {
+func (frame friendFrame) drawLogoFriend(p *ui.Painter, c lakePalette, gx, gy, tilt, jump float32, face friendFace) {
 	ink := s.Hex("#43578e")
 	white := s.Hex("#fcfdff")
-	blue := s.Hex("#779df4")
-	shadow := s.Hex("#c9d3f4")
+	look := friendStyles[frame.outfit]
+	blue := look.accent
+	shadow := look.shadow
 	skin := s.Hex("#fff0ec")
 	paint := func(path *ui.Path, fill s.Color) { p.FillPath(path, fill); p.StrokePath(path, 4, ink) }
 	mirrored := func(fn func()) {
@@ -128,12 +149,12 @@ func drawLogoFriend(p *ui.Painter, c lakePalette, gx, gy, tilt, jump float32, fa
 	p.Transform(ui.Rotation(-6+gx*4+tilt*3-jump*5).Around(150, 180), func() {
 		mirrored(func() {
 			p.Transform(ui.Rotation(-tilt*5-8*jump).Around(78, 86), func() {
-				paint(catEar, s.Hex("#a7c6ff"))
-				p.FillPath(earLining, s.Hex("#6189df"))
+				paint(catEar, mixColor(blue, white, .46))
+				p.FillPath(earLining, blue)
 			})
 		})
 		paint(faceShape, skin)
-		p.FillPathGradient(bangs, ui.LinearGradient{From: white, To: s.Hex("#d9e0fb"), Angle: 155})
+		p.FillPathGradient(bangs, ui.LinearGradient{From: white, To: mixColor(shadow, white, .4), Angle: 155})
 		p.StrokePath(bangs, 4, ink)
 		p.FillPath(hairShade, shadow)
 		p.FillPath(hairShine, white)
@@ -146,6 +167,7 @@ func drawLogoFriend(p *ui.Painter, c lakePalette, gx, gy, tilt, jump float32, fa
 				p.Border(pin, s.Hex("#5373c3"), 1.4, 4)
 			})
 		}
+		frame.accessory(p, blue, ink)
 		face.draw(p, ink, gx, gy)
 	})
 	p.Transform(ui.Rotation(-7+7*jump+tilt*3).Around(150, 224).Then(ui.Translation(0, -5*tilt-4*jump)), func() {
@@ -158,6 +180,12 @@ func drawLogoFriend(p *ui.Painter, c lakePalette, gx, gy, tilt, jump float32, fa
 		var hills ui.Path
 		hills.MoveTo(91, 260).LineTo(119, 230).QuadTo(123, 226, 128, 230).LineTo(156, 253).LineTo(179, 241).LineTo(209, 259).LineTo(209, 278).LineTo(91, 278).Close()
 		p.FillPath(&hills, c.front)
+		if frame.photo != nil {
+			p.Clip(print, 9, func() { p.Image(frame.photo, print, ui.Cover) })
+		}
+		if frame.fx == fxPhoto {
+			p.Fill(print, s.RGBA(255, 255, 255, max(0, 1-frame.progress*3)), 9)
+		}
 		mirrored(func() { paint(paw, skin) })
 	})
 	for _, d := range []float32{-1, 1} {

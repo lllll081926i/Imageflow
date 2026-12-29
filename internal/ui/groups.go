@@ -406,7 +406,11 @@ func (a *App) railToolAtY(y float32) int {
 // its summary and its keywords; the comparison is case-insensitive so 「AI」 and
 // 「ai」 find the same page.
 func (a *App) matchedTools() []int {
-	query := strings.ToLower(strings.TrimSpace(a.searchQuery))
+	return a.matchHomeTools(a.searchQuery)
+}
+
+func (a *App) matchHomeTools(text string) []int {
+	query := strings.ToLower(strings.TrimSpace(text))
 	out := make([]int, 0, len(a.Tools))
 	if query == "" {
 		order := a.railOrderSnapshot()
