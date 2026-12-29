@@ -14,8 +14,7 @@
 //  3. 交给 C 侧保存的每一个地址（out 参数、形状数组、名称数组、数据缓冲）都必须
 //     在 Go 堆上。栈会在增长时搬移，C 侧留下的栈地址随即悬垂，表现为
 //     0xc0000005。本包统一用 new(...) 分配并登记到持有者结构体上。
-//  4. 张量一律用 CreateTensorAsOrtValue 让 ORT 自己分配，再把数据拷进去。这样
-//     不必让 Go 内存长期被 C 侧引用，也避免 GC 移动问题。
+//  4. 张量由 CreateTensorAsOrtValue 分配。仅在会话锁内借用，禁止保留原生切片。
 //  5. Windows 上模型路径的类型是 wchar_t*（ORT_TSTR），其它平台是 char*。
 package onnxrt
 
@@ -70,6 +69,8 @@ const (
 	idxCreateSession          = 7
 	idxRun                    = 9
 	idxCreateSessionOptions   = 10
+	idxDisableMemPattern      = 17
+	idxDisableCpuMemArena     = 19
 	idxSetIntraOpNumThreads   = 24
 	idxSetGraphOptimization   = 23
 	idxSessionGetInputCount   = 30
@@ -98,6 +99,7 @@ const (
 	idxReleaseTypeInfo        = 98
 	idxReleaseShapeInfo       = 99
 	idxReleaseSessionOptions  = 100
+	idxAddSessionConfigEntry  = 130
 )
 
 // graphOptimizationAll 是 ORT_ENABLE_ALL。

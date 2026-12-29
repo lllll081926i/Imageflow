@@ -6,7 +6,6 @@ import (
 	"image"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 
 	"github.com/lllll081926i/imageflow-go/internal/codec"
@@ -32,20 +31,18 @@ const (
 	CodeOutputFailed    = "OUTPUT_FAILED"
 	CodeCancelled       = "CANCELLED"
 	CodeBadRequest      = "BAD_REQUEST"
+	CodeMemoryLow       = "MEMORY_LOW"
 )
 
 func newError(code, format string, args ...any) *Error {
 	return &Error{Code: code, Message: fmt.Sprintf(format, args...)}
 }
 
-// Engine 持有一个已加载的模型会话。
-//
-// 会话不可并发：ONNX Runtime 的同一会话上两次 Run 会竞争输入张量。调用方要并发
-// 处理多张图时，必须各自 Open 一个 Engine，或者串行。界面侧的批处理固定并发 1，
-// 就是为了守住这条。
+// Engine 持有一个模型会话和本次加载的资源配置。桌面预览和批处理共用一个会话。
 type Engine struct {
 	spec    Spec
 	session *onnxrt.Session
+	cpu     onnxrt.CPUOptions
 
 	mu     sync.Mutex
 	closed bool
@@ -75,14 +72,16 @@ func Open(libraryPath, modelPath string, spec Spec) (*Engine, error) {
 	if err != nil {
 		return nil, translate(err)
 	}
-	// 线程数取 CPU 数量的一半，最少 1：抠图是内存带宽受限的小卷积，开满核反而
-	// 会因为线程同步变慢，而一半核在多数机器上已经吃满带宽。
-	threads := max(1, runtime.NumCPU()/2)
-	session, err := runtime_.OpenSession(modelPath, threads)
+	available, known := availableMemory()
+	cpu := sessionOptions(spec, cpuLimit(), available, known)
+	if err := checkMemory(spec, cpu, available, known, false); err != nil {
+		return nil, err
+	}
+	session, err := runtime_.OpenCPUSession(modelPath, cpu)
 	if err != nil {
 		return nil, translate(err)
 	}
-	return &Engine{spec: spec, session: session}, nil
+	return &Engine{spec: spec, session: session, cpu: cpu}, nil
 }
 
 // Close 释放会话。重复调用是安全的。
@@ -125,20 +124,29 @@ func (e *Engine) infer(ctx context.Context, source image.Image) ([]uint8, error)
 	if err := checkInputSize(bounds.Dx(), bounds.Dy()); err != nil {
 		return nil, err
 	}
-	input := prepare(source, e.spec, e.spec.Side)
-	if err := ctx.Err(); err != nil {
-		return nil, newError(CodeCancelled, "已取消")
+	available, known := availableMemory()
+	if err := checkMemory(e.spec, e.cpu, available, known, true); err != nil {
+		return nil, err
 	}
-	output, _, err := e.session.RunContext(ctx, input.Data, input.Dims)
+	side := e.spec.Side
+	var mask []uint8
+	err := e.session.RunWithBuffers(ctx, []int64{1, 3, int64(side), int64(side)}, 3*side*side,
+		func(input []float32) error {
+			prepareInto(source, e.spec, side, input)
+			return nil
+		}, func(output []float32, _ []int64) error {
+			var err error
+			mask, err = maskFromOutput(e.spec, output, side)
+			return err
+		})
+	if _, ok := err.(*OutputError); ok {
+		return nil, newError(CodeOutputFailed, "%s", err.Error())
+	}
 	if err != nil {
 		return nil, translate(err)
 	}
-	if err := ctx.Err(); err != nil {
+	if ctx.Err() != nil {
 		return nil, newError(CodeCancelled, "已取消")
-	}
-	mask, err := maskFromOutput(e.spec, output, e.spec.Side)
-	if err != nil {
-		return nil, newError(CodeOutputFailed, "%s", err.Error())
 	}
 	return mask, nil
 }
@@ -149,12 +157,7 @@ func (e *Engine) Process(ctx context.Context, source image.Image, options Option
 	if err != nil {
 		return nil, err
 	}
-	result := Apply(source, mask, e.spec, e.spec.Side, options)
-	return &Result{
-		Image:    result,
-		Side:     e.spec.Side,
-		Coverage: coverageNRGBA(result),
-	}, nil
+	return applyResult(source, mask, e.spec.Side, options), nil
 }
 
 // ProcessFile 解码一张图、执行抠图并写成透明 PNG。

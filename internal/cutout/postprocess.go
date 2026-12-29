@@ -5,6 +5,7 @@ import (
 	"image/color"
 	"math"
 	"sync"
+	"sync/atomic"
 )
 
 // Options 是一次抠图的参数。
@@ -81,11 +82,15 @@ func putCutoutScratch(p *[]float32) {
 
 // Apply 把蒙版合成为带 Alpha 的结果图。
 func Apply(source image.Image, mask []uint8, spec Spec, side int, options Options) *image.NRGBA {
+	return applyResult(source, mask, side, options).Image
+}
+
+func applyResult(source image.Image, mask []uint8, side int, options Options) *Result {
 	bounds := source.Bounds()
 	width, height := bounds.Dx(), bounds.Dy()
 	result := image.NewNRGBA(image.Rect(0, 0, width, height))
 	if width <= 0 || height <= 0 || side <= 0 {
-		return result
+		return &Result{Image: result, Side: side}
 	}
 	alphaPtr := getCutoutAlpha(width * height)
 	defer putCutoutAlpha(alphaPtr)
@@ -98,8 +103,8 @@ func Apply(source image.Image, mask []uint8, spec Spec, side int, options Option
 	if options.Feather > 0 {
 		featherInto(alpha, alpha, width, height, options.Feather)
 	}
-	premultiplySource(source, result, alpha, options.Despill)
-	return result
+	covered := premultiplySource(source, result, alpha, options.Despill)
+	return &Result{Image: result, Side: side, Coverage: float64(covered) / float64(width*height)}
 }
 
 // resizeMask 把 side×side 的蒙版双线性放大到 width×height，预计算映射表并并行行条带。
@@ -224,7 +229,8 @@ func boxBlurVerticalU8(source []float32, target []uint8, width, height, radius i
 	maxY := height - 1
 	const tileWidth = 128
 	tiles := (width + tileWidth - 1) / tileWidth
-	parallelRows(tiles, func(startTile, endTile int) {
+	// 一块已覆盖整列像素。按块并行，避免常见宽度不足 32 块时退回单线程。
+	parallelChunks(tiles, 1, func(startTile, endTile int) {
 		colSum := make([]float32, tileWidth)
 		for t := startTile; t < endTile; t++ {
 			x0 := t * tileWidth
@@ -277,7 +283,8 @@ func div255Exact(v uint32) uint8 {
 }
 
 // premultiplySource 把原图像素与蒙版 Alpha 写进结果图，并融合去色溢出避免二次整图扫描。
-func premultiplySource(source image.Image, result *image.NRGBA, alpha []uint8, despillStrength float64) {
+func premultiplySource(source image.Image, result *image.NRGBA, alpha []uint8, despillStrength float64) int {
+	var covered atomic.Int64
 	bounds := source.Bounds()
 	width, height := bounds.Dx(), bounds.Dy()
 	ox, oy := bounds.Min.X, bounds.Min.Y
@@ -286,6 +293,7 @@ func premultiplySource(source image.Image, result *image.NRGBA, alpha []uint8, d
 	switch src := source.(type) {
 	case *image.NRGBA:
 		parallelRows(height, func(startY, endY int) {
+			var count int64
 			for y := startY; y < endY; y++ {
 				srcRow := src.Pix[src.PixOffset(ox, oy+y):]
 				dstRow := result.Pix[result.PixOffset(0, y):]
@@ -301,11 +309,14 @@ func premultiplySource(source image.Image, result *image.NRGBA, alpha []uint8, d
 					dstRow[o+1] = g
 					dstRow[o+2] = b
 					dstRow[o+3] = outA
+					count += int64(outA >> 7)
 				}
 			}
+			covered.Add(count)
 		})
 	case *image.RGBA:
 		parallelRows(height, func(startY, endY int) {
+			var count int64
 			for y := startY; y < endY; y++ {
 				srcRow := src.Pix[src.PixOffset(ox, oy+y):]
 				dstRow := result.Pix[result.PixOffset(0, y):]
@@ -322,11 +333,14 @@ func premultiplySource(source image.Image, result *image.NRGBA, alpha []uint8, d
 					dstRow[o+1] = g
 					dstRow[o+2] = b
 					dstRow[o+3] = outA
+					count += int64(outA >> 7)
 				}
 			}
+			covered.Add(count)
 		})
 	case *image.YCbCr:
 		parallelRows(height, func(startY, endY int) {
+			var count int64
 			for y := startY; y < endY; y++ {
 				sy := oy + y
 				dstRow := result.Pix[result.PixOffset(0, y):]
@@ -344,11 +358,14 @@ func premultiplySource(source image.Image, result *image.NRGBA, alpha []uint8, d
 					dstRow[o+1] = g
 					dstRow[o+2] = b
 					dstRow[o+3] = outA
+					count += int64(outA >> 7)
 				}
 			}
+			covered.Add(count)
 		})
 	default:
 		parallelRows(height, func(startY, endY int) {
+			var count int64
 			for y := startY; y < endY; y++ {
 				sy := oy + y
 				dstRow := result.Pix[result.PixOffset(0, y):]
@@ -365,10 +382,13 @@ func premultiplySource(source image.Image, result *image.NRGBA, alpha []uint8, d
 					dstRow[o+1] = g
 					dstRow[o+2] = b
 					dstRow[o+3] = outA
+					count += int64(outA >> 7)
 				}
 			}
+			covered.Add(count)
 		})
 	}
+	return int(covered.Load())
 }
 
 // despill 并行抑制半透明边缘上的原背景色溢出。
@@ -422,21 +442,6 @@ func Coverage(alpha []uint8) float64 {
 		}
 	}
 	return float64(covered) / float64(len(alpha))
-}
-
-// coverageNRGBA 零分配统计 *image.NRGBA 的主体像素占比。
-func coverageNRGBA(img *image.NRGBA) float64 {
-	total := img.Bounds().Dx() * img.Bounds().Dy()
-	if total == 0 {
-		return 0
-	}
-	covered := 0
-	for i := 3; i < len(img.Pix); i += 4 {
-		if img.Pix[i] > 127 {
-			covered++
-		}
-	}
-	return float64(covered) / float64(total)
 }
 
 func clampFloat(value, low, high float64) float64 {

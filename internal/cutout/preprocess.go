@@ -4,7 +4,6 @@ import (
 	"image"
 	"image/color"
 	"math"
-	"runtime"
 	"strconv"
 	"sync"
 )
@@ -23,14 +22,15 @@ var (
 )
 
 func parallelRows(n int, fn func(start, end int)) {
+	parallelChunks(n, 16, fn)
+}
+
+func parallelChunks(n, grain int, fn func(start, end int)) {
 	if n <= 0 {
 		return
 	}
-	workers := runtime.GOMAXPROCS(0)
-	if workers > n {
-		workers = n
-	}
-	if workers <= 1 || n < 32 {
+	workers := min(n/grain, threadBudget(cpuLimit()))
+	if workers <= 1 {
 		fn(0, n)
 		return
 	}
@@ -75,12 +75,18 @@ func buildCoords(dstLen, srcLen int) []sampleCoord {
 
 // prepare 把一张图融合成模型输入：单次并行遍历完成双线性缩放、白底合成、NCHW 排布与标准化。
 func prepare(img image.Image, spec Spec, side int) Input {
+	data := make([]float32, 3*side*side)
+	prepareInto(img, spec, side, data)
+	return Input{Data: data, Dims: []int64{1, 3, int64(side), int64(side)}, Width: side, Height: side}
+}
+
+func prepareInto(img image.Image, spec Spec, side int, data []float32) {
 	plane := side * side
-	data := make([]float32, 3*plane)
 	bounds := img.Bounds()
 	srcW, srcH := bounds.Dx(), bounds.Dy()
 	if srcW <= 0 || srcH <= 0 || side <= 0 {
-		return Input{Data: data, Dims: []int64{1, 3, int64(side), int64(side)}, Width: side, Height: side}
+		clear(data)
+		return
 	}
 	xs := buildCoords(side, srcW)
 	ys := buildCoords(side, srcH)
@@ -270,20 +276,19 @@ func prepare(img image.Image, spec Spec, side int) Input {
 		}
 	}
 	invStd := [3]float32{1 / normStd[0], 1 / normStd[1], 1 / normStd[2]}
-	for c := 0; c < 3; c++ {
-		base := c * plane
-		scale := invMax * invStd[c]
-		offset := -normMean[c] * invStd[c]
-		parallelRows(side, func(startY, endY int) {
+	parallelRows(side, func(startY, endY int) {
+		for c := 0; c < 3; c++ {
+			base := c * plane
+			scale := invMax * invStd[c]
+			offset := -normMean[c] * invStd[c]
 			start := base + startY*side
 			end := base + endY*side
 			planeSlice := data[start:end]
 			for i, v := range planeSlice {
 				planeSlice[i] = v*scale + offset
 			}
-		})
-	}
-	return Input{Data: data, Dims: []int64{1, 3, int64(side), int64(side)}, Width: side, Height: side}
+		}
+	})
 }
 
 func unpremul8(r, g, b, a uint8) (uint8, uint8, uint8, uint8) {

@@ -1,9 +1,11 @@
 package onnxrt
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 )
 
@@ -74,6 +76,40 @@ func TestLiveSessionRunsU2NetP(t *testing.T) {
 	for index, value := range output {
 		if value < -0.001 || value > 1.001 {
 			t.Fatalf("第 %d 个蒙版值为 %.4f，超出 [0,1]", index, value)
+		}
+	}
+	dims := []int64{1, channels, height, width}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err = session.RunWithBuffers(ctx, dims, len(input), func(dst []float32) error {
+		clear(dst)
+		cancel()
+		return nil
+	}, func([]float32, []int64) error {
+		t.Fatal("预处理取消后仍读取了输出")
+		return nil
+	})
+	if e, ok := err.(*Error); !ok || e.Code != CodeCancelled {
+		t.Fatalf("应返回取消错误，得到 %v", err)
+	}
+	err = session.RunWithBuffers(context.Background(), dims, len(input), func(dst []float32) error {
+		copy(dst, input)
+		return nil
+	}, func(src []float32, actual []int64) error {
+		if !slices.Equal(src, output) || !slices.Equal(actual, shape) {
+			t.Fatal("借用张量与独立输出不一致")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestValidateInputSize(t *testing.T) {
+	for _, dims := range [][]int64{{1, 3, 0, 2}, {1, 3, -1, 1}, {1, 3, 1 << 61, 8}, {1, 3, 1}} {
+		if err := validateInput(dims, 0); err == nil {
+			t.Fatalf("形状 %v 未被拒绝", dims)
 		}
 	}
 }

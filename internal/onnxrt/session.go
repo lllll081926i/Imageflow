@@ -8,8 +8,7 @@ import (
 	"unsafe"
 )
 
-// Session 是一个已加载的模型。它不是并发安全的：同一个会话上的两次 Run 必须
-// 串行，因为输入张量的内容会被就地读写。调用方要并发时请各自持有会话或自行加锁。
+// Session 持有一个模型。会话锁将推理、张量读写和释放操作串行化。
 type Session struct {
 	rt      *Runtime
 	handle  uintptr
@@ -44,8 +43,20 @@ type ModelInfo struct {
 	InputRank int
 }
 
+// CPUOptions 控制单个模型会话的并行度和临时内存复用。
+type CPUOptions struct {
+	Threads        int
+	DisableArena   bool
+	DisablePattern bool
+}
+
 // OpenSession 加载模型文件并读取它的输入输出描述。
 func (rt *Runtime) OpenSession(modelPath string, intraOpThreads int) (*Session, error) {
+	return rt.OpenCPUSession(modelPath, CPUOptions{Threads: intraOpThreads})
+}
+
+// OpenCPUSession 为桌面推理创建独立线程池，空闲工作线程休眠。
+func (rt *Runtime) OpenCPUSession(modelPath string, opts CPUOptions) (*Session, error) {
 	rt.mu.Lock()
 	closed := rt.closed
 	rt.mu.Unlock()
@@ -64,14 +75,35 @@ func (rt *Runtime) OpenSession(modelPath string, intraOpThreads int) (*Session, 
 	if status := call(apiField(rt.api, idxCreateSessionOptions), scope.out(&session.options)); status != 0 {
 		return nil, rt.statusError(status, "创建会话选项失败")
 	}
-	if intraOpThreads > 0 {
-		status := call(apiField(rt.api, idxSetIntraOpNumThreads), session.options, uintptr(intraOpThreads))
+	if opts.Threads > 0 {
+		status := call(apiField(rt.api, idxSetIntraOpNumThreads), session.options, uintptr(opts.Threads))
 		if err := rt.statusError(status, "设置线程数失败"); err != nil {
 			session.destroy()
 			return nil, err
 		}
 	}
-	status := call(apiField(rt.api, idxSetGraphOptimization), session.options, graphOptimizationAll)
+	status := call(apiField(rt.api, idxAddSessionConfigEntry), session.options,
+		uintptr(unsafe.Pointer(scope.cstring("session.intra_op.allow_spinning"))),
+		uintptr(unsafe.Pointer(scope.cstring("0"))))
+	if err := rt.statusError(status, "关闭工作线程自旋失败"); err != nil {
+		session.destroy()
+		return nil, err
+	}
+	if opts.DisableArena {
+		status = call(apiField(rt.api, idxDisableCpuMemArena), session.options)
+		if err := rt.statusError(status, "关闭推理内存池失败"); err != nil {
+			session.destroy()
+			return nil, err
+		}
+	}
+	if opts.DisablePattern {
+		status = call(apiField(rt.api, idxDisableMemPattern), session.options)
+		if err := rt.statusError(status, "关闭张量内存规划失败"); err != nil {
+			session.destroy()
+			return nil, err
+		}
+	}
+	status = call(apiField(rt.api, idxSetGraphOptimization), session.options, graphOptimizationAll)
 	if err := rt.statusError(status, "启用图优化失败"); err != nil {
 		session.destroy()
 		return nil, err
@@ -202,44 +234,72 @@ func (s *Session) Run(input []float32, dims []int64) ([]float32, []int64, error)
 
 // RunContext 运行一次支持取消的推理。当 ctx 可取消且被触发时通过 RunOptionsSetTerminate 终止 ORT 推理。
 func (s *Session) RunContext(ctx context.Context, input []float32, dims []int64) ([]float32, []int64, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, newError(CodeCancelled, "已取消")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, nil, newError(CodeClosed, "会话已释放")
-	}
-	rt := s.rt
+	var output []float32
+	var shape []int64
+	err := s.RunWithBuffers(ctx, dims, len(input), func(dst []float32) error {
+		copy(dst, input)
+		return nil
+	}, func(src []float32, outDims []int64) error {
+		output, shape = slices.Clone(src), outDims
+		return nil
+	})
+	return output, shape, err
+}
+
+func validateInput(dims []int64, count int) error {
 	if len(dims) != 4 {
-		return nil, nil, newError(CodeShapeMismatch, "输入维度必须是 4 维，收到 %d 维", len(dims))
+		return newError(CodeShapeMismatch, "输入维度必须是 4 维，收到 %d 维", len(dims))
 	}
 	expected := int64(1)
 	for _, d := range dims {
-		if d <= 0 {
-			return nil, nil, newError(CodeShapeMismatch, "输入维度必须为正数，收到 %v", dims)
+		if d <= 0 || d > int64(^uint(0)>>1)/4/expected {
+			return newError(CodeShapeMismatch, "输入形状无效或超出地址空间：%v", dims)
 		}
 		expected *= d
 	}
-	if int64(len(input)) != expected {
-		return nil, nil, newError(CodeShapeMismatch,
-			"输入元素数为 %d，与形状 %v 要求的 %d 不一致", len(input), dims, expected)
+	if int64(count) != expected {
+		return newError(CodeShapeMismatch,
+			"输入元素数为 %d，与形状 %v 要求的 %d 不一致", count, dims, expected)
 	}
+	return nil
+}
 
+// RunWithBuffers 在会话锁内借用 ORT 张量。fill 必须写满输入，consume 只读输出。
+// 回调返回前必须结束所有读写，不得保存张量切片或重入会话。
+func (s *Session) RunWithBuffers(ctx context.Context, dims []int64, countIn int,
+	fill func([]float32) error, consume func([]float32, []int64) error) error {
+	if err := validateInput(dims, countIn); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return newError(CodeCancelled, "已取消")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil {
+		return newError(CodeCancelled, "已取消")
+	}
+	if s.closed {
+		return newError(CodeClosed, "会话已释放")
+	}
+	rt := s.rt
 	scope := newArena()
 	defer releaseArena(scope)
 
 	outDims := s.expectedOutputDims(dims)
 	if err := s.ensureTensors(scope, dims, outDims); err != nil {
-		return nil, nil, err
+		return err
 	}
 	dataPointer := new(unsafe.Pointer)
 	status := call(apiField(rt.api, idxGetTensorMutableData), s.inputTensor, scope.out(dataPointer))
 	if err := rt.statusError(status, "获取输入缓冲失败"); err != nil {
-		return nil, nil, err
+		return err
 	}
-	if len(input) > 0 {
-		copy(unsafe.Slice((*float32)(*dataPointer), len(input)), input)
+	if err := fill(unsafe.Slice((*float32)(*dataPointer), countIn)); err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return newError(CodeCancelled, "已取消")
 	}
 
 	inputNames := new([1]uintptr)
@@ -261,7 +321,7 @@ func (s *Session) RunContext(ctx context.Context, input []float32, dims []int64)
 		optsOut := new(uintptr)
 		status = call(apiField(rt.api, idxCreateRunOptions), scope.out(optsOut))
 		if err := rt.statusError(status, "创建运行选项失败"); err != nil {
-			return nil, nil, err
+			return err
 		}
 		runOpts = *optsOut
 		defer call(apiField(rt.api, idxReleaseRunOptions), runOpts)
@@ -291,17 +351,17 @@ func (s *Session) RunContext(ctx context.Context, input []float32, dims []int64)
 		if status != 0 {
 			call(apiField(rt.api, idxReleaseStatus), status)
 		}
-		return nil, nil, newError(CodeCancelled, "已取消")
+		return newError(CodeCancelled, "已取消")
 	}
 	if err := rt.statusError(status, "推理失败"); err != nil {
-		return nil, nil, err
+		return err
 	}
 	shape, count, pointer, err := s.readOutput(outputs[0])
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	flat := unsafe.Slice((*float32)(pointer), int(count))
-	return append([]float32(nil), flat...), shape, nil
+	return consume(flat, shape)
 }
 
 func (s *Session) ensureTensors(scope *arena, dims, outDims []int64) error {
